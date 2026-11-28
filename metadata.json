@@ -1,0 +1,8 @@
+{
+  "name": "VinnieView",
+  "description": "Responsive dark-mode crypto, stock, and ETF charting workspace with live Binance, DEX, and Yahoo Finance market data, technical indicators, unlimited drawing tools, portfolio PnL tracking, and live Firebase cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

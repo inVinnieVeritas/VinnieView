@@ -1,0 +1,891 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Loader2, Plus, Search, X } from 'lucide-react';
+import type { MarketPair, StockSearchResult, TickerQuote } from '../types/trading';
+import {
+  formatPercent,
+  formatPrice,
+  formatSymbolDisplay,
+  formatVolume,
+  getCurrencySymbol,
+  shortenAddress,
+} from '../utils/market';
+
+type SearchTab = 'ALL' | 'BINANCE' | 'OKX' | 'DEX' | 'STOCK';
+type DexNetworkFilter = 'all' | 'eth' | 'base' | 'arbitrum' | 'bsc' | 'solana';
+
+const DEX_NETWORK_OPTIONS: Array<{ id: DexNetworkFilter; label: string }> = [
+  { id: 'all', label: 'All Chains' },
+  { id: 'eth', label: 'ETH' },
+  { id: 'base', label: 'Base' },
+  { id: 'arbitrum', label: 'Arbitrum' },
+  { id: 'bsc', label: 'BSC' },
+  { id: 'solana', label: 'Solana' },
+];
+
+const POPULAR_STOCKS: StockSearchResult[] = [
+  { symbol: 'AAPL', name: 'Apple Inc.', exchange: 'NASDAQ', quoteType: 'EQUITY', assetType: 'stock' },
+  { symbol: 'NVDA', name: 'NVIDIA Corporation', exchange: 'NASDAQ', quoteType: 'EQUITY', assetType: 'stock' },
+  { symbol: 'MSFT', name: 'Microsoft Corporation', exchange: 'NASDAQ', quoteType: 'EQUITY', assetType: 'stock' },
+  { symbol: 'TSLA', name: 'Tesla, Inc.', exchange: 'NASDAQ', quoteType: 'EQUITY', assetType: 'stock' },
+  { symbol: 'AMZN', name: 'Amazon.com, Inc.', exchange: 'NASDAQ', quoteType: 'EQUITY', assetType: 'stock' },
+  { symbol: 'SPY', name: 'SPDR S&P 500 ETF Trust', exchange: 'NYSE ARCA', quoteType: 'ETF', assetType: 'stock' },
+  { symbol: 'QQQ', name: 'Invesco QQQ Trust', exchange: 'NASDAQ', quoteType: 'ETF', assetType: 'stock' },
+  { symbol: 'VOO', name: 'Vanguard S&P 500 ETF', exchange: 'NYSE ARCA', quoteType: 'ETF', assetType: 'stock' },
+  { symbol: 'BRK-B', name: 'Berkshire Hathaway Inc.', exchange: 'NYSE', quoteType: 'EQUITY', assetType: 'stock' },
+  { symbol: 'IWDA.AS', name: 'iShares Core MSCI World UCITS ETF', exchange: 'Amsterdam', quoteType: 'ETF', assetType: 'stock' },
+];
+
+function isContractAddressQuery(q: string): boolean {
+  const trimmed = q.trim();
+  return /^0x[a-fA-F0-9]{40}$/.test(trimmed) || /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed);
+}
+
+interface SymbolSearchModalProps {
+  isOpen: boolean;
+  pairs: MarketPair[];
+  okxPairs: MarketPair[];
+  activeSymbol: string;
+  watchlist: string[];
+  quotes: Record<string, TickerQuote>;
+  loadingPairs: boolean;
+  onSelectSymbol: (symbol: string, pair?: MarketPair, stockInfo?: StockSearchResult) => void;
+  onAddToWatchlist: (symbol: string, pair?: MarketPair, stockInfo?: StockSearchResult) => void;
+  onClose: () => void;
+}
+
+export function SymbolSearchModal({
+  isOpen,
+  pairs,
+  okxPairs,
+  activeSymbol,
+  watchlist,
+  quotes,
+  loadingPairs,
+  onSelectSymbol,
+  onAddToWatchlist,
+  onClose,
+}: SymbolSearchModalProps) {
+  const [query, setQuery] = useState('');
+  const [activeTab, setActiveTab] = useState<SearchTab>('ALL');
+  const [dexNetwork, setDexNetwork] = useState<DexNetworkFilter>('all');
+  const [dexResults, setDexResults] = useState<MarketPair[]>([]);
+  const [dexLoading, setDexLoading] = useState(false);
+  const [dexError, setDexError] = useState<string | null>(null);
+  const [stockResults, setStockResults] = useState<StockSearchResult[]>([]);
+  const [stockLoading, setStockLoading] = useState(false);
+  const [stockError, setStockError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setQuery('');
+      setDexNetwork('all');
+      setDexResults([]);
+      setDexError(null);
+      setStockResults([]);
+      setStockError(null);
+      window.setTimeout(() => inputRef.current?.focus(), 30);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
+  const queryIsAddress = useMemo(() => isContractAddressQuery(query), [query]);
+
+  // Debounced live Yahoo Finance Stocks & ETFs search
+  useEffect(() => {
+    if (!isOpen) return;
+    const trimmed = query.trim();
+    if (activeTab !== 'ALL' && activeTab !== 'STOCK') {
+      setStockResults([]);
+      setStockLoading(false);
+      setStockError(null);
+      return;
+    }
+
+    if (trimmed.length < 1) {
+      setStockResults(activeTab === 'STOCK' ? POPULAR_STOCKS : []);
+      setStockLoading(false);
+      setStockError(null);
+      return;
+    }
+
+    // Skip Yahoo search if the query looks like a blockchain contract address
+    if (queryIsAddress || (trimmed.length > 24 && /^[a-zA-Z0-9]+$/.test(trimmed))) {
+      setStockResults([]);
+      setStockLoading(false);
+      setStockError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setStockLoading(true);
+    setStockError(null);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/stocks/search?q=${encodeURIComponent(trimmed)}`, {
+          signal: controller.signal,
+        });
+        const data = (await res.json()) as { results?: StockSearchResult[]; error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        setStockResults(Array.isArray(data.results) ? data.results : []);
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+        setStockResults([]);
+        setStockError(err instanceof Error ? err.message : 'Unable to search stocks and ETFs.');
+      } finally {
+        if (!controller.signal.aborted) {
+          setStockLoading(false);
+        }
+      }
+    }, 240);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isOpen, query, activeTab, queryIsAddress]);
+
+  // Debounced live on-chain DEX token / contract-address search (GeckoTerminal + DexScreener)
+  useEffect(() => {
+    if (!isOpen) return;
+    const trimmed = query.trim();
+    if (trimmed.length < 2 || (activeTab !== 'ALL' && activeTab !== 'DEX')) {
+      setDexResults([]);
+      setDexLoading(false);
+      setDexError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setDexLoading(true);
+    setDexError(null);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ q: trimmed });
+        if (dexNetwork !== 'all') {
+          params.set('network', dexNetwork);
+        }
+        const res = await fetch(`/api/dex/search?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        const data = (await res.json()) as { pairs?: MarketPair[]; error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        setDexResults(Array.isArray(data.pairs) ? data.pairs : []);
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+        setDexResults([]);
+        setDexError(err instanceof Error ? err.message : 'Unable to search on-chain tokens.');
+      } finally {
+        if (!controller.signal.aborted) {
+          setDexLoading(false);
+        }
+      }
+    }, 240);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isOpen, query, activeTab, dexNetwork]);
+
+  const watchlistSet = useMemo(() => new Set(watchlist), [watchlist]);
+
+  const filteredBinance = useMemo(() => {
+    if (activeTab !== 'ALL' && activeTab !== 'BINANCE') return [];
+    if (queryIsAddress) return [];
+    const q = query.trim().toUpperCase().replace(/[/-]/g, '');
+    return pairs
+      .filter((p) => {
+        if (!q) return true;
+        return p.symbol.includes(q) || p.base.includes(q) || p.quote.includes(q);
+      })
+      .slice(0, activeTab === 'ALL' && q ? 40 : 120);
+  }, [pairs, query, activeTab, queryIsAddress]);
+
+  const filteredOkx = useMemo(() => {
+    if (activeTab !== 'ALL' && activeTab !== 'OKX') return [];
+    if (queryIsAddress) return [];
+    const q = query.trim().toUpperCase().replace(/[/-]/g, '');
+    return okxPairs
+      .filter((p) => {
+        if (!q) return true;
+        const compact = (p.instId ?? '').replace('-', '');
+        return compact.includes(q) || p.base.includes(q) || p.quote.includes(q);
+      })
+      .slice(0, activeTab === 'ALL' && q ? 40 : 120);
+  }, [okxPairs, query, activeTab, queryIsAddress]);
+
+  const showBinanceSection =
+    (activeTab === 'BINANCE' || (activeTab === 'ALL' && filteredBinance.length > 0)) &&
+    !queryIsAddress;
+  const showOkxSection =
+    (activeTab === 'OKX' ||
+      (activeTab === 'ALL' && (query.trim().length > 0 ? filteredOkx.length > 0 : filteredOkx.length > 0))) &&
+    !queryIsAddress;
+  const showStockSection =
+    activeTab === 'STOCK' ||
+    (activeTab === 'ALL' && query.trim().length >= 1 && !queryIsAddress);
+  const showDexSection =
+    (activeTab === 'ALL' || activeTab === 'DEX') && query.trim().length >= 2;
+  const showChainSelector = activeTab === 'DEX' || queryIsAddress;
+
+  const totalCount =
+    (showBinanceSection ? filteredBinance.length : 0) +
+    (showOkxSection ? filteredOkx.length : 0) +
+    (showStockSection ? stockResults.length : 0) +
+    (showDexSection ? dexResults.length : 0);
+
+  if (!isOpen) return null;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Symbol Search"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 pt-12 px-3 backdrop-blur-[1px]"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded border border-[#2a2e39] bg-[#131722] shadow-2xl">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-[#2a2e39] px-4 py-3">
+          <h2 className="text-sm font-semibold text-white">Symbol Search</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Symbol Search"
+            className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Search Input + Source Tabs */}
+        <div className="border-b border-[#2a2e39] px-4 py-2.5">
+          <div className="relative flex items-center">
+            <Search className="pointer-events-none absolute left-2.5 h-4 w-4 text-[#868993]" />
+            <label htmlFor="symbol-search-input" className="sr-only">
+              Search crypto pairs, OKX spot, stocks, ETFs, or paste an EVM/Solana contract address
+            </label>
+            <input
+              id="symbol-search-input"
+              ref={inputRef}
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search ticker (BTC, LIT, AAPL) or paste EVM (0x...) / Solana contract address..."
+              className="w-full rounded border border-[#2a2e39] bg-[#0b0e11] py-2 pl-9 pr-3 text-sm text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
+            />
+          </div>
+
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <div
+              className="flex items-center gap-1 overflow-x-auto no-scrollbar"
+              role="tablist"
+              aria-label="Market source filter"
+            >
+              {(
+                [
+                  { id: 'ALL', label: 'All' },
+                  { id: 'BINANCE', label: 'Binance' },
+                  { id: 'OKX', label: 'OKX' },
+                  { id: 'DEX', label: 'On-Chain DEX' },
+                  { id: 'STOCK', label: 'Stocks & ETFs' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === tab.id}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === tab.id
+                      ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                      : 'text-[#868993] hover:bg-[#1e222d] hover:text-[#d1d4dc]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <span className="font-mono text-xs text-[#868993] tabular-nums whitespace-nowrap shrink-0">
+              {totalCount} {totalCount === 1 ? 'result' : 'results'}
+            </span>
+          </div>
+
+          {/* Optional Chain Selector for On-Chain DEX / Contract-Address Lookup */}
+          {showChainSelector && (
+            <div className="mt-2 flex items-center gap-1.5 overflow-x-auto border-t border-[#1e222d] pt-2 no-scrollbar">
+              <span className="text-[11px] text-[#787b86] whitespace-nowrap shrink-0">
+                Network:
+              </span>
+              {DEX_NETWORK_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setDexNetwork(opt.id)}
+                  className={`rounded px-2 py-0.5 font-mono text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                    dexNetwork === opt.id
+                      ? 'bg-[#1e222d] text-white'
+                      : 'text-[#787b86] hover:bg-[#1e222d]/60 hover:text-[#d1d4dc]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Results */}
+        <div className="flex-1 overflow-y-auto">
+          {activeTab === 'DEX' && query.trim().length < 2 ? (
+            <div className="p-6 text-center text-xs text-[#868993]">
+              Paste an EVM contract address (<span className="font-mono text-[#d1d4dc]">0x...</span>),
+              a Solana mint address, or type any token symbol to find verified on-chain DEX pools
+              ranked by 24h volume and liquidity.
+            </div>
+          ) : loadingPairs &&
+            pairs.length === 0 &&
+            okxPairs.length === 0 &&
+            !showStockSection &&
+            !showDexSection ? (
+            <div className="p-6 text-center text-xs text-[#868993]">
+              Loading Binance &amp; OKX spot pairs...
+            </div>
+          ) : (
+            <>
+              {/* Direct Contract-Address DEX Matches surface first when pasting an address */}
+              {showDexSection && queryIsAddress && (
+                <DexResultsSection
+                  dexResults={dexResults}
+                  dexLoading={dexLoading}
+                  dexError={dexError}
+                  quotes={quotes}
+                  watchlistSet={watchlistSet}
+                  activeSymbol={activeSymbol}
+                  hasOtherResults={false}
+                  isAddressLookup
+                  onSelectSymbol={(sym, pair) => {
+                    onSelectSymbol(sym, pair);
+                    onClose();
+                  }}
+                  onAddToWatchlist={onAddToWatchlist}
+                />
+              )}
+
+              {/* OKX Spot Matches */}
+              {showOkxSection && filteredOkx.length > 0 && (
+                <div data-testid="okx-search-results">
+                  <div className="flex items-center justify-between border-y border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+                    <span>OKX Spot</span>
+                    <span className="font-mono text-[10px] text-[#5d606b] normal-case">
+                      {filteredOkx.length} shown
+                    </span>
+                  </div>
+                  <ul className="divide-y divide-[#1e222d]">
+                    {filteredOkx.map((pair) => {
+                      const live = quotes[pair.symbol];
+                      const price = live?.price ?? pair.priceUsd;
+                      const changePct = live?.changePct ?? pair.change24h;
+                      const inWatchlist = watchlistSet.has(pair.symbol);
+                      const isSelected = pair.symbol === activeSymbol;
+                      const isUp = (changePct ?? 0) >= 0;
+                      const displayLabel = formatSymbolDisplay(pair.symbol);
+
+                      return (
+                        <li
+                          key={pair.symbol}
+                          className={`flex items-center justify-between px-4 py-2 transition-colors ${
+                            isSelected ? 'bg-[#2962ff]/12' : 'hover:bg-[#1e222d]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            data-testid={`okx-search-item-${pair.instId ?? pair.symbol}`}
+                            onClick={() => {
+                              onSelectSymbol(pair.symbol, pair);
+                              onClose();
+                            }}
+                            className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span className="font-mono text-xs font-semibold text-white">
+                                {displayLabel}
+                              </span>
+                              <span className="text-[11px] font-medium text-[#f59e0b]">OKX</span>
+                              <span className="truncate text-[11px] text-[#787b86]">Spot</span>
+                            </div>
+                            {price !== undefined && (
+                              <div className="flex shrink-0 items-center gap-3 font-mono text-xs tabular-nums">
+                                <span className="text-[#d1d4dc]">
+                                  {pair.quote === 'EUR' ? '€' : '$'}
+                                  {formatPrice(price, pair.pricePrecision)}
+                                </span>
+                                <span className={isUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+                                  {formatPercent(changePct)}
+                                </span>
+                              </div>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={inWatchlist}
+                            aria-label={
+                              inWatchlist
+                                ? `${displayLabel} already in watchlist`
+                                : `Add ${displayLabel} to watchlist`
+                            }
+                            onClick={() => onAddToWatchlist(pair.symbol, pair)}
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors ${
+                              inWatchlist
+                                ? 'text-[#089981]'
+                                : 'text-[#868993] hover:bg-[#2a2e39] hover:text-white'
+                            }`}
+                          >
+                            {inWatchlist ? (
+                              <Check className="h-3.5 w-3.5" />
+                            ) : (
+                              <Plus className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+
+              {/* Binance Spot Matches */}
+              {showBinanceSection && filteredBinance.length > 0 && (
+                <div data-testid="binance-search-results">
+                  <div className="flex items-center justify-between border-y border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+                    <span>Binance Spot</span>
+                    <span className="font-mono text-[10px] text-[#5d606b] normal-case">
+                      {filteredBinance.length} shown
+                    </span>
+                  </div>
+                  <ul className="divide-y divide-[#1e222d]">
+                    {filteredBinance.map((pair) => {
+                      const live = quotes[pair.symbol];
+                      const price = live?.price ?? pair.priceUsd;
+                      const changePct = live?.changePct ?? pair.change24h;
+                      const inWatchlist = watchlistSet.has(pair.symbol);
+                      const isSelected = pair.symbol === activeSymbol;
+                      const isUp = (changePct ?? 0) >= 0;
+
+                      return (
+                        <li
+                          key={pair.symbol}
+                          className={`flex items-center justify-between px-4 py-2 transition-colors ${
+                            isSelected ? 'bg-[#2962ff]/12' : 'hover:bg-[#1e222d]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectSymbol(pair.symbol, pair);
+                              onClose();
+                            }}
+                            className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span className="font-mono text-xs font-semibold text-white">
+                                {pair.symbol}
+                              </span>
+                              <span className="text-[11px] font-medium text-[#eab308]">
+                                Binance
+                              </span>
+                              <span className="truncate text-[11px] text-[#787b86]">Spot</span>
+                            </div>
+                            {price !== undefined && (
+                              <div className="flex shrink-0 items-center gap-3 font-mono text-xs tabular-nums">
+                                <span className="text-[#d1d4dc]">
+                                  {pair.quote === 'EUR' ? '€' : '$'}
+                                  {formatPrice(price, pair.pricePrecision)}
+                                </span>
+                                <span className={isUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+                                  {formatPercent(changePct)}
+                                </span>
+                              </div>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={inWatchlist}
+                            aria-label={
+                              inWatchlist
+                                ? `${pair.symbol} already in watchlist`
+                                : `Add ${pair.symbol} to watchlist`
+                            }
+                            onClick={() => onAddToWatchlist(pair.symbol, pair)}
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors ${
+                              inWatchlist
+                                ? 'text-[#089981]'
+                                : 'text-[#868993] hover:bg-[#2a2e39] hover:text-white'
+                            }`}
+                          >
+                            {inWatchlist ? (
+                              <Check className="h-3.5 w-3.5" />
+                            ) : (
+                              <Plus className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+
+              {/* Stocks & ETFs Matches (Yahoo Finance) */}
+              {showStockSection && (
+                <div data-testid="stock-search-results">
+                  <div className="flex items-center justify-between border-y border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+                    <span>
+                      {query.trim().length === 0 ? 'Popular Stocks & ETFs' : 'Stocks & ETFs'}
+                    </span>
+                    {stockLoading && <Loader2 className="h-3 w-3 animate-spin text-[#5b8cff]" />}
+                  </div>
+
+                  {stockError ? (
+                    <div className="px-4 py-3 text-center text-xs text-[#f23645]">{stockError}</div>
+                  ) : stockLoading && stockResults.length === 0 ? (
+                    <div className="px-4 py-3 text-center text-xs text-[#868993]">
+                      Searching stocks &amp; ETFs...
+                    </div>
+                  ) : stockResults.length === 0 ? (
+                    activeTab === 'STOCK' ? (
+                      <div className="p-6 text-center text-xs text-[#868993]">
+                        No matching stocks or ETFs found for &ldquo;{query.trim()}&rdquo;.
+                      </div>
+                    ) : null
+                  ) : (
+                    <ul className="divide-y divide-[#1e222d]">
+                      {stockResults.map((item) => {
+                        const quote = quotes[item.symbol];
+                        const inWatchlist = watchlistSet.has(item.symbol);
+                        const isSelected = item.symbol === activeSymbol;
+                        const isUp = (quote?.changePct ?? 0) >= 0;
+
+                        return (
+                          <li
+                            key={item.symbol}
+                            className={`flex items-center justify-between px-4 py-2 transition-colors ${
+                              isSelected ? 'bg-[#2962ff]/12' : 'hover:bg-[#1e222d]'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              data-testid={`stock-search-item-${item.symbol}`}
+                              onClick={() => {
+                                onSelectSymbol(item.symbol, undefined, item);
+                                onClose();
+                              }}
+                              className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-mono text-xs font-semibold text-white">
+                                    {item.symbol}
+                                  </span>
+                                  <span className="text-[11px] font-medium text-[#5b8cff]">
+                                    {item.quoteType === 'ETF' ? 'ETF' : 'Stock'}
+                                  </span>
+                                  {item.exchange && (
+                                    <span className="truncate text-[11px] text-[#787b86]">
+                                      · {item.exchange}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 truncate text-[11px] text-[#868993]">
+                                  {item.name}
+                                </div>
+                              </div>
+
+                              {quote && (
+                                <div className="flex shrink-0 items-center gap-3 font-mono text-xs tabular-nums">
+                                  <span className="text-[#d1d4dc]">
+                                    {getCurrencySymbol(quote.currency)}
+                                    {formatPrice(quote.price, 2)}
+                                  </span>
+                                  <span className={isUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+                                    {formatPercent(quote.changePct)}
+                                  </span>
+                                </div>
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={inWatchlist}
+                              aria-label={
+                                inWatchlist
+                                  ? `${item.symbol} already in watchlist`
+                                  : `Add ${item.symbol} to watchlist`
+                              }
+                              onClick={() => onAddToWatchlist(item.symbol, undefined, item)}
+                              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors ${
+                                inWatchlist
+                                  ? 'text-[#089981]'
+                                  : 'text-[#868993] hover:bg-[#2a2e39] hover:text-white'
+                              }`}
+                            >
+                              {inWatchlist ? (
+                                <Check className="h-3.5 w-3.5" />
+                              ) : (
+                                <Plus className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {/* On-Chain DEX Matches (non-CA text query) */}
+              {showDexSection && !queryIsAddress && (
+                <DexResultsSection
+                  dexResults={dexResults}
+                  dexLoading={dexLoading}
+                  dexError={dexError}
+                  quotes={quotes}
+                  watchlistSet={watchlistSet}
+                  activeSymbol={activeSymbol}
+                  hasOtherResults={
+                    filteredBinance.length > 0 ||
+                    filteredOkx.length > 0 ||
+                    stockResults.length > 0
+                  }
+                  isAddressLookup={false}
+                  onSelectSymbol={(sym, pair) => {
+                    onSelectSymbol(sym, pair);
+                    onClose();
+                  }}
+                  onAddToWatchlist={onAddToWatchlist}
+                />
+              )}
+
+              {/* Empty state when filtering specific CEX tabs */}
+              {activeTab === 'BINANCE' && filteredBinance.length === 0 && (
+                <div className="p-6 text-center text-xs text-[#868993]">
+                  No matching Binance spot pairs found. Try{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('OKX')}
+                    className="text-[#5b8cff] underline hover:text-white"
+                  >
+                    OKX
+                  </button>{' '}
+                  or{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('DEX')}
+                    className="text-[#5b8cff] underline hover:text-white"
+                  >
+                    On-Chain DEX
+                  </button>{' '}
+                  for coins not listed on Binance.
+                </div>
+              )}
+
+              {activeTab === 'OKX' && filteredOkx.length === 0 && (
+                <div className="p-6 text-center text-xs text-[#868993]">
+                  No matching OKX spot pairs found. Switch to{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('ALL')}
+                    className="text-[#5b8cff] underline hover:text-white"
+                  >
+                    All
+                  </button>{' '}
+                  or paste a contract address under{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('DEX')}
+                    className="text-[#5b8cff] underline hover:text-white"
+                  >
+                    On-Chain DEX
+                  </button>
+                  .
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface DexResultsSectionProps {
+  dexResults: MarketPair[];
+  dexLoading: boolean;
+  dexError: string | null;
+  quotes: Record<string, TickerQuote>;
+  watchlistSet: Set<string>;
+  activeSymbol: string;
+  hasOtherResults: boolean;
+  isAddressLookup: boolean;
+  onSelectSymbol: (symbol: string, pair: MarketPair) => void;
+  onAddToWatchlist: (symbol: string, pair: MarketPair) => void;
+}
+
+function DexResultsSection({
+  dexResults,
+  dexLoading,
+  dexError,
+  quotes,
+  watchlistSet,
+  activeSymbol,
+  hasOtherResults,
+  isAddressLookup,
+  onSelectSymbol,
+  onAddToWatchlist,
+}: DexResultsSectionProps) {
+  return (
+    <div data-testid="dex-search-results">
+      <div className="flex items-center justify-between border-y border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+        <span>
+          {isAddressLookup ? 'On-Chain DEX Pools · Contract Lookup' : 'On-Chain DEX Pools'}
+        </span>
+        {dexLoading && <Loader2 className="h-3 w-3 animate-spin text-[#5b8cff]" />}
+      </div>
+
+      {dexError ? (
+        <div className="px-4 py-4 text-center text-xs text-[#f23645]">{dexError}</div>
+      ) : dexLoading && dexResults.length === 0 ? (
+        <div className="px-4 py-4 text-center text-xs text-[#868993]">
+          {isAddressLookup
+            ? 'Querying GeckoTerminal token pools across chains...'
+            : 'Searching on-chain pools...'}
+        </div>
+      ) : dexResults.length === 0 ? (
+        !hasOtherResults ? (
+          <div className="p-6 text-center text-xs text-[#868993]">
+            No matching pools found for this query or contract address.
+          </div>
+        ) : (
+          <div className="px-4 py-3 text-center text-xs text-[#787b86]">
+            No on-chain DEX pools matched.
+          </div>
+        )
+      ) : (
+        <ul className="divide-y divide-[#1e222d]">
+          {dexResults.map((pair) => {
+            const live = quotes[pair.symbol];
+            const price = live?.price ?? pair.priceUsd;
+            const changePct = live?.changePct ?? pair.change24h;
+            const inWatchlist = watchlistSet.has(pair.symbol);
+            const isSelected = pair.symbol === activeSymbol;
+            const isUp = (changePct ?? 0) >= 0;
+            const displayLabel = formatSymbolDisplay(pair.symbol);
+            const tokenAddressShort = pair.tokenAddress
+              ? shortenAddress(pair.tokenAddress)
+              : pair.poolAddress
+                ? shortenAddress(pair.poolAddress)
+                : null;
+
+            return (
+              <li
+                key={pair.symbol}
+                className={`flex items-center justify-between px-4 py-2 transition-colors ${
+                  isSelected ? 'bg-[#2962ff]/12' : 'hover:bg-[#1e222d]'
+                }`}
+              >
+                <button
+                  type="button"
+                  data-testid="dex-search-item"
+                  onClick={() => onSelectSymbol(pair.symbol, pair)}
+                  className="flex min-w-0 flex-1 items-center justify-between gap-3 pr-3 text-left"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="font-mono text-xs font-semibold text-white">
+                        {displayLabel}
+                      </span>
+                      {pair.name && pair.name.toUpperCase() !== pair.base && (
+                        <span className="truncate text-[11px] text-[#d1d4dc]">{pair.name}</span>
+                      )}
+                      <span className="font-mono text-[10px] font-semibold text-[#5b8cff]">
+                        {pair.chainLabel ? `${pair.chainLabel} · DEX` : 'DEX'}
+                      </span>
+                      {pair.dexId && (
+                        <span className="truncate text-[11px] text-[#787b86]">{pair.dexId}</span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-[#787b86] tabular-nums">
+                      {tokenAddressShort && <span>{tokenAddressShort}</span>}
+                      {pair.liquidityUsd !== undefined && pair.liquidityUsd > 0 && (
+                        <span>Liq ${formatVolume(pair.liquidityUsd)}</span>
+                      )}
+                      {pair.volume24hUsd !== undefined && pair.volume24hUsd > 0 && (
+                        <span>24h Vol ${formatVolume(pair.volume24hUsd)}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {price !== undefined && (
+                    <div className="flex shrink-0 items-center gap-3 font-mono text-xs tabular-nums">
+                      <span className="text-[#d1d4dc]">
+                        ${formatPrice(price, pair.pricePrecision)}
+                      </span>
+                      <span className={isUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+                        {formatPercent(changePct)}
+                      </span>
+                    </div>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={inWatchlist}
+                  aria-label={
+                    inWatchlist
+                      ? `${displayLabel} already in watchlist`
+                      : `Add ${displayLabel} to watchlist`
+                  }
+                  onClick={() => onAddToWatchlist(pair.symbol, pair)}
+                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors ${
+                    inWatchlist
+                      ? 'text-[#089981]'
+                      : 'text-[#868993] hover:bg-[#2a2e39] hover:text-white'
+                  }`}
+                >
+                  {inWatchlist ? (
+                    <Check className="h-3.5 w-3.5" />
+                  ) : (
+                    <Plus className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}

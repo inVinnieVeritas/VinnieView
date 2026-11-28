@@ -1,0 +1,556 @@
+import { registerOverlay, type KLineData } from 'klinecharts';
+import type { EmojiMarkerExtendData } from '../types/trading';
+import { formatPrice } from './market';
+import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
+
+export interface EmojiCategory {
+  id: string;
+  label: string;
+  items: readonly string[];
+}
+
+export const EMOJI_CATEGORIES: readonly EmojiCategory[] = [
+  {
+    id: 'symbols',
+    label: 'Symbols & Flags',
+    items: [
+      '🏁',
+      '✅',
+      '❌',
+      '✈️',
+      '🚀',
+      '🎯',
+      '⚠️',
+      '❓',
+      '❗',
+      '⭐',
+      '🔥',
+      '📍',
+      '🔒',
+      '⬆️',
+      '⬇️',
+      '➡️',
+      '⬅️',
+    ],
+  },
+  {
+    id: 'gestures',
+    label: 'Gestures & Smileys',
+    items: ['👍', '👎', '👀', '💀', '🤡', '😎', '🤑', '😱'],
+  },
+  {
+    id: 'finance',
+    label: 'Currency & Finance',
+    items: ['💰', '💵', '🪙', '📈', '📉', '💎', '🐻', '🐂'],
+  },
+] as const;
+
+export const EMOJI_SIZE_PRESETS = [
+  { label: 'S', size: 18 },
+  { label: 'M', size: 24 },
+  { label: 'L', size: 32 },
+  { label: 'XL', size: 42 },
+] as const;
+
+export const RECENT_EMOJIS_STORAGE_KEY = 'vinnieview_recent_emojis_v1';
+const MAX_RECENT_EMOJIS = 8;
+
+export function loadRecentEmojis(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(RECENT_EMOJIS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .slice(0, MAX_RECENT_EMOJIS);
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentEmoji(symbol: string): string[] {
+  const clean = symbol.trim();
+  if (!clean) return loadRecentEmojis();
+  const next = [clean, ...loadRecentEmojis().filter((item) => item !== clean)].slice(
+    0,
+    MAX_RECENT_EMOJIS
+  );
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(RECENT_EMOJIS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+  return next;
+}
+
+export const FIBONACCI_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1] as const;
+
+export function computeFibonacciLevels(startPrice: number, endPrice: number) {
+  const diff = startPrice - endPrice;
+  return FIBONACCI_LEVELS.map((ratio) => ({
+    ratio,
+    price: endPrice + diff * ratio,
+  }));
+}
+
+export function formatMeasureElapsed(durationMs: number): string {
+  const absMs = Math.max(0, Math.abs(durationMs));
+  const totalMinutes = Math.round(absMs / 60_000);
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m`;
+  }
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  if (totalHours < 24) {
+    return remMinutes > 0 ? `${totalHours}h ${remMinutes}m` : `${totalHours}h`;
+  }
+  const totalDays = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  if (totalDays >= 7 || remHours === 0) {
+    return `${totalDays}d`;
+  }
+  return `${totalDays}d ${remHours}h`;
+}
+
+export interface MeasureMetrics {
+  priceDiff: number;
+  pctChange: number;
+  isUp: boolean;
+  barCount: number;
+  elapsedLabel: string;
+  priceLineText: string;
+  timeLineText: string;
+}
+
+function findNearestBarIndex(bars: KLineData[], timestamp: number): number | null {
+  if (bars.length === 0) return null;
+  let lo = 0;
+  let hi = bars.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const t = bars[mid].timestamp;
+    if (t === timestamp) return mid;
+    if (t < timestamp) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  if (lo >= bars.length) return bars.length - 1;
+  if (hi < 0) return 0;
+  return Math.abs(bars[lo].timestamp - timestamp) < Math.abs(bars[hi].timestamp - timestamp)
+    ? lo
+    : hi;
+}
+
+export function computeMeasureMetrics(params: {
+  startValue: number;
+  endValue: number;
+  startTimestamp?: number;
+  endTimestamp?: number;
+  startDataIndex?: number;
+  endDataIndex?: number;
+  bars?: KLineData[];
+  pricePrecision?: number;
+}): MeasureMetrics {
+  const {
+    startValue,
+    endValue,
+    startTimestamp,
+    endTimestamp,
+    startDataIndex,
+    endDataIndex,
+    bars = [],
+    pricePrecision = 2,
+  } = params;
+
+  const priceDiff = endValue - startValue;
+  const pctChange = startValue !== 0 ? (priceDiff / startValue) * 100 : 0;
+  const isUp = priceDiff >= 0;
+
+  let barCount = 0;
+  if (typeof startDataIndex === 'number' && typeof endDataIndex === 'number') {
+    barCount = Math.abs(Math.round(endDataIndex - startDataIndex));
+  } else if (
+    typeof startTimestamp === 'number' &&
+    typeof endTimestamp === 'number' &&
+    bars.length > 0
+  ) {
+    const i0 = findNearestBarIndex(bars, startTimestamp);
+    const i1 = findNearestBarIndex(bars, endTimestamp);
+    if (i0 !== null && i1 !== null) {
+      barCount = Math.abs(i1 - i0);
+    }
+  }
+
+  let elapsedMs = 0;
+  if (typeof startTimestamp === 'number' && typeof endTimestamp === 'number') {
+    elapsedMs = Math.abs(endTimestamp - startTimestamp);
+  }
+  const elapsedLabel = formatMeasureElapsed(elapsedMs);
+
+  const sign = priceDiff >= 0 ? '+' : '-';
+  const pctSign = pctChange >= 0 ? '+' : '';
+  const priceLineText = `${sign}${formatPrice(Math.abs(priceDiff), pricePrecision)} (${pctSign}${pctChange.toFixed(2)}%)`;
+  const barWord = barCount === 1 ? 'bar' : 'bars';
+  const timeLineText = `${barCount} ${barWord}, ${elapsedLabel}`;
+
+  return {
+    priceDiff,
+    pctChange,
+    isUp,
+    barCount,
+    elapsedLabel,
+    priceLineText,
+    timeLineText,
+  };
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : '#2962ff';
+  const r = parseInt(clean.slice(1, 3), 16);
+  const g = parseInt(clean.slice(3, 5), 16);
+  const b = parseInt(clean.slice(5, 7), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+let overlaysRegistered = false;
+
+export function registerCustomOverlays(): void {
+  if (overlaysRegistered) return;
+  overlaysRegistered = true;
+
+  // 1. Custom 1-point Emoji & Icon Marker overlay
+  registerOverlay<EmojiMarkerExtendData>({
+    name: 'emojiMarker',
+    totalStep: 2,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: false,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ coordinates, overlay }) => {
+      if (coordinates.length === 0) return [];
+      const data = sanitizeEmojiExtendData(overlay.extendData) ?? {
+        symbol: '🚀',
+        fontSize: DEFAULT_EMOJI_FONT_SIZE,
+        color: DEFAULT_EMOJI_COLOR,
+      };
+      const coord = coordinates[0];
+      return [
+        {
+          type: 'text',
+          attrs: {
+            x: coord.x,
+            y: coord.y,
+            text: data.symbol,
+            align: 'center',
+            baseline: 'middle',
+          },
+          styles: {
+            color: data.color,
+            size: data.fontSize,
+            family: '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif',
+            backgroundColor: 'transparent',
+            borderColor: 'transparent',
+            borderSize: 0,
+            paddingLeft: 4,
+            paddingRight: 4,
+            paddingTop: 4,
+            paddingBottom: 4,
+          },
+        },
+      ];
+    },
+  });
+
+  // 2. Temporary TradingView-style Measuring Tape / Ruler overlay
+  registerOverlay({
+    name: 'measureTool',
+    totalStep: 3,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: true,
+    needDefaultYAxisFigure: true,
+    createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
+      if (coordinates.length < 2) return [];
+      const [c0, c1] = coordinates;
+      const [p0, p1] = overlay.points;
+      if (typeof p0?.value !== 'number' || typeof p1?.value !== 'number') {
+        return [];
+      }
+
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const metrics = computeMeasureMetrics({
+        startValue: p0.value,
+        endValue: p1.value,
+        startTimestamp: p0.timestamp,
+        endTimestamp: p1.timestamp,
+        startDataIndex: p0.dataIndex,
+        endDataIndex: p1.dataIndex,
+        bars: chart.getDataList(),
+        pricePrecision: precision,
+      });
+
+      const accent = metrics.isUp ? '#089981' : '#f23645';
+      const fill = metrics.isUp ? 'rgba(8, 153, 129, 0.16)' : 'rgba(242, 54, 69, 0.16)';
+
+      const minX = Math.min(c0.x, c1.x);
+      const maxX = Math.max(c0.x, c1.x);
+      const minY = Math.min(c0.y, c1.y);
+      const maxY = Math.max(c0.y, c1.y);
+      const width = Math.max(1, maxX - minX);
+      const height = Math.max(1, maxY - minY);
+      const midX = (minX + maxX) / 2;
+      const midY = (minY + maxY) / 2;
+
+      // Measure badge dimensions and clamp cleanly inside chart bounds
+      const maxChars = Math.max(metrics.priceLineText.length, metrics.timeLineText.length);
+      const badgeW = Math.max(146, Math.round(maxChars * 6.8 + 20));
+      const badgeH = 38;
+      const desiredX = midX - badgeW / 2;
+      const badgeX = Math.max(8, Math.min(bounding.width - badgeW - 8, desiredX));
+      const desiredY = metrics.isUp ? minY - badgeH - 8 : maxY + 8;
+      const badgeY = Math.max(8, Math.min(bounding.height - badgeH - 8, desiredY));
+      const badgeCenterX = badgeX + badgeW / 2;
+
+      return [
+        // Translucent shaded region
+        {
+          type: 'rect',
+          ignoreEvent: true,
+          attrs: {
+            x: minX,
+            y: minY,
+            width,
+            height,
+          },
+          styles: {
+            style: 'stroke_fill',
+            color: fill,
+            borderColor: accent,
+            borderSize: 1,
+            borderStyle: 'solid',
+          },
+        },
+        // Dashed horizontal & vertical midpoint crosshairs
+        {
+          type: 'line',
+          ignoreEvent: true,
+          attrs: [
+            {
+              coordinates: [
+                { x: minX, y: midY },
+                { x: maxX, y: midY },
+              ],
+            },
+            {
+              coordinates: [
+                { x: midX, y: minY },
+                { x: midX, y: maxY },
+              ],
+            },
+          ],
+          styles: {
+            style: 'dashed',
+            dashedValue: [4, 4],
+            color: accent,
+            size: 1,
+          },
+        },
+        // Label badge background
+        {
+          type: 'rect',
+          ignoreEvent: true,
+          attrs: {
+            x: badgeX,
+            y: badgeY,
+            width: badgeW,
+            height: badgeH,
+          },
+          styles: {
+            style: 'fill',
+            color: accent,
+            borderRadius: 4,
+          },
+        },
+        // Label line 1: Price delta & percentage
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: badgeCenterX,
+            y: badgeY + 12,
+            text: metrics.priceLineText,
+            align: 'center',
+            baseline: 'middle',
+          },
+          styles: {
+            color: '#ffffff',
+            size: 11,
+            weight: '600',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: 'transparent',
+            borderSize: 0,
+          },
+        },
+        // Label line 2: Bar count & elapsed time
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: badgeCenterX,
+            y: badgeY + 26,
+            text: metrics.timeLineText,
+            align: 'center',
+            baseline: 'middle',
+          },
+          styles: {
+            color: 'rgba(255, 255, 255, 0.92)',
+            size: 10,
+            weight: '500',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: 'transparent',
+            borderSize: 0,
+          },
+        },
+      ];
+    },
+  });
+
+  // 3. TradingView-polished Fibonacci Retracement (overrides built-in fibonacciLine)
+  registerOverlay({
+    name: 'fibonacciLine',
+    totalStep: 3,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: true,
+    needDefaultYAxisFigure: true,
+    createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
+      if (coordinates.length < 2) return [];
+      const [c0, c1] = coordinates;
+      const [p0, p1] = overlay.points;
+      if (typeof p0?.value !== 'number' || typeof p1?.value !== 'number') {
+        return [];
+      }
+
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const lineColor =
+        typeof overlay.styles?.line?.color === 'string' &&
+        /^#[0-9a-fA-F]{6}$/.test(overlay.styles.line.color)
+          ? overlay.styles.line.color
+          : '#2962ff';
+      const lineSize =
+        typeof overlay.styles?.line?.size === 'number' && Number.isFinite(overlay.styles.line.size)
+          ? overlay.styles.line.size
+          : 1.5;
+      const lineStyle = overlay.styles?.line?.style === 'dashed' ? 'dashed' : 'solid';
+      const dashedValue = lineStyle === 'dashed' ? [6, 4] : [0, 0];
+
+      const startX = Math.min(c0.x, c1.x);
+      const endX = Math.max(c0.x, c1.x);
+      const spanWidth = Math.max(40, endX - startX);
+      const drawEndX = Math.min(bounding.width, startX + spanWidth);
+
+      const yDiff = c0.y - c1.y;
+      const levels = computeFibonacciLevels(p0.value, p1.value);
+
+      const zoneRects: Array<{ x: number; y: number; width: number; height: number }> = [];
+      const levelLines: Array<{ coordinates: Array<{ x: number; y: number }> }> = [];
+      const levelTexts: Array<{
+        x: number;
+        y: number;
+        text: string;
+        align: CanvasTextAlign;
+        baseline: CanvasTextBaseline;
+      }> = [];
+
+      const levelYs = levels.map((lvl) => c1.y + yDiff * lvl.ratio);
+
+      for (let i = 0; i < levels.length; i++) {
+        const lvl = levels[i];
+        const y = levelYs[i];
+
+        levelLines.push({
+          coordinates: [
+            { x: startX, y },
+            { x: drawEndX, y },
+          ],
+        });
+
+        levelTexts.push({
+          x: startX + 6,
+          y: y - 2,
+          text: `${lvl.ratio} (${formatPrice(lvl.price, precision)})`,
+          align: 'left',
+          baseline: 'bottom',
+        });
+
+        if (i < levels.length - 1 && i % 2 === 0) {
+          const yNext = levelYs[i + 1];
+          zoneRects.push({
+            x: startX,
+            y: Math.min(y, yNext),
+            width: Math.max(1, drawEndX - startX),
+            height: Math.max(1, Math.abs(yNext - y)),
+          });
+        }
+      }
+
+      return [
+        // Subtle alternating translucent TradingView zone fills
+        {
+          type: 'rect',
+          ignoreEvent: true,
+          attrs: zoneRects,
+          styles: {
+            style: 'fill',
+            color: hexToRgba(lineColor, 0.08),
+          },
+        },
+        // Dashed diagonal anchor trendline connecting points A & B
+        {
+          type: 'line',
+          ignoreEvent: true,
+          attrs: {
+            coordinates: [c0, c1],
+          },
+          styles: {
+            style: 'dashed',
+            dashedValue: [4, 4],
+            color: hexToRgba(lineColor, 0.55),
+            size: 1,
+          },
+        },
+        // Main Fibonacci horizontal retracement levels (clickable & draggable)
+        {
+          type: 'line',
+          attrs: levelLines,
+          styles: {
+            style: lineStyle,
+            dashedValue,
+            color: lineColor,
+            size: lineSize,
+          },
+        },
+        // Crisp TradingView ratio + exact price labels
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: levelTexts,
+          styles: {
+            color: lineColor,
+            size: 11,
+            weight: '500',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: 'rgba(19, 23, 34, 0.72)',
+            borderColor: 'transparent',
+            borderSize: 0,
+            borderRadius: 2,
+            paddingLeft: 4,
+            paddingRight: 4,
+            paddingTop: 1,
+            paddingBottom: 1,
+          },
+        },
+      ];
+    },
+  });
+}

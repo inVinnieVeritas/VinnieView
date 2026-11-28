@@ -1,0 +1,152 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Per-user trading workspace preferences including active crypto (Binance/OKX/DEX) or stock/ETF symbol, timeframe, custom watchlist, indicator settings, and chart display options including price scale. Contains no PII.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "activeSymbol": {
+          "type": "string",
+          "description": "Currently selected Binance spot pair (e.g., BTCUSDT), OKX spot pair (e.g., OKX:LIT-USDT), canonical on-chain DEX symbol (e.g., DEX:solana:GRASS:<poolAddress>), or stock/ETF ticker (e.g., AAPL, BRK-B, IWDA.AS).",
+          "minLength": 1,
+          "maxLength": 110,
+          "pattern": "^([A-Z0-9]{1,16}(USDT|USDC|EUR)|OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)|DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}|[A-Z0-9^][A-Z0-9.\\-^]{0,19})$"
+        },
+        "activeInterval": {
+          "type": "string",
+          "description": "Currently selected candle timeframe.",
+          "enum": ["1m", "5m", "15m", "1h", "4h", "1d", "1w"]
+        },
+        "watchlist": {
+          "type": "array",
+          "description": "Ordered list of crypto (Binance/OKX/DEX) and stock/ETF symbols in the user's watchlist (up to 200 items)."
+        },
+        "indicators": {
+          "type": "object",
+          "description": "Active indicator toggles and periods (EMA, SMA, BOLL, VOL, RSI, MACD)."
+        },
+        "display": {
+          "type": "object",
+          "description": "Chart visual display settings (showGrid, candleType, priceScale)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the workspace was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the workspace was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "activeSymbol",
+        "activeInterval",
+        "watchlist",
+        "indicators",
+        "display",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SymbolDrawings": {
+      "title": "SymbolDrawings",
+      "description": "Serialized chart overlay drawings persisted per crypto (Binance/OKX/DEX) or stock/ETF trading symbol so annotations remain visible across all timeframes and sync live across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the drawing owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Binance spot trading pair (e.g., BTCUSDT), OKX spot pair (e.g., OKX:LIT-USDT), canonical DEX symbol, or stock/ETF ticker (e.g., AAPL, BRK-B, IWDA.AS).",
+          "minLength": 1,
+          "maxLength": 110,
+          "pattern": "^([A-Z0-9]{1,16}(USDT|USDC|EUR)|OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)|DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}|[A-Z0-9^][A-Z0-9.\\-^]{0,19})$"
+        },
+        "drawings": {
+          "type": "array",
+          "description": "List of serialized klinecharts overlay definitions including trendlines, fibonacciLine, simpleAnnotation, and emojiMarker with native extendData map { symbol, fontSize, color } (up to 500 items; temporary measureTool is never persisted)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the drawing set was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the drawing set was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "drawings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PortfolioHoldings": {
+      "title": "PortfolioHoldings",
+      "description": "Per-user portfolio holdings document tracking crypto and stock/ETF positions (quantity, average buy price, currency, optional notes) for live unrealized PnL calculation.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the portfolio owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "holdings": {
+          "type": "array",
+          "description": "List of portfolio holding objects ({ id, symbol, assetType, quantity, avgBuyPrice, currency, notes? }, up to 200 items)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the portfolio document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the portfolio document was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "holdings",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Owner-isolated workspace configuration document keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/symbolDrawings/{symbolKey}": {
+      "schema": { "$ref": "#/entities/SymbolDrawings" },
+      "description": "Owner-isolated per-symbol drawing collections keyed by sanitized symbol key (e.g., BTCUSDT, AAPL, BRK_B)."
+    },
+    "/users/{userId}/portfolio/{docId}": {
+      "schema": { "$ref": "#/entities/PortfolioHoldings" },
+      "description": "Owner-isolated singleton portfolio holdings document at /users/{userId}/portfolio/holdings."
+    }
+  }
+}

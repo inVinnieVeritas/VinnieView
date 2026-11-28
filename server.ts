@@ -1,0 +1,2055 @@
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const PAIRS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const LATEST_KLINES_CACHE_TTL_MS = 10 * 1000; // 10 seconds
+const HISTORY_KLINES_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes for historical pages
+const BINANCE_BASE_URL = 'https://data-api.binance.vision/api/v3';
+const BINANCE_TICKERS_CACHE_TTL_MS = 20 * 1000; // 20 seconds
+const OKX_BASE_URL = 'https://www.okx.com/api/v5';
+const OKX_TICKERS_CACHE_TTL_MS = 20 * 1000; // 20 seconds
+const OKX_LATEST_KLINES_CACHE_TTL_MS = 8 * 1000; // 8 seconds
+const OKX_INST_ID_REGEX = /^[A-Z0-9]{1,20}-(USDT|USDC|EUR)$/;
+const DEXSCREENER_BASE_URL = 'https://api.dexscreener.com/latest/dex';
+const GECKOTERMINAL_BASE_URL = 'https://api.geckoterminal.com/api/v2';
+const DEX_SEARCH_CACHE_TTL_MS = 30 * 1000; // 30 seconds
+const DEX_QUOTE_CACHE_TTL_MS = 5 * 1000; // 5 seconds
+const DEX_LATEST_KLINES_CACHE_TTL_MS = 15 * 1000; // 15 seconds
+const YAHOO_SEARCH_URL = 'https://query1.finance.yahoo.com/v1/finance/search';
+const YAHOO_CHART_BASE_URL = 'https://query1.finance.yahoo.com/v8/finance/chart';
+const YAHOO_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const STOCK_SEARCH_CACHE_TTL_MS = 60 * 1000; // 60 seconds
+const STOCK_QUOTE_CACHE_TTL_MS = 15 * 1000; // 15 seconds
+const STOCK_LATEST_KLINES_CACHE_TTL_MS = 20 * 1000; // 20 seconds
+const ALLOWED_QUOTES = new Set(['USDT', 'USDC', 'EUR']);
+const ALLOWED_INTERVALS = new Set(['1m', '5m', '15m', '1h', '4h', '1d', '1w']);
+const OKX_BAR_MAP: Record<string, string> = {
+  '1m': '1m',
+  '5m': '5m',
+  '15m': '15m',
+  '1h': '1H',
+  '1H': '1H',
+  '4h': '4H',
+  '4H': '4H',
+  '1d': '1Dutc',
+  '1D': '1Dutc',
+  '1Dutc': '1Dutc',
+  '1w': '1Wutc',
+  '1W': '1Wutc',
+  '1Wutc': '1Wutc',
+};
+const ALLOWED_STOCK_QUOTE_TYPES = new Set(['EQUITY', 'ETF', 'INDEX', 'MUTUALFUND']);
+const STOCK_SYMBOL_REGEX = /^[A-Z0-9^][A-Z0-9.\-^]{0,19}$/;
+const DEFAULT_PRIORITY = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'BTCEUR'];
+const DEFAULT_OKX_PRIORITY = ['OKX:LIT-USDT', 'OKX:BTC-USDT', 'OKX:ETH-USDT', 'OKX:SOL-USDT', 'OKX:HYPE-USDT', 'OKX:SUI-USDT'];
+const DEFAULT_EVM_NETWORKS: DexNetwork[] = ['eth', 'base', 'arbitrum', 'bsc'];
+
+type DexNetwork =
+  | 'solana'
+  | 'eth'
+  | 'base'
+  | 'arbitrum'
+  | 'bsc'
+  | 'polygon'
+  | 'avax'
+  | 'optimism'
+  | 'sui'
+  | 'ton';
+
+const DEX_NETWORK_CONFIG: Record<
+  DexNetwork,
+  { label: string; gtSlug: string; dsChain: string }
+> = {
+  solana: { label: 'SOL', gtSlug: 'solana', dsChain: 'solana' },
+  eth: { label: 'ETH', gtSlug: 'eth', dsChain: 'ethereum' },
+  base: { label: 'BASE', gtSlug: 'base', dsChain: 'base' },
+  arbitrum: { label: 'ARB', gtSlug: 'arbitrum', dsChain: 'arbitrum' },
+  bsc: { label: 'BSC', gtSlug: 'bsc', dsChain: 'bsc' },
+  polygon: { label: 'POL', gtSlug: 'polygon_pos', dsChain: 'polygon' },
+  avax: { label: 'AVAX', gtSlug: 'avax', dsChain: 'avalanche' },
+  optimism: { label: 'OP', gtSlug: 'optimism', dsChain: 'optimism' },
+  sui: { label: 'SUI', gtSlug: 'sui-network', dsChain: 'sui' },
+  ton: { label: 'TON', gtSlug: 'ton', dsChain: 'ton' },
+};
+
+const DS_CHAIN_TO_NETWORK = new Map<string, DexNetwork>(
+  Object.entries(DEX_NETWORK_CONFIG).map(([net, cfg]) => [cfg.dsChain, net as DexNetwork])
+);
+
+const DEX_SYMBOL_REGEX =
+  /^DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):([A-Z0-9]{1,16}):([a-zA-Z0-9]{20,66})$/;
+
+interface MarketPairRecord {
+  symbol: string;
+  base: string;
+  quote: 'USDT' | 'USDC' | 'EUR' | 'USD';
+  pricePrecision: number;
+  volumePrecision: number;
+  source?: 'binance' | 'okx' | 'dex';
+  instId?: string;
+  name?: string;
+  network?: DexNetwork;
+  chainLabel?: string;
+  dexId?: string;
+  tokenAddress?: string;
+  poolAddress?: string;
+  liquidityUsd?: number;
+  volume24hUsd?: number;
+  priceUsd?: number;
+  change24h?: number;
+}
+
+interface OhlcBarRecord {
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+interface DexQuoteRecord {
+  symbol: string;
+  price: number;
+  changePct: number;
+  volume24h?: number;
+  updatedAt: number;
+}
+
+interface BinanceFilterRaw {
+  filterType?: string;
+  tickSize?: string;
+  stepSize?: string;
+}
+
+interface BinanceSymbolRaw {
+  symbol?: string;
+  status?: string;
+  baseAsset?: string;
+  quoteAsset?: string;
+  isSpotTradingAllowed?: boolean;
+  filters?: BinanceFilterRaw[];
+}
+
+interface DexScreenerPairRaw {
+  chainId?: string;
+  dexId?: string;
+  pairAddress?: string;
+  baseToken?: { address?: string; name?: string; symbol?: string };
+  quoteToken?: { address?: string; name?: string; symbol?: string };
+  priceUsd?: string;
+  priceChange?: { h24?: number };
+  volume?: { h24?: number };
+  liquidity?: { usd?: number };
+}
+
+interface StockSearchItem {
+  symbol: string;
+  name: string;
+  exchange: string;
+  quoteType: string;
+  assetType: 'stock';
+}
+
+interface StockQuoteRecord {
+  symbol: string;
+  price: number;
+  previousClose: number;
+  changePct: number;
+  currency: string;
+  name?: string;
+  exchange?: string;
+  updatedAt: number;
+}
+
+interface YahooSearchQuoteRaw {
+  symbol?: string;
+  shortname?: string;
+  longname?: string;
+  exchDisp?: string;
+  exchange?: string;
+  quoteType?: string;
+}
+
+interface YahooChartResponseRaw {
+  chart?: {
+    result?: Array<{
+      meta?: {
+        symbol?: string;
+        currency?: string;
+        shortName?: string;
+        longName?: string;
+        exchangeName?: string;
+        regularMarketPrice?: number;
+        previousClose?: number;
+        chartPreviousClose?: number;
+        firstTradeDate?: number;
+      };
+      timestamp?: number[];
+      indicators?: {
+        quote?: Array<{
+          open?: Array<number | null>;
+          high?: Array<number | null>;
+          low?: Array<number | null>;
+          close?: Array<number | null>;
+          volume?: Array<number | null>;
+        }>;
+      };
+    }>;
+    error?: { code?: string; description?: string } | null;
+  };
+}
+
+interface OkxInstrumentRaw {
+  instId?: string;
+  baseCcy?: string;
+  quoteCcy?: string;
+  state?: string;
+  tickSz?: string;
+  lotSz?: string;
+}
+
+interface OkxTickerRaw {
+  instId?: string;
+  last?: string;
+  open24h?: string;
+}
+
+interface GeckoIncludedItemRaw {
+  id?: string;
+  type?: string;
+  attributes?: {
+    address?: string;
+    name?: string;
+    symbol?: string;
+  };
+}
+
+interface GeckoPoolItemRaw {
+  id?: string;
+  attributes?: {
+    address?: string;
+    name?: string;
+    base_token_price_usd?: string;
+    quote_token_price_usd?: string;
+    reserve_in_usd?: string;
+    volume_usd?: { h24?: string };
+    price_change_percentage?: { h24?: string };
+  };
+  relationships?: {
+    base_token?: { data?: { id?: string } };
+    quote_token?: { data?: { id?: string } };
+    dex?: { data?: { id?: string } };
+  };
+}
+
+let pairsCache: {
+  pairs: MarketPairRecord[];
+  bySymbol: Map<string, MarketPairRecord>;
+  cachedAt: number;
+} | null = null;
+
+let binanceTickersCache: {
+  bySymbol: Map<string, { price: number; change24h: number }>;
+  cachedAt: number;
+} | null = null;
+
+let okxPairsCache: {
+  pairs: MarketPairRecord[];
+  byInstId: Map<string, MarketPairRecord>;
+  cachedAt: number;
+} | null = null;
+
+let okxTickersCache: {
+  byInstId: Map<string, { price: number; change24h: number }>;
+  cachedAt: number;
+} | null = null;
+
+const klinesCache = new Map<
+  string,
+  {
+    bars: OhlcBarRecord[];
+    pricePrecision: number;
+    volumePrecision: number;
+    currency?: string;
+    hasMore?: boolean;
+    cachedAt: number;
+    ttl: number;
+  }
+>();
+const dexSearchCache = new Map<string, { pairs: MarketPairRecord[]; cachedAt: number }>();
+const dexQuoteCache = new Map<string, { quote: DexQuoteRecord; cachedAt: number }>();
+const stockSearchCache = new Map<string, { results: StockSearchItem[]; cachedAt: number }>();
+const stockQuoteCache = new Map<string, { quote: StockQuoteRecord; cachedAt: number }>();
+
+function stepSizeToPrecision(stepSize: string | undefined, fallback: number): number {
+  if (!stepSize) return fallback;
+  const trimmed = stepSize.replace(/0+$/, '');
+  const dotIdx = trimmed.indexOf('.');
+  if (dotIdx === -1) return 0;
+  return Math.max(0, Math.min(8, trimmed.length - dotIdx - 1));
+}
+
+function inferPricePrecision(price: number): number {
+  if (!Number.isFinite(price) || price === 0) return 2;
+  const abs = Math.abs(price);
+  if (abs >= 1000) return 2;
+  if (abs >= 10) return 3;
+  if (abs >= 0.1) return 4;
+  if (abs >= 0.001) return 6;
+  return 8;
+}
+
+function normalizeBinanceExchangeInfo(symbols: BinanceSymbolRaw[]): MarketPairRecord[] {
+  const seen = new Set<string>();
+  const pairs: MarketPairRecord[] = [];
+
+  for (const info of symbols) {
+    if (!info || info.status !== 'TRADING') continue;
+    if (info.isSpotTradingAllowed === false) continue;
+
+    const symbol = typeof info.symbol === 'string' ? info.symbol.trim().toUpperCase() : '';
+    const base = typeof info.baseAsset === 'string' ? info.baseAsset.trim().toUpperCase() : '';
+    const quote = typeof info.quoteAsset === 'string' ? info.quoteAsset.trim().toUpperCase() : '';
+
+    if (!symbol || !base || !ALLOWED_QUOTES.has(quote)) continue;
+    if (seen.has(symbol)) continue;
+    seen.add(symbol);
+
+    const filters = Array.isArray(info.filters) ? info.filters : [];
+    const priceFilter = filters.find((f) => f?.filterType === 'PRICE_FILTER');
+    const lotFilter = filters.find((f) => f?.filterType === 'LOT_SIZE');
+
+    const pricePrecision = stepSizeToPrecision(priceFilter?.tickSize, 2);
+    const volumePrecision = stepSizeToPrecision(lotFilter?.stepSize, 4);
+
+    pairs.push({
+      symbol,
+      base,
+      quote: quote as 'USDT' | 'USDC' | 'EUR',
+      pricePrecision,
+      volumePrecision,
+      source: 'binance',
+    });
+  }
+
+  const priority = new Map(DEFAULT_PRIORITY.map((s, idx) => [s, idx]));
+  const quoteRank: Record<string, number> = { USDT: 0, USDC: 1, EUR: 2 };
+
+  pairs.sort((a, b) => {
+    const ap = priority.get(a.symbol);
+    const bp = priority.get(b.symbol);
+    if (ap !== undefined && bp !== undefined) return ap - bp;
+    if (ap !== undefined) return -1;
+    if (bp !== undefined) return 1;
+    if (a.quote !== b.quote) return (quoteRank[a.quote] ?? 9) - (quoteRank[b.quote] ?? 9);
+    return a.symbol.localeCompare(b.symbol);
+  });
+
+  return pairs;
+}
+
+async function getBinancePairs(forceRefresh = false): Promise<{
+  pairs: MarketPairRecord[];
+  bySymbol: Map<string, MarketPairRecord>;
+  cachedAt: number;
+}> {
+  const now = Date.now();
+  if (!forceRefresh && pairsCache && now - pairsCache.cachedAt < PAIRS_CACHE_TTL_MS) {
+    return pairsCache;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  try {
+    const response = await fetch(`${BINANCE_BASE_URL}/exchangeInfo`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+    });
+    if (!response.ok) {
+      throw new Error(`Binance exchangeInfo HTTP ${response.status}`);
+    }
+    const payload = (await response.json()) as {
+      symbols?: BinanceSymbolRaw[];
+    };
+    if (!Array.isArray(payload.symbols)) {
+      throw new Error('Binance exchangeInfo returned invalid symbols payload');
+    }
+
+    const pairs = normalizeBinanceExchangeInfo(payload.symbols);
+    const bySymbol = new Map(pairs.map((p) => [p.symbol, p]));
+    pairsCache = { pairs, bySymbol, cachedAt: now };
+    return pairsCache;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getBinanceTickerSnapshots(): Promise<
+  Map<string, { price: number; change24h: number }>
+> {
+  const now = Date.now();
+  if (binanceTickersCache && now - binanceTickersCache.cachedAt < BINANCE_TICKERS_CACHE_TTL_MS) {
+    return binanceTickersCache.bySymbol;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(`${BINANCE_BASE_URL}/ticker/24hr?type=MINI`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+    });
+    if (!response.ok) return binanceTickersCache?.bySymbol ?? new Map();
+    const rows = (await response.json()) as Array<{
+      symbol?: string;
+      lastPrice?: string;
+      openPrice?: string;
+    }>;
+    if (!Array.isArray(rows)) return binanceTickersCache?.bySymbol ?? new Map();
+
+    const bySymbol = new Map<string, { price: number; change24h: number }>();
+    for (const row of rows) {
+      const sym = typeof row?.symbol === 'string' ? row.symbol.toUpperCase() : '';
+      const price = Number(row?.lastPrice);
+      const open = Number(row?.openPrice);
+      if (!sym || !Number.isFinite(price) || price <= 0) continue;
+      const change24h = Number.isFinite(open) && open > 0 ? ((price - open) / open) * 100 : 0;
+      bySymbol.set(sym, { price, change24h: Number.isFinite(change24h) ? change24h : 0 });
+    }
+    binanceTickersCache = { bySymbol, cachedAt: now };
+    return bySymbol;
+  } catch {
+    return binanceTickersCache?.bySymbol ?? new Map();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getOkxPairs(forceRefresh = false): Promise<{
+  pairs: MarketPairRecord[];
+  byInstId: Map<string, MarketPairRecord>;
+  cachedAt: number;
+}> {
+  const now = Date.now();
+  if (!forceRefresh && okxPairsCache && now - okxPairsCache.cachedAt < PAIRS_CACHE_TTL_MS) {
+    return okxPairsCache;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  try {
+    const response = await fetch(`${OKX_BASE_URL}/public/instruments?instType=SPOT`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+    });
+    if (!response.ok) {
+      throw new Error(`OKX instruments HTTP ${response.status}`);
+    }
+    const payload = (await response.json()) as {
+      code?: string;
+      msg?: string;
+      data?: OkxInstrumentRaw[];
+    };
+    if (payload.code !== '0' || !Array.isArray(payload.data)) {
+      throw new Error(payload.msg || 'OKX instruments returned invalid payload');
+    }
+
+    const seen = new Set<string>();
+    const pairs: MarketPairRecord[] = [];
+    for (const info of payload.data) {
+      if (!info || info.state !== 'live') continue;
+      const instId = typeof info.instId === 'string' ? info.instId.trim().toUpperCase() : '';
+      const base = typeof info.baseCcy === 'string' ? info.baseCcy.trim().toUpperCase() : '';
+      const quote = typeof info.quoteCcy === 'string' ? info.quoteCcy.trim().toUpperCase() : '';
+      if (!instId || !base || !ALLOWED_QUOTES.has(quote)) continue;
+      if (!OKX_INST_ID_REGEX.test(instId)) continue;
+      if (seen.has(instId)) continue;
+      seen.add(instId);
+
+      pairs.push({
+        symbol: `OKX:${instId}`,
+        instId,
+        base,
+        quote: quote as 'USDT' | 'USDC' | 'EUR',
+        pricePrecision: stepSizeToPrecision(info.tickSz, 4),
+        volumePrecision: stepSizeToPrecision(info.lotSz, 4),
+        source: 'okx',
+      });
+    }
+
+    const priority = new Map(DEFAULT_OKX_PRIORITY.map((s, idx) => [s, idx]));
+    const quoteRank: Record<string, number> = { USDT: 0, USDC: 1, EUR: 2 };
+    pairs.sort((a, b) => {
+      const ap = priority.get(a.symbol);
+      const bp = priority.get(b.symbol);
+      if (ap !== undefined && bp !== undefined) return ap - bp;
+      if (ap !== undefined) return -1;
+      if (bp !== undefined) return 1;
+      if (a.quote !== b.quote) return (quoteRank[a.quote] ?? 9) - (quoteRank[b.quote] ?? 9);
+      return a.symbol.localeCompare(b.symbol);
+    });
+
+    const byInstId = new Map(pairs.map((p) => [p.instId!, p]));
+    okxPairsCache = { pairs, byInstId, cachedAt: now };
+    return okxPairsCache;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getOkxTickerSnapshots(): Promise<
+  Map<string, { price: number; change24h: number }>
+> {
+  const now = Date.now();
+  if (okxTickersCache && now - okxTickersCache.cachedAt < OKX_TICKERS_CACHE_TTL_MS) {
+    return okxTickersCache.byInstId;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(`${OKX_BASE_URL}/market/tickers?instType=SPOT`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+    });
+    if (!response.ok) return okxTickersCache?.byInstId ?? new Map();
+    const payload = (await response.json()) as { code?: string; data?: OkxTickerRaw[] };
+    if (payload.code !== '0' || !Array.isArray(payload.data)) {
+      return okxTickersCache?.byInstId ?? new Map();
+    }
+
+    const byInstId = new Map<string, { price: number; change24h: number }>();
+    for (const row of payload.data) {
+      const instId = typeof row?.instId === 'string' ? row.instId.trim().toUpperCase() : '';
+      const price = Number(row?.last);
+      const open24h = Number(row?.open24h);
+      if (!instId || !Number.isFinite(price) || price <= 0) continue;
+      const change24h =
+        Number.isFinite(open24h) && open24h > 0 ? ((price - open24h) / open24h) * 100 : 0;
+      byInstId.set(instId, { price, change24h: Number.isFinite(change24h) ? change24h : 0 });
+    }
+    okxTickersCache = { byInstId, cachedAt: now };
+    return byInstId;
+  } catch {
+    return okxTickersCache?.byInstId ?? new Map();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function normalizeBinanceKlineRows(rows: unknown[]): OhlcBarRecord[] {
+  const bars: OhlcBarRecord[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const timestamp = Number(row[0]);
+    const open = Number(row[1]);
+    const high = Number(row[2]);
+    const low = Number(row[3]);
+    const close = Number(row[4]);
+    const volume = Number(row[5]);
+
+    if (
+      !Number.isFinite(timestamp) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      continue;
+    }
+
+    bars.push({
+      timestamp: Math.trunc(timestamp),
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    });
+  }
+
+  bars.sort((a, b) => a.timestamp - b.timestamp);
+
+  const deduped: OhlcBarRecord[] = [];
+  for (const bar of bars) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
+function normalizeGeckoTerminalRows(rows: unknown[]): OhlcBarRecord[] {
+  const bars: OhlcBarRecord[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const tsSec = Number(row[0]);
+    const open = Number(row[1]);
+    const high = Number(row[2]);
+    const low = Number(row[3]);
+    const close = Number(row[4]);
+    const volume = Number(row[5]);
+
+    if (
+      !Number.isFinite(tsSec) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      continue;
+    }
+
+    bars.push({
+      timestamp: Math.trunc(tsSec) * 1000,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    });
+  }
+
+  bars.sort((a, b) => a.timestamp - b.timestamp);
+
+  const deduped: OhlcBarRecord[] = [];
+  for (const bar of bars) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
+function aggregateDailyToWeekly(dailyBars: OhlcBarRecord[]): OhlcBarRecord[] {
+  if (dailyBars.length === 0) return [];
+  const buckets = new Map<number, OhlcBarRecord>();
+  for (const bar of dailyBars) {
+    const d = new Date(bar.timestamp);
+    const diffToMonday = (d.getUTCDay() + 6) % 7;
+    const weekStart = Date.UTC(
+      d.getUTCFullYear(),
+      d.getUTCMonth(),
+      d.getUTCDate() - diffToMonday
+    );
+    const existing = buckets.get(weekStart);
+    if (!existing) {
+      buckets.set(weekStart, {
+        timestamp: weekStart,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+      });
+    } else {
+      existing.high = Math.max(existing.high, bar.high);
+      existing.low = Math.min(existing.low, bar.low);
+      existing.close = bar.close;
+      existing.volume += bar.volume;
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+function normalizeDexScreenerPairs(rawPairs: DexScreenerPairRaw[], query: string): MarketPairRecord[] {
+  const qUpper = query.trim().toUpperCase();
+  const qLower = query.trim().toLowerCase();
+
+  type RankedPair = {
+    record: MarketPairRecord;
+    tokenKey: string;
+    exactMatch: number;
+    score: number;
+  };
+
+  const candidates: RankedPair[] = [];
+
+  for (const p of rawPairs) {
+    if (!p || typeof p !== 'object') continue;
+    const chainId = typeof p.chainId === 'string' ? p.chainId.trim().toLowerCase() : '';
+    const network = DS_CHAIN_TO_NETWORK.get(chainId);
+    if (!network) continue;
+
+    const poolAddress = typeof p.pairAddress === 'string' ? p.pairAddress.trim() : '';
+    if (!/^[a-zA-Z0-9]{20,66}$/.test(poolAddress)) continue;
+
+    const rawBaseTicker =
+      typeof p.baseToken?.symbol === 'string'
+        ? p.baseToken.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16)
+        : '';
+    if (!rawBaseTicker) continue;
+
+    const priceUsd = Number(p.priceUsd);
+    if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
+
+    const liquidityUsd = Number(p.liquidity?.usd ?? 0);
+    const vol24h = Number(p.volume?.h24 ?? 0);
+    const change24h = Number(p.priceChange?.h24 ?? 0);
+    const tokenName =
+      typeof p.baseToken?.name === 'string' && p.baseToken.name.trim()
+        ? p.baseToken.name.trim().slice(0, 64)
+        : rawBaseTicker;
+    const tokenAddress = typeof p.baseToken?.address === 'string' ? p.baseToken.address.trim() : '';
+    const dexId = typeof p.dexId === 'string' ? p.dexId.trim().slice(0, 32) : 'dex';
+    const netCfg = DEX_NETWORK_CONFIG[network];
+    const canonicalSymbol = `DEX:${network}:${rawBaseTicker}:${poolAddress}`;
+
+    if (!DEX_SYMBOL_REGEX.test(canonicalSymbol)) continue;
+
+    const exactAddressMatch =
+      tokenAddress.toLowerCase() === qLower || poolAddress.toLowerCase() === qLower ? 2 : 0;
+    const exactTickerMatch = rawBaseTicker === qUpper ? 1 : 0;
+    const exactMatch = Math.max(exactAddressMatch, exactTickerMatch);
+    const volClean = Number.isFinite(vol24h) ? vol24h : 0;
+    const liqClean = Number.isFinite(liquidityUsd) ? liquidityUsd : 0;
+    const score = volClean + liqClean * 0.5;
+
+    candidates.push({
+      record: {
+        symbol: canonicalSymbol,
+        base: rawBaseTicker,
+        quote: 'USD',
+        name: tokenName,
+        pricePrecision: inferPricePrecision(priceUsd),
+        volumePrecision: 2,
+        source: 'dex',
+        network,
+        chainLabel: netCfg.label,
+        dexId,
+        tokenAddress: tokenAddress || undefined,
+        poolAddress,
+        liquidityUsd: liqClean,
+        volume24hUsd: volClean,
+        priceUsd,
+        change24h: Number.isFinite(change24h) ? change24h : 0,
+      },
+      tokenKey: `${network}:${(tokenAddress || rawBaseTicker).toLowerCase()}`,
+      exactMatch,
+      score,
+    });
+  }
+
+  // Sort by highest 24h volume + liquidity within exact matches first
+  candidates.sort((a, b) => {
+    if (a.exactMatch !== b.exactMatch) return b.exactMatch - a.exactMatch;
+    return b.score - a.score;
+  });
+
+  // Deduplicate by token-on-chain so each token surfaces its deepest liquidity pool cleanly
+  const seenTokens = new Set<string>();
+  const results: MarketPairRecord[] = [];
+  for (const item of candidates) {
+    if (seenTokens.has(item.tokenKey)) continue;
+    seenTokens.add(item.tokenKey);
+    results.push(item.record);
+    if (results.length >= 16) break;
+  }
+
+  return results;
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  timeoutMs = 10000,
+  acceptHeader = 'application/json'
+): Promise<{ status: number; data: unknown }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: { Accept: acceptHeader, 'User-Agent': 'VinnieView/2.0' },
+    });
+    const data = await response.json().catch(() => null);
+    return { status: response.status, data };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function fetchGeckoTerminalTokenPoolsForNetwork(
+  network: DexNetwork,
+  tokenAddress: string
+): Promise<MarketPairRecord[]> {
+  const netCfg = DEX_NETWORK_CONFIG[network];
+  const url = `${GECKOTERMINAL_BASE_URL}/networks/${netCfg.gtSlug}/tokens/${encodeURIComponent(tokenAddress)}/pools?include=base_token,quote_token,dex`;
+  const { status, data } = await fetchJsonWithTimeout(
+    url,
+    9000,
+    'application/json;version=20230302'
+  );
+  if (status !== 200 || !data || typeof data !== 'object') return [];
+
+  const payload = data as {
+    data?: GeckoPoolItemRaw[];
+    included?: GeckoIncludedItemRaw[];
+  };
+  const pools = Array.isArray(payload.data) ? payload.data : [];
+  const included = Array.isArray(payload.included) ? payload.included : [];
+
+  const tokenById = new Map<string, { address: string; name: string; symbol: string }>();
+  const dexNameById = new Map<string, string>();
+  for (const inc of included) {
+    if (!inc?.id) continue;
+    if (inc.type === 'token') {
+      tokenById.set(inc.id, {
+        address: typeof inc.attributes?.address === 'string' ? inc.attributes.address.trim() : '',
+        name: typeof inc.attributes?.name === 'string' ? inc.attributes.name.trim() : '',
+        symbol: typeof inc.attributes?.symbol === 'string' ? inc.attributes.symbol.trim() : '',
+      });
+    } else if (inc.type === 'dex' && typeof inc.attributes?.name === 'string') {
+      dexNameById.set(inc.id, inc.attributes.name.trim());
+    }
+  }
+
+  const addrLower = tokenAddress.toLowerCase();
+  const results: MarketPairRecord[] = [];
+
+  for (const pool of pools) {
+    const attrs = pool?.attributes;
+    const poolAddress = typeof attrs?.address === 'string' ? attrs.address.trim() : '';
+    if (!/^[a-zA-Z0-9]{20,66}$/.test(poolAddress)) continue;
+
+    const baseId = pool.relationships?.base_token?.data?.id;
+    const quoteId = pool.relationships?.quote_token?.data?.id;
+    const dexRelId = pool.relationships?.dex?.data?.id;
+    const baseToken = baseId ? tokenById.get(baseId) : undefined;
+    const quoteToken = quoteId ? tokenById.get(quoteId) : undefined;
+
+    const matchedIsQuote =
+      quoteToken?.address.toLowerCase() === addrLower &&
+      baseToken?.address.toLowerCase() !== addrLower;
+
+    // Prefer pools where searched contract is base_token so OHLCV candles track that token directly
+    const targetToken = matchedIsQuote ? quoteToken : baseToken;
+    const priceStr = matchedIsQuote ? attrs?.quote_token_price_usd : attrs?.base_token_price_usd;
+    const priceUsd = Number(priceStr);
+    if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
+
+    const rawTicker = (targetToken?.symbol || attrs?.name?.split('/')[0] || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 16);
+    if (!rawTicker) continue;
+
+    const canonicalSymbol = `DEX:${network}:${rawTicker}:${poolAddress}`;
+    if (!DEX_SYMBOL_REGEX.test(canonicalSymbol)) continue;
+
+    const liquidityUsd = Number(attrs?.reserve_in_usd ?? 0);
+    const volume24hUsd = Number(attrs?.volume_usd?.h24 ?? 0);
+    const change24h = Number(attrs?.price_change_percentage?.h24 ?? 0);
+    const dexName = (dexRelId ? dexNameById.get(dexRelId) : undefined) || dexRelId || 'DEX';
+    const tokenName = (targetToken?.name || rawTicker).slice(0, 64);
+
+    results.push({
+      symbol: canonicalSymbol,
+      base: rawTicker,
+      quote: 'USD',
+      name: tokenName,
+      pricePrecision: inferPricePrecision(priceUsd),
+      volumePrecision: 2,
+      source: 'dex',
+      network,
+      chainLabel: netCfg.label,
+      dexId: dexName.slice(0, 32),
+      tokenAddress: targetToken?.address || tokenAddress,
+      poolAddress,
+      liquidityUsd: Number.isFinite(liquidityUsd) ? liquidityUsd : 0,
+      volume24hUsd: Number.isFinite(volume24hUsd) ? volume24hUsd : 0,
+      priceUsd,
+      change24h: Number.isFinite(change24h) ? change24h : 0,
+    });
+  }
+
+  return results;
+}
+
+async function searchDexTokens(
+  query: string,
+  requestedNetwork?: DexNetwork
+): Promise<MarketPairRecord[]> {
+  const cleanQuery = query.trim();
+  const isEvmAddress = /^0x[a-fA-F0-9]{40}$/.test(cleanQuery);
+  const isSolanaMint = !isEvmAddress && /^[1-9A-HJ-NP-Za-km-z]{32,48}$/.test(cleanQuery);
+  const cacheKey = `${requestedNetwork ?? 'all'}:${isSolanaMint ? cleanQuery : cleanQuery.toLowerCase()}`;
+  const now = Date.now();
+  const cached = dexSearchCache.get(cacheKey);
+  if (cached && now - cached.cachedAt < DEX_SEARCH_CACHE_TTL_MS) {
+    return cached.pairs;
+  }
+
+  let results: MarketPairRecord[] = [];
+
+  if (isEvmAddress || isSolanaMint) {
+    const networksToQuery: DexNetwork[] = isSolanaMint
+      ? ['solana']
+      : requestedNetwork && requestedNetwork !== 'solana'
+        ? [requestedNetwork]
+        : DEFAULT_EVM_NETWORKS;
+
+    const settled = await Promise.allSettled(
+      networksToQuery.map((net) => fetchGeckoTerminalTokenPoolsForNetwork(net, cleanQuery))
+    );
+
+    const seenPools = new Set<string>();
+    const combined: MarketPairRecord[] = [];
+    for (const outcome of settled) {
+      if (outcome.status !== 'fulfilled') continue;
+      for (const pool of outcome.value) {
+        if (seenPools.has(pool.symbol)) continue;
+        seenPools.add(pool.symbol);
+        combined.push(pool);
+      }
+    }
+
+    // Rank contract-address pools by 24h volume + liquidity (reserve_in_usd)
+    combined.sort((a, b) => {
+      const scoreA = (a.volume24hUsd ?? 0) + (a.liquidityUsd ?? 0) * 0.5;
+      const scoreB = (b.volume24hUsd ?? 0) + (b.liquidityUsd ?? 0) * 0.5;
+      return scoreB - scoreA;
+    });
+
+    results = combined.slice(0, 16);
+
+    // Graceful fallback to DexScreener token lookup if GeckoTerminal returned no pools
+    if (results.length === 0) {
+      const tokenRes = await fetchJsonWithTimeout(
+        `${DEXSCREENER_BASE_URL}/tokens/${encodeURIComponent(cleanQuery)}`,
+        10000
+      );
+      const tokenPayload = tokenRes.data as { pairs?: DexScreenerPairRaw[] } | null;
+      if (tokenRes.status === 200 && Array.isArray(tokenPayload?.pairs)) {
+        const filtered = requestedNetwork
+          ? tokenPayload.pairs.filter(
+              (p) => DS_CHAIN_TO_NETWORK.get((p.chainId ?? '').toLowerCase()) === requestedNetwork
+            )
+          : tokenPayload.pairs;
+        results = normalizeDexScreenerPairs(filtered, cleanQuery);
+      }
+    }
+  } else {
+    const searchUrl = new URL(`${DEXSCREENER_BASE_URL}/search`);
+    searchUrl.searchParams.set('q', cleanQuery);
+    const searchRes = await fetchJsonWithTimeout(searchUrl.toString(), 10000);
+    const searchPayload = searchRes.data as { pairs?: DexScreenerPairRaw[] } | null;
+    if (searchRes.status === 200 && Array.isArray(searchPayload?.pairs)) {
+      const filtered = requestedNetwork
+        ? searchPayload.pairs.filter(
+            (p) => DS_CHAIN_TO_NETWORK.get((p.chainId ?? '').toLowerCase()) === requestedNetwork
+          )
+        : searchPayload.pairs;
+      results = normalizeDexScreenerPairs(filtered, cleanQuery);
+    }
+  }
+
+  if (dexSearchCache.size > 120) {
+    const oldest = dexSearchCache.keys().next().value;
+    if (oldest) dexSearchCache.delete(oldest);
+  }
+  dexSearchCache.set(cacheKey, { pairs: results, cachedAt: now });
+  return results;
+}
+
+function mapIntervalToGeckoTerminal(interval: string): {
+  timeframe: 'minute' | 'hour' | 'day';
+  aggregate: string;
+  aggregateWeekly: boolean;
+} {
+  switch (interval) {
+    case '1m':
+      return { timeframe: 'minute', aggregate: '1', aggregateWeekly: false };
+    case '5m':
+      return { timeframe: 'minute', aggregate: '5', aggregateWeekly: false };
+    case '15m':
+      return { timeframe: 'minute', aggregate: '15', aggregateWeekly: false };
+    case '1h':
+      return { timeframe: 'hour', aggregate: '1', aggregateWeekly: false };
+    case '4h':
+      return { timeframe: 'hour', aggregate: '4', aggregateWeekly: false };
+    case '1d':
+      return { timeframe: 'day', aggregate: '1', aggregateWeekly: false };
+    case '1w':
+      return { timeframe: 'day', aggregate: '1', aggregateWeekly: true };
+    default:
+      return { timeframe: 'hour', aggregate: '1', aggregateWeekly: false };
+  }
+}
+
+async function fetchDexKlines(
+  network: DexNetwork,
+  poolAddress: string,
+  interval: string,
+  endTimeMs?: number
+): Promise<{ bars: OhlcBarRecord[]; pricePrecision: number; volumePrecision: number }> {
+  const netCfg = DEX_NETWORK_CONFIG[network];
+  const { timeframe, aggregate, aggregateWeekly } = mapIntervalToGeckoTerminal(interval);
+
+  const url = new URL(
+    `${GECKOTERMINAL_BASE_URL}/networks/${netCfg.gtSlug}/pools/${poolAddress}/ohlcv/${timeframe}`
+  );
+  url.searchParams.set('aggregate', aggregate);
+  url.searchParams.set('limit', '1000');
+  url.searchParams.set('currency', 'usd');
+  url.searchParams.set('token', 'base');
+  if (endTimeMs !== undefined) {
+    url.searchParams.set('before_timestamp', String(Math.floor(endTimeMs / 1000)));
+  }
+
+  let res = await fetchJsonWithTimeout(url.toString(), 12000);
+  if (res.status === 429) {
+    // Brief polite backoff on GeckoTerminal burst rate limit
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    res = await fetchJsonWithTimeout(url.toString(), 12000);
+  }
+
+  if (res.status !== 200) {
+    throw new Error(`GeckoTerminal OHLCV HTTP ${res.status}`);
+  }
+
+  const payload = res.data as {
+    data?: { attributes?: { ohlcv_list?: unknown[] } };
+  } | null;
+  const rows = payload?.data?.attributes?.ohlcv_list;
+  if (!Array.isArray(rows)) {
+    throw new Error('GeckoTerminal OHLCV returned invalid payload');
+  }
+
+  const rawBars = normalizeGeckoTerminalRows(rows);
+  const bars = aggregateWeekly ? aggregateDailyToWeekly(rawBars) : rawBars;
+  const lastClose = bars.length > 0 ? bars[bars.length - 1].close : 1;
+
+  return {
+    bars,
+    pricePrecision: inferPricePrecision(lastClose),
+    volumePrecision: 2,
+  };
+}
+
+async function fetchYahooJson(url: string, timeoutMs = 10000): Promise<{ status: number; data: unknown }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': YAHOO_USER_AGENT,
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
+    const data = await response.json().catch(() => null);
+    return { status: response.status, data };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function aggregateHourlyTo4h(hourlyBars: OhlcBarRecord[]): OhlcBarRecord[] {
+  if (hourlyBars.length === 0) return [];
+  const buckets = new Map<number, OhlcBarRecord>();
+  const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
+
+  for (const bar of hourlyBars) {
+    const bucketStart = Math.floor(bar.timestamp / FOUR_HOURS_MS) * FOUR_HOURS_MS;
+    const existing = buckets.get(bucketStart);
+    if (!existing) {
+      buckets.set(bucketStart, {
+        timestamp: bucketStart,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+      });
+    } else {
+      existing.high = Math.max(existing.high, bar.high);
+      existing.low = Math.min(existing.low, bar.low);
+      existing.close = bar.close;
+      existing.volume += bar.volume;
+    }
+  }
+
+  return Array.from(buckets.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+function normalizeYahooChartBars(
+  timestamps: number[] | undefined,
+  quote: {
+    open?: Array<number | null>;
+    high?: Array<number | null>;
+    low?: Array<number | null>;
+    close?: Array<number | null>;
+    volume?: Array<number | null>;
+  } | undefined
+): OhlcBarRecord[] {
+  if (!Array.isArray(timestamps) || !quote) return [];
+  const opens = quote.open ?? [];
+  const highs = quote.high ?? [];
+  const lows = quote.low ?? [];
+  const closes = quote.close ?? [];
+  const volumes = quote.volume ?? [];
+
+  const bars: OhlcBarRecord[] = [];
+  for (let i = 0; i < timestamps.length; i++) {
+    const tsSec = timestamps[i];
+    const open = opens[i];
+    const high = highs[i];
+    const low = lows[i];
+    const close = closes[i];
+    const volume = volumes[i];
+
+    if (
+      typeof tsSec !== 'number' ||
+      !Number.isFinite(tsSec) ||
+      typeof open !== 'number' ||
+      !Number.isFinite(open) ||
+      typeof high !== 'number' ||
+      !Number.isFinite(high) ||
+      typeof low !== 'number' ||
+      !Number.isFinite(low) ||
+      typeof close !== 'number' ||
+      !Number.isFinite(close)
+    ) {
+      continue;
+    }
+
+    bars.push({
+      timestamp: Math.trunc(tsSec) * 1000,
+      open,
+      high,
+      low,
+      close,
+      volume: typeof volume === 'number' && Number.isFinite(volume) ? volume : 0,
+    });
+  }
+
+  bars.sort((a, b) => a.timestamp - b.timestamp);
+  const deduped: OhlcBarRecord[] = [];
+  for (const bar of bars) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
+function getYahooIntervalSpec(interval: string): {
+  yahooInterval: string;
+  initialRange: string;
+  pageWindowSec: number;
+  maxLookbackSec: number | null;
+  resample4h: boolean;
+} {
+  const DAY = 86400;
+  switch (interval) {
+    case '1m':
+      return { yahooInterval: '1m', initialRange: '5d', pageWindowSec: 5 * DAY, maxLookbackSec: 28 * DAY, resample4h: false };
+    case '5m':
+      return { yahooInterval: '5m', initialRange: '1mo', pageWindowSec: 25 * DAY, maxLookbackSec: 58 * DAY, resample4h: false };
+    case '15m':
+      return { yahooInterval: '15m', initialRange: '1mo', pageWindowSec: 25 * DAY, maxLookbackSec: 58 * DAY, resample4h: false };
+    case '1h':
+      return { yahooInterval: '1h', initialRange: '6mo', pageWindowSec: 180 * DAY, maxLookbackSec: 720 * DAY, resample4h: false };
+    case '4h':
+      return { yahooInterval: '1h', initialRange: '1y', pageWindowSec: 180 * DAY, maxLookbackSec: 720 * DAY, resample4h: true };
+    case '1d':
+      return { yahooInterval: '1d', initialRange: '2y', pageWindowSec: 730 * DAY, maxLookbackSec: null, resample4h: false };
+    case '1w':
+      return { yahooInterval: '1wk', initialRange: '10y', pageWindowSec: 3650 * DAY, maxLookbackSec: null, resample4h: false };
+    default:
+      return { yahooInterval: '1d', initialRange: '2y', pageWindowSec: 730 * DAY, maxLookbackSec: null, resample4h: false };
+  }
+}
+
+async function searchYahooStocks(query: string): Promise<StockSearchItem[]> {
+  const cleanQuery = query.trim();
+  const cacheKey = cleanQuery.toLowerCase();
+  const now = Date.now();
+  const cached = stockSearchCache.get(cacheKey);
+  if (cached && now - cached.cachedAt < STOCK_SEARCH_CACHE_TTL_MS) {
+    return cached.results;
+  }
+
+  const url = new URL(YAHOO_SEARCH_URL);
+  url.searchParams.set('q', cleanQuery);
+  url.searchParams.set('quotesCount', '16');
+  url.searchParams.set('newsCount', '0');
+  url.searchParams.set('listsCount', '0');
+
+  const { status, data } = await fetchYahooJson(url.toString(), 8000);
+  if (status !== 200 || !data || typeof data !== 'object') {
+    throw new Error(`Yahoo Finance search HTTP ${status}`);
+  }
+
+  const payload = data as { quotes?: YahooSearchQuoteRaw[] };
+  const rawQuotes = Array.isArray(payload.quotes) ? payload.quotes : [];
+  const seen = new Set<string>();
+  const results: StockSearchItem[] = [];
+
+  for (const item of rawQuotes) {
+    if (!item || typeof item !== 'object') continue;
+    const quoteType = typeof item.quoteType === 'string' ? item.quoteType.trim().toUpperCase() : '';
+    if (!ALLOWED_STOCK_QUOTE_TYPES.has(quoteType)) continue;
+
+    const symbol = typeof item.symbol === 'string' ? item.symbol.trim().toUpperCase() : '';
+    if (!STOCK_SYMBOL_REGEX.test(symbol)) continue;
+    if (seen.has(symbol)) continue;
+    seen.add(symbol);
+
+    const name = (
+      typeof item.shortname === 'string' && item.shortname.trim()
+        ? item.shortname
+        : typeof item.longname === 'string' && item.longname.trim()
+          ? item.longname
+          : symbol
+    )
+      .trim()
+      .slice(0, 100);
+    const exchange = (
+      typeof item.exchDisp === 'string' && item.exchDisp.trim()
+        ? item.exchDisp
+        : typeof item.exchange === 'string'
+          ? item.exchange
+          : ''
+    )
+      .trim()
+      .slice(0, 32);
+
+    results.push({
+      symbol,
+      name,
+      exchange,
+      quoteType,
+      assetType: 'stock',
+    });
+    if (results.length >= 12) break;
+  }
+
+  if (stockSearchCache.size > 150) {
+    const oldest = stockSearchCache.keys().next().value;
+    if (oldest) stockSearchCache.delete(oldest);
+  }
+  stockSearchCache.set(cacheKey, { results, cachedAt: now });
+  return results;
+}
+
+async function fetchYahooStockKlines(
+  symbol: string,
+  interval: string,
+  endTimeMs?: number
+): Promise<{
+  bars: OhlcBarRecord[];
+  currency: string;
+  pricePrecision: number;
+  volumePrecision: number;
+  hasMore: boolean;
+}> {
+  const spec = getYahooIntervalSpec(interval);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const url = new URL(`${YAHOO_CHART_BASE_URL}/${encodeURIComponent(symbol)}`);
+  url.searchParams.set('interval', spec.yahooInterval);
+  url.searchParams.set('includePrePost', 'false');
+
+  if (endTimeMs !== undefined) {
+    const period2 = Math.floor(endTimeMs / 1000);
+    const minAllowedStart =
+      spec.maxLookbackSec !== null ? nowSec - spec.maxLookbackSec : 0;
+    if (period2 <= minAllowedStart) {
+      return { bars: [], currency: 'USD', pricePrecision: 2, volumePrecision: 0, hasMore: false };
+    }
+    const period1 = Math.max(minAllowedStart, period2 - spec.pageWindowSec);
+    if (period1 >= period2) {
+      return { bars: [], currency: 'USD', pricePrecision: 2, volumePrecision: 0, hasMore: false };
+    }
+    url.searchParams.set('period1', String(period1));
+    url.searchParams.set('period2', String(period2));
+  } else {
+    url.searchParams.set('range', spec.initialRange);
+  }
+
+  const { status, data } = await fetchYahooJson(url.toString(), 12000);
+  if (status !== 200 || !data || typeof data !== 'object') {
+    throw new Error(`Yahoo Finance chart HTTP ${status}`);
+  }
+
+  const payload = data as YahooChartResponseRaw;
+  const result = payload.chart?.result?.[0];
+  if (!result) {
+    const errDesc = payload.chart?.error?.description ?? 'Symbol not found';
+    throw new Error(errDesc);
+  }
+
+  const rawBars = normalizeYahooChartBars(result.timestamp, result.indicators?.quote?.[0]);
+  const bars = spec.resample4h ? aggregateHourlyTo4h(rawBars) : rawBars;
+  const meta = result.meta;
+  const currency = typeof meta?.currency === 'string' && meta.currency ? meta.currency.toUpperCase() : 'USD';
+  const lastPrice =
+    bars.length > 0
+      ? bars[bars.length - 1].close
+      : typeof meta?.regularMarketPrice === 'number'
+        ? meta.regularMarketPrice
+        : 100;
+
+  let hasMore = false;
+  if (bars.length > 0) {
+    const earliestSec = Math.floor(bars[0].timestamp / 1000);
+    const firstTradeSec =
+      typeof meta?.firstTradeDate === 'number' && Number.isFinite(meta.firstTradeDate)
+        ? meta.firstTradeDate
+        : 0;
+    const minWindowSec =
+      spec.maxLookbackSec !== null ? nowSec - spec.maxLookbackSec + 86400 : firstTradeSec + 86400;
+    hasMore = earliestSec > Math.max(firstTradeSec + 86400, minWindowSec);
+  }
+
+  return {
+    bars,
+    currency,
+    pricePrecision: lastPrice >= 1 ? 2 : inferPricePrecision(lastPrice),
+    volumePrecision: 0,
+    hasMore,
+  };
+}
+
+async function fetchYahooStockQuote(symbol: string): Promise<StockQuoteRecord | null> {
+  const now = Date.now();
+  const cached = stockQuoteCache.get(symbol);
+  if (cached && now - cached.cachedAt < STOCK_QUOTE_CACHE_TTL_MS) {
+    return cached.quote;
+  }
+
+  const url = `${YAHOO_CHART_BASE_URL}/${encodeURIComponent(symbol)}?interval=1d&range=5d`;
+  const { status, data } = await fetchYahooJson(url, 8000);
+  if (status !== 200 || !data || typeof data !== 'object') return null;
+
+  const payload = data as YahooChartResponseRaw;
+  const result = payload.chart?.result?.[0];
+  const meta = result?.meta;
+  if (!result || !meta) return null;
+
+  const closes = (result.indicators?.quote?.[0]?.close ?? []).filter(
+    (c): c is number => typeof c === 'number' && Number.isFinite(c) && c > 0
+  );
+
+  const price =
+    typeof meta.regularMarketPrice === 'number' && Number.isFinite(meta.regularMarketPrice)
+      ? meta.regularMarketPrice
+      : closes.length > 0
+        ? closes[closes.length - 1]
+        : NaN;
+
+  if (!Number.isFinite(price) || price <= 0) return null;
+
+  let previousClose =
+    typeof meta.previousClose === 'number' && Number.isFinite(meta.previousClose) && meta.previousClose > 0
+      ? meta.previousClose
+      : closes.length >= 2
+        ? closes[closes.length - 2]
+        : typeof meta.chartPreviousClose === 'number' &&
+            Number.isFinite(meta.chartPreviousClose) &&
+            meta.chartPreviousClose > 0
+          ? meta.chartPreviousClose
+          : price;
+
+  if (!Number.isFinite(previousClose) || previousClose <= 0) {
+    previousClose = price;
+  }
+
+  const changePct = previousClose > 0 ? ((price - previousClose) / previousClose) * 100 : 0;
+  const currency = typeof meta.currency === 'string' && meta.currency ? meta.currency.toUpperCase() : 'USD';
+  const name =
+    typeof meta.shortName === 'string' && meta.shortName.trim()
+      ? meta.shortName.trim().slice(0, 100)
+      : typeof meta.longName === 'string' && meta.longName.trim()
+        ? meta.longName.trim().slice(0, 100)
+        : undefined;
+  const exchange =
+    typeof meta.exchangeName === 'string' && meta.exchangeName.trim()
+      ? meta.exchangeName.trim().slice(0, 32)
+      : undefined;
+
+  const quote: StockQuoteRecord = {
+    symbol,
+    price,
+    previousClose,
+    changePct: Number.isFinite(changePct) ? changePct : 0,
+    currency,
+    name,
+    exchange,
+    updatedAt: now,
+  };
+
+  if (stockQuoteCache.size > 300) {
+    const oldest = stockQuoteCache.keys().next().value;
+    if (oldest) stockQuoteCache.delete(oldest);
+  }
+  stockQuoteCache.set(symbol, { quote, cachedAt: now });
+  return quote;
+}
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+
+  app.get('/api/pairs', async (_req, res) => {
+    try {
+      const [data, tickers] = await Promise.all([
+        getBinancePairs(),
+        getBinanceTickerSnapshots(),
+      ]);
+      const enriched = data.pairs.map((p) => {
+        const snap = tickers.get(p.symbol);
+        if (!snap) return p;
+        return {
+          ...p,
+          priceUsd: snap.price,
+          change24h: snap.change24h,
+        };
+      });
+      res.setHeader('Cache-Control', 'public, max-age=20');
+      res.json({
+        pairs: enriched,
+        cachedAt: data.cachedAt,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch Binance pairs';
+      console.error('[GET /api/pairs]', message);
+      res.status(502).json({ error: 'Unable to load Binance spot pairs right now.' });
+    }
+  });
+
+  app.get('/api/okx/pairs', async (_req, res) => {
+    try {
+      const [data, tickers] = await Promise.all([
+        getOkxPairs(),
+        getOkxTickerSnapshots(),
+      ]);
+      const enriched = data.pairs.map((p) => {
+        const snap = p.instId ? tickers.get(p.instId) : undefined;
+        if (!snap) return p;
+        return {
+          ...p,
+          priceUsd: snap.price,
+          change24h: snap.change24h,
+        };
+      });
+      res.setHeader('Cache-Control', 'public, max-age=20');
+      res.json({
+        pairs: enriched,
+        cachedAt: data.cachedAt,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch OKX pairs';
+      console.error('[GET /api/okx/pairs]', message);
+      res.status(502).json({ error: 'Unable to load OKX spot pairs right now.' });
+    }
+  });
+
+  app.get('/api/okx/klines', async (req, res) => {
+    const rawInstParam =
+      typeof req.query.instId === 'string'
+        ? req.query.instId.trim().toUpperCase()
+        : typeof req.query.symbol === 'string'
+          ? req.query.symbol.trim().toUpperCase().replace(/^OKX:/, '')
+          : '';
+    const rawBar =
+      typeof req.query.bar === 'string'
+        ? req.query.bar.trim()
+        : typeof req.query.interval === 'string'
+          ? req.query.interval.trim()
+          : '1H';
+    const rawAfter = req.query.after !== undefined ? Number(req.query.after) : undefined;
+
+    if (!OKX_INST_ID_REGEX.test(rawInstParam)) {
+      res.status(400).json({ error: 'Invalid OKX instId parameter.' });
+      return;
+    }
+
+    const mappedBar = OKX_BAR_MAP[rawBar];
+    if (!mappedBar) {
+      res.status(400).json({
+        error: 'Invalid OKX bar parameter. Allowed: 1m, 5m, 15m, 1H, 4H, 1Dutc, 1Wutc.',
+      });
+      return;
+    }
+
+    if (
+      rawAfter !== undefined &&
+      (!Number.isFinite(rawAfter) || rawAfter <= 0 || rawAfter > 9_999_999_999_999)
+    ) {
+      res.status(400).json({ error: 'Invalid after parameter.' });
+      return;
+    }
+
+    const afterInt = rawAfter !== undefined ? Math.trunc(rawAfter) : undefined;
+    const canonicalSymbol = `OKX:${rawInstParam}`;
+
+    try {
+      const pairsData = await getOkxPairs();
+      const matched = pairsData.byInstId.get(rawInstParam);
+      if (!matched) {
+        res.status(404).json({ error: `Unsupported OKX spot pair: ${rawInstParam}` });
+        return;
+      }
+
+      const cacheKey = `${canonicalSymbol}:${mappedBar}:${afterInt ?? 'latest'}`;
+      const cached = klinesCache.get(cacheKey);
+      const now = Date.now();
+      if (cached && now - cached.cachedAt < cached.ttl) {
+        res.json({
+          symbol: canonicalSymbol,
+          instId: rawInstParam,
+          bar: mappedBar,
+          pricePrecision: cached.pricePrecision,
+          volumePrecision: cached.volumePrecision,
+          hasMore: Boolean(cached.hasMore),
+          bars: cached.bars,
+        });
+        return;
+      }
+
+      const endpoint = afterInt !== undefined ? 'market/history-candles' : 'market/candles';
+      const url = new URL(`${OKX_BASE_URL}/${endpoint}`);
+      url.searchParams.set('instId', rawInstParam);
+      url.searchParams.set('bar', mappedBar);
+      url.searchParams.set('limit', afterInt !== undefined ? '100' : '300');
+      if (afterInt !== undefined) {
+        url.searchParams.set('after', String(afterInt));
+      }
+
+      const { status, data } = await fetchJsonWithTimeout(url.toString(), 12000);
+      if (status !== 200 || !data || typeof data !== 'object') {
+        throw new Error(`OKX candles HTTP ${status}`);
+      }
+      const payload = data as { code?: string; msg?: string; data?: unknown[] };
+      if (payload.code !== '0' || !Array.isArray(payload.data)) {
+        throw new Error(payload.msg || 'OKX candles returned invalid payload');
+      }
+
+      const bars = normalizeBinanceKlineRows(payload.data);
+      const expectedPage = afterInt !== undefined ? 100 : 300;
+      const hasMore = payload.data.length >= Math.min(expectedPage, 100) && bars.length > 0;
+      const ttl =
+        afterInt !== undefined ? HISTORY_KLINES_CACHE_TTL_MS : OKX_LATEST_KLINES_CACHE_TTL_MS;
+
+      if (klinesCache.size > 240) {
+        const oldestKey = klinesCache.keys().next().value;
+        if (oldestKey) klinesCache.delete(oldestKey);
+      }
+      klinesCache.set(cacheKey, {
+        bars,
+        pricePrecision: matched.pricePrecision,
+        volumePrecision: matched.volumePrecision,
+        hasMore,
+        cachedAt: now,
+        ttl,
+      });
+
+      res.json({
+        symbol: canonicalSymbol,
+        instId: rawInstParam,
+        bar: mappedBar,
+        pricePrecision: matched.pricePrecision,
+        volumePrecision: matched.volumePrecision,
+        hasMore,
+        bars,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch OKX candles';
+      console.error('[GET /api/okx/klines]', rawInstParam, mappedBar, message);
+      res.status(502).json({ error: `Unable to fetch historical candle data for ${rawInstParam}.` });
+    }
+  });
+
+  app.get('/api/dex/search', async (req, res) => {
+    const rawQ = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const sanitizedQ = rawQ.replace(/[\x00-\x1f\x7f]/g, '');
+    if (sanitizedQ.length < 2 || sanitizedQ.length > 100) {
+      res.status(400).json({ error: 'Query must be between 2 and 100 characters.' });
+      return;
+    }
+
+    const rawNetwork =
+      typeof req.query.network === 'string' ? req.query.network.trim().toLowerCase() : '';
+    let requestedNetwork: DexNetwork | undefined;
+    if (rawNetwork && rawNetwork !== 'all') {
+      if (!Object.prototype.hasOwnProperty.call(DEX_NETWORK_CONFIG, rawNetwork)) {
+        res.status(400).json({ error: 'Unsupported DEX network parameter.' });
+        return;
+      }
+      requestedNetwork = rawNetwork as DexNetwork;
+    }
+
+    try {
+      const pairs = await searchDexTokens(sanitizedQ, requestedNetwork);
+      res.setHeader('Cache-Control', 'public, max-age=20');
+      res.json({ pairs });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'DEX search failed';
+      console.error('[GET /api/dex/search]', sanitizedQ, message);
+      res.status(502).json({ error: 'Unable to search on-chain DEX pairs right now.' });
+    }
+  });
+
+  app.get('/api/dex/quotes', async (req, res) => {
+    const rawList = typeof req.query.symbols === 'string' ? req.query.symbols : '';
+    const requested = rawList
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => DEX_SYMBOL_REGEX.test(s))
+      .slice(0, 20);
+
+    if (requested.length === 0) {
+      res.json({ quotes: {} });
+      return;
+    }
+
+    const now = Date.now();
+    const quotes: Record<string, DexQuoteRecord> = {};
+    const missingItems: Array<{ symbol: string; network: DexNetwork; poolAddress: string }> = [];
+    const missingByChain = new Map<
+      string,
+      Array<{ symbol: string; network: DexNetwork; poolAddress: string }>
+    >();
+
+    for (const sym of requested) {
+      const cached = dexQuoteCache.get(sym);
+      if (cached && now - cached.cachedAt < DEX_QUOTE_CACHE_TTL_MS) {
+        quotes[sym] = cached.quote;
+        continue;
+      }
+      const match = DEX_SYMBOL_REGEX.exec(sym);
+      if (!match) continue;
+      const network = match[1] as DexNetwork;
+      const poolAddress = match[3];
+      const item = { symbol: sym, network, poolAddress };
+      missingItems.push(item);
+      const dsChain = DEX_NETWORK_CONFIG[network].dsChain;
+      const bucket = missingByChain.get(dsChain) ?? [];
+      bucket.push(item);
+      missingByChain.set(dsChain, bucket);
+    }
+
+    try {
+      await Promise.all(
+        Array.from(missingByChain.entries()).map(async ([dsChain, items]) => {
+          const addresses = items.map((i) => i.poolAddress).join(',');
+          const url = `${DEXSCREENER_BASE_URL}/pairs/${dsChain}/${addresses}`;
+          const { status, data } = await fetchJsonWithTimeout(url, 8000);
+          if (status !== 200 || !data || typeof data !== 'object') return;
+          const payload = data as { pairs?: DexScreenerPairRaw[]; pair?: DexScreenerPairRaw };
+          const pairsList: DexScreenerPairRaw[] = Array.isArray(payload.pairs)
+            ? payload.pairs
+            : payload.pair
+              ? [payload.pair]
+              : [];
+
+          const byPoolLower = new Map<string, DexScreenerPairRaw>();
+          for (const p of pairsList) {
+            if (typeof p?.pairAddress === 'string') {
+              byPoolLower.set(p.pairAddress.toLowerCase(), p);
+            }
+          }
+
+          for (const item of items) {
+            const matched = byPoolLower.get(item.poolAddress.toLowerCase());
+            if (!matched) continue;
+            const price = Number(matched.priceUsd);
+            if (!Number.isFinite(price) || price <= 0) continue;
+            const changePct = Number(matched.priceChange?.h24 ?? 0);
+            const volume24h = Number(matched.volume?.h24);
+            const record: DexQuoteRecord = {
+              symbol: item.symbol,
+              price,
+              changePct: Number.isFinite(changePct) ? changePct : 0,
+              volume24h: Number.isFinite(volume24h) ? volume24h : undefined,
+              updatedAt: now,
+            };
+            quotes[item.symbol] = record;
+            dexQuoteCache.set(item.symbol, { quote: record, cachedAt: now });
+          }
+        })
+      );
+
+      // Fallback to GeckoTerminal direct pool lookup for any pool not returned by DexScreener
+      const stillMissing = missingItems.filter((item) => !quotes[item.symbol]);
+      if (stillMissing.length > 0) {
+        await Promise.allSettled(
+          stillMissing.slice(0, 8).map(async (item) => {
+            const gtSlug = DEX_NETWORK_CONFIG[item.network].gtSlug;
+            const url = `${GECKOTERMINAL_BASE_URL}/networks/${gtSlug}/pools/${encodeURIComponent(item.poolAddress)}`;
+            const { status, data } = await fetchJsonWithTimeout(
+              url,
+              8000,
+              'application/json;version=20230302'
+            );
+            if (status !== 200 || !data || typeof data !== 'object') return;
+            const pool = (data as { data?: GeckoPoolItemRaw }).data;
+            const attrs = pool?.attributes;
+            const price = Number(attrs?.base_token_price_usd);
+            if (!Number.isFinite(price) || price <= 0) return;
+            const changePct = Number(attrs?.price_change_percentage?.h24 ?? 0);
+            const volume24h = Number(attrs?.volume_usd?.h24);
+            const record: DexQuoteRecord = {
+              symbol: item.symbol,
+              price,
+              changePct: Number.isFinite(changePct) ? changePct : 0,
+              volume24h: Number.isFinite(volume24h) ? volume24h : undefined,
+              updatedAt: now,
+            };
+            quotes[item.symbol] = record;
+            dexQuoteCache.set(item.symbol, { quote: record, cachedAt: now });
+          })
+        );
+      }
+
+      res.json({ quotes });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'DEX quotes failed';
+      console.error('[GET /api/dex/quotes]', message);
+      res.status(502).json({ error: 'Unable to fetch on-chain DEX quotes right now.' });
+    }
+  });
+
+  app.get('/api/stocks/search', async (req, res) => {
+    const rawQ = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const sanitizedQ = rawQ.replace(/[\x00-\x1f\x7f]/g, '');
+    if (sanitizedQ.length < 1 || sanitizedQ.length > 80) {
+      res.status(400).json({ error: 'Query must be between 1 and 80 characters.' });
+      return;
+    }
+
+    try {
+      const results = await searchYahooStocks(sanitizedQ);
+      res.setHeader('Cache-Control', 'public, max-age=30');
+      res.json({ results });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Stock search failed';
+      console.error('[GET /api/stocks/search]', sanitizedQ, message);
+      res.status(502).json({ error: 'Unable to search stocks and ETFs right now.' });
+    }
+  });
+
+  app.get('/api/stocks/klines', async (req, res) => {
+    const rawSymbol =
+      typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : 'AAPL';
+    const rawInterval =
+      typeof req.query.interval === 'string' ? req.query.interval.trim() : '1d';
+    const rawEndTime = req.query.endTime !== undefined ? Number(req.query.endTime) : undefined;
+
+    if (!STOCK_SYMBOL_REGEX.test(rawSymbol)) {
+      res.status(400).json({ error: 'Invalid stock/ETF symbol parameter.' });
+      return;
+    }
+
+    if (!ALLOWED_INTERVALS.has(rawInterval)) {
+      res.status(400).json({
+        error: 'Invalid interval. Allowed values: 1m, 5m, 15m, 1h, 4h, 1d, 1w.',
+      });
+      return;
+    }
+
+    if (
+      rawEndTime !== undefined &&
+      (!Number.isFinite(rawEndTime) || rawEndTime <= 0 || rawEndTime > 9_999_999_999_999)
+    ) {
+      res.status(400).json({ error: 'Invalid endTime parameter.' });
+      return;
+    }
+
+    const endTimeInt = rawEndTime !== undefined ? Math.trunc(rawEndTime) : undefined;
+    const cacheKey = `STOCK:${rawSymbol}:${rawInterval}:${endTimeInt ?? 'latest'}`;
+    const now = Date.now();
+    const cached = klinesCache.get(cacheKey);
+    if (cached && now - cached.cachedAt < cached.ttl) {
+      res.json({
+        symbol: rawSymbol,
+        interval: rawInterval,
+        currency: cached.currency ?? 'USD',
+        pricePrecision: cached.pricePrecision,
+        volumePrecision: cached.volumePrecision,
+        hasMore: Boolean(cached.hasMore),
+        bars: cached.bars,
+      });
+      return;
+    }
+
+    try {
+      const result = await fetchYahooStockKlines(rawSymbol, rawInterval, endTimeInt);
+      const ttl =
+        endTimeInt !== undefined ? HISTORY_KLINES_CACHE_TTL_MS : STOCK_LATEST_KLINES_CACHE_TTL_MS;
+
+      if (klinesCache.size > 240) {
+        const oldestKey = klinesCache.keys().next().value;
+        if (oldestKey) klinesCache.delete(oldestKey);
+      }
+      klinesCache.set(cacheKey, {
+        bars: result.bars,
+        pricePrecision: result.pricePrecision,
+        volumePrecision: result.volumePrecision,
+        currency: result.currency,
+        hasMore: result.hasMore,
+        cachedAt: now,
+        ttl,
+      });
+
+      res.json({
+        symbol: rawSymbol,
+        interval: rawInterval,
+        currency: result.currency,
+        pricePrecision: result.pricePrecision,
+        volumePrecision: result.volumePrecision,
+        hasMore: result.hasMore,
+        bars: result.bars,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Stock klines failed';
+      console.error('[GET /api/stocks/klines]', rawSymbol, rawInterval, message);
+      res.status(502).json({ error: `Unable to load chart data for ${rawSymbol}.` });
+    }
+  });
+
+  app.get('/api/stocks/quotes', async (req, res) => {
+    const rawList = typeof req.query.symbols === 'string' ? req.query.symbols : '';
+    const requested = Array.from(
+      new Set(
+        rawList
+          .split(',')
+          .map((s) => s.trim().toUpperCase())
+          .filter((s) => STOCK_SYMBOL_REGEX.test(s))
+      )
+    ).slice(0, 25);
+
+    if (requested.length === 0) {
+      res.json({ quotes: {} });
+      return;
+    }
+
+    try {
+      const quotes: Record<string, StockQuoteRecord> = {};
+      const BATCH_SIZE = 5;
+      for (let i = 0; i < requested.length; i += BATCH_SIZE) {
+        const batch = requested.slice(i, i + BATCH_SIZE);
+        const settled = await Promise.allSettled(
+          batch.map((sym) => fetchYahooStockQuote(sym))
+        );
+        for (let j = 0; j < settled.length; j++) {
+          const outcome = settled[j];
+          if (outcome.status === 'fulfilled' && outcome.value) {
+            quotes[batch[j]] = outcome.value;
+          }
+        }
+      }
+      res.json({ quotes });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Stock quotes failed';
+      console.error('[GET /api/stocks/quotes]', message);
+      res.status(502).json({ error: 'Unable to fetch stock quotes right now.' });
+    }
+  });
+
+  app.get('/api/klines', async (req, res) => {
+    const rawSymbolParam =
+      typeof req.query.symbol === 'string' ? req.query.symbol.trim() : 'BTCUSDT';
+    const rawInterval =
+      typeof req.query.interval === 'string' ? req.query.interval.trim() : '1h';
+    const rawEndTime = req.query.endTime !== undefined ? Number(req.query.endTime) : undefined;
+
+    if (!ALLOWED_INTERVALS.has(rawInterval)) {
+      res.status(400).json({
+        error: 'Invalid interval. Allowed values: 1m, 5m, 15m, 1h, 4h, 1d, 1w.',
+      });
+      return;
+    }
+
+    if (
+      rawEndTime !== undefined &&
+      (!Number.isFinite(rawEndTime) || rawEndTime <= 0 || rawEndTime > 9_999_999_999_999)
+    ) {
+      res.status(400).json({ error: 'Invalid endTime parameter.' });
+      return;
+    }
+
+    const endTimeInt = rawEndTime !== undefined ? Math.trunc(rawEndTime) : undefined;
+
+    // Route 1: Canonical On-Chain DEX Pool Symbol (e.g. DEX:solana:GRASS:<poolAddress>)
+    const dexMatch = DEX_SYMBOL_REGEX.exec(rawSymbolParam);
+    if (dexMatch) {
+      const network = dexMatch[1] as DexNetwork;
+      const poolAddress = dexMatch[3];
+      const cacheKey = `${rawSymbolParam}:${rawInterval}:${endTimeInt ?? 'latest'}`;
+      const cached = klinesCache.get(cacheKey);
+      const now = Date.now();
+      if (cached && now - cached.cachedAt < cached.ttl) {
+        res.json({
+          symbol: rawSymbolParam,
+          interval: rawInterval,
+          pricePrecision: cached.pricePrecision,
+          volumePrecision: cached.volumePrecision,
+          bars: cached.bars,
+        });
+        return;
+      }
+
+      try {
+        const result = await fetchDexKlines(network, poolAddress, rawInterval, endTimeInt);
+        const ttl =
+          endTimeInt !== undefined ? HISTORY_KLINES_CACHE_TTL_MS : DEX_LATEST_KLINES_CACHE_TTL_MS;
+
+        if (klinesCache.size > 240) {
+          const oldestKey = klinesCache.keys().next().value;
+          if (oldestKey) klinesCache.delete(oldestKey);
+        }
+        klinesCache.set(cacheKey, {
+          bars: result.bars,
+          pricePrecision: result.pricePrecision,
+          volumePrecision: result.volumePrecision,
+          cachedAt: now,
+          ttl,
+        });
+
+        res.json({
+          symbol: rawSymbolParam,
+          interval: rawInterval,
+          pricePrecision: result.pricePrecision,
+          volumePrecision: result.volumePrecision,
+          bars: result.bars,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to fetch DEX OHLCV';
+        console.error('[GET /api/klines DEX]', rawSymbolParam, rawInterval, message);
+        res.status(502).json({ error: 'Unable to fetch on-chain historical candle data right now.' });
+      }
+      return;
+    }
+
+    // Route 2: Binance Spot Symbol
+    const rawSymbol = rawSymbolParam.toUpperCase();
+    if (!/^[A-Z0-9]{2,20}(USDT|USDC|EUR)$/.test(rawSymbol)) {
+      res.status(400).json({ error: 'Invalid symbol parameter.' });
+      return;
+    }
+
+    try {
+      const pairsData = await getBinancePairs();
+      const matched = pairsData.bySymbol.get(rawSymbol);
+      if (!matched) {
+        res.status(404).json({ error: `Unsupported trading pair: ${rawSymbol}` });
+        return;
+      }
+
+      const cacheKey = `${matched.symbol}:${rawInterval}:${endTimeInt ?? 'latest'}`;
+      const cached = klinesCache.get(cacheKey);
+      const now = Date.now();
+      if (cached && now - cached.cachedAt < cached.ttl) {
+        res.json({
+          symbol: matched.symbol,
+          interval: rawInterval,
+          pricePrecision: cached.pricePrecision,
+          volumePrecision: cached.volumePrecision,
+          bars: cached.bars,
+        });
+        return;
+      }
+
+      const url = new URL(`${BINANCE_BASE_URL}/klines`);
+      url.searchParams.set('symbol', matched.symbol);
+      url.searchParams.set('interval', rawInterval);
+      url.searchParams.set('limit', '1000');
+      if (endTimeInt !== undefined) {
+        url.searchParams.set('endTime', String(endTimeInt));
+      }
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12000);
+      let rows: unknown[];
+      try {
+        const response = await fetch(url.toString(), {
+          signal: controller.signal,
+          headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+        });
+        if (!response.ok) {
+          throw new Error(`Binance klines HTTP ${response.status}`);
+        }
+        const json = (await response.json()) as unknown;
+        if (!Array.isArray(json)) {
+          throw new Error('Binance klines returned non-array payload');
+        }
+        rows = json;
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      const bars = normalizeBinanceKlineRows(rows);
+      const ttl = endTimeInt !== undefined ? HISTORY_KLINES_CACHE_TTL_MS : LATEST_KLINES_CACHE_TTL_MS;
+
+      if (klinesCache.size > 240) {
+        const oldestKey = klinesCache.keys().next().value;
+        if (oldestKey) klinesCache.delete(oldestKey);
+      }
+      klinesCache.set(cacheKey, {
+        bars,
+        pricePrecision: matched.pricePrecision,
+        volumePrecision: matched.volumePrecision,
+        cachedAt: now,
+        ttl,
+      });
+
+      res.json({
+        symbol: matched.symbol,
+        interval: rawInterval,
+        pricePrecision: matched.pricePrecision,
+        volumePrecision: matched.volumePrecision,
+        bars,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch klines';
+      console.error('[GET /api/klines]', rawSymbol, rawInterval, message);
+      res.status(502).json({ error: 'Unable to fetch historical candle data from Binance.' });
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(__dirname, 'dist');
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`VinnieView server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

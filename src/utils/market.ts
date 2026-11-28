@@ -1,0 +1,636 @@
+import type {
+  AssetType,
+  MarketPair,
+  OhlcBar,
+  QuoteAsset,
+  TickerQuote,
+  TimeframeInterval,
+  TimeframeOption,
+} from '../types/trading';
+
+export const TIMEFRAMES: readonly TimeframeOption[] = [
+  { label: '1m', interval: '1m', periodType: 'minute', periodSpan: 1 },
+  { label: '5m', interval: '5m', periodType: 'minute', periodSpan: 5 },
+  { label: '15m', interval: '15m', periodType: 'minute', periodSpan: 15 },
+  { label: '1h', interval: '1h', periodType: 'hour', periodSpan: 1 },
+  { label: '4h', interval: '4h', periodType: 'hour', periodSpan: 4 },
+  { label: '1D', interval: '1d', periodType: 'day', periodSpan: 1 },
+  { label: '1W', interval: '1w', periodType: 'week', periodSpan: 1 },
+] as const;
+
+export const ALLOWED_INTERVALS = new Set<TimeframeInterval>([
+  '1m',
+  '5m',
+  '15m',
+  '1h',
+  '4h',
+  '1d',
+  '1w',
+]);
+
+export const ALLOWED_QUOTES = new Set<QuoteAsset>(['USDT', 'USDC', 'EUR']);
+
+export const DEFAULT_WATCHLIST: string[] = [
+  'BTCUSDT',
+  'ETHUSDT',
+  'SOLUSDT',
+  'XRPUSDT',
+  'LINKUSDT',
+  'BTCEUR',
+];
+
+export function intervalToPeriod(interval: TimeframeInterval): {
+  type: TimeframeOption['periodType'];
+  span: number;
+} {
+  const found = TIMEFRAMES.find((tf) => tf.interval === interval) ?? TIMEFRAMES[3];
+  return { type: found.periodType, span: found.periodSpan };
+}
+
+export function periodToInterval(period: { type: string; span: number }): TimeframeInterval {
+  const found = TIMEFRAMES.find(
+    (tf) => tf.periodType === period.type && tf.periodSpan === period.span
+  );
+  return found ? found.interval : '1h';
+}
+
+export function stepSizeToPrecision(stepSize: string | undefined, fallback = 2): number {
+  if (!stepSize) return fallback;
+  const trimmed = stepSize.replace(/0+$/, '');
+  const dotIdx = trimmed.indexOf('.');
+  if (dotIdx === -1) return 0;
+  return Math.max(0, Math.min(8, trimmed.length - dotIdx - 1));
+}
+
+export interface BinanceExchangeSymbolRaw {
+  symbol?: string;
+  status?: string;
+  baseAsset?: string;
+  quoteAsset?: string;
+  isSpotTradingAllowed?: boolean;
+  filters?: Array<{
+    filterType?: string;
+    tickSize?: string;
+    stepSize?: string;
+  }>;
+}
+
+export function normalizeBinancePairs(symbols: BinanceExchangeSymbolRaw[]): MarketPair[] {
+  const seen = new Set<string>();
+  const pairs: MarketPair[] = [];
+
+  for (const info of symbols) {
+    if (!info || info.status !== 'TRADING') continue;
+    if (info.isSpotTradingAllowed === false) continue;
+
+    const symbol = typeof info.symbol === 'string' ? info.symbol.trim().toUpperCase() : '';
+    const base = typeof info.baseAsset === 'string' ? info.baseAsset.trim().toUpperCase() : '';
+    const quote = typeof info.quoteAsset === 'string' ? info.quoteAsset.trim().toUpperCase() : '';
+
+    if (!symbol || !base || !ALLOWED_QUOTES.has(quote as QuoteAsset)) continue;
+    if (seen.has(symbol)) continue;
+    seen.add(symbol);
+
+    const filters = Array.isArray(info.filters) ? info.filters : [];
+    const priceFilter = filters.find((f) => f?.filterType === 'PRICE_FILTER');
+    const lotFilter = filters.find((f) => f?.filterType === 'LOT_SIZE');
+
+    pairs.push({
+      symbol,
+      base,
+      quote: quote as QuoteAsset,
+      pricePrecision: stepSizeToPrecision(priceFilter?.tickSize, 2),
+      volumePrecision: stepSizeToPrecision(lotFilter?.stepSize, 4),
+    });
+  }
+
+  const priorityOrder = new Map(DEFAULT_WATCHLIST.map((sym, idx) => [sym, idx]));
+  const quoteRank: Record<string, number> = { USDT: 0, USDC: 1, EUR: 2, USD: 3 };
+
+  pairs.sort((a, b) => {
+    const aPri = priorityOrder.get(a.symbol);
+    const bPri = priorityOrder.get(b.symbol);
+    if (aPri !== undefined && bPri !== undefined) return aPri - bPri;
+    if (aPri !== undefined) return -1;
+    if (bPri !== undefined) return 1;
+    if (a.quote !== b.quote) return (quoteRank[a.quote] ?? 9) - (quoteRank[b.quote] ?? 9);
+    return a.symbol.localeCompare(b.symbol);
+  });
+
+  return pairs;
+}
+
+export function normalizeBinanceKlines(rows: unknown[]): OhlcBar[] {
+  const bars: OhlcBar[] = [];
+
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const timestamp = Number(row[0]);
+    const open = Number(row[1]);
+    const high = Number(row[2]);
+    const low = Number(row[3]);
+    const close = Number(row[4]);
+    const volume = Number(row[5]);
+
+    if (
+      !Number.isFinite(timestamp) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      continue;
+    }
+
+    bars.push({
+      timestamp: Math.trunc(timestamp),
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    });
+  }
+
+  bars.sort((a, b) => a.timestamp - b.timestamp);
+
+  const deduped: OhlcBar[] = [];
+  for (const bar of bars) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
+export function dedupeOlderBars(olderBars: OhlcBar[], beforeTimestamp: number): OhlcBar[] {
+  const seen = new Set<number>();
+  const filtered: OhlcBar[] = [];
+  for (const bar of olderBars) {
+    if (bar.timestamp >= beforeTimestamp) continue;
+    if (seen.has(bar.timestamp)) continue;
+    seen.add(bar.timestamp);
+    filtered.push(bar);
+  }
+  filtered.sort((a, b) => a.timestamp - b.timestamp);
+  return filtered;
+}
+
+export interface BinanceWsKlinePayload {
+  symbol: string;
+  interval: string;
+  bar: OhlcBar;
+}
+
+export function parseBinanceWsKline(message: unknown): BinanceWsKlinePayload | null {
+  if (!message || typeof message !== 'object') return null;
+  const root = message as Record<string, unknown>;
+  const payload =
+    root.data && typeof root.data === 'object' ? (root.data as Record<string, unknown>) : root;
+
+  if (payload.e !== 'kline' || !payload.k || typeof payload.k !== 'object') return null;
+  const k = payload.k as Record<string, unknown>;
+  const symbol = typeof k.s === 'string' ? k.s.toUpperCase() : '';
+  const interval = typeof k.i === 'string' ? k.i : '';
+  const timestamp = Number(k.t);
+  const open = Number(k.o);
+  const high = Number(k.h);
+  const low = Number(k.l);
+  const close = Number(k.c);
+  const volume = Number(k.v);
+
+  if (
+    !symbol ||
+    !interval ||
+    !Number.isFinite(timestamp) ||
+    !Number.isFinite(open) ||
+    !Number.isFinite(high) ||
+    !Number.isFinite(low) ||
+    !Number.isFinite(close)
+  ) {
+    return null;
+  }
+
+  return {
+    symbol,
+    interval,
+    bar: {
+      timestamp: Math.trunc(timestamp),
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    },
+  };
+}
+
+export function parseBinanceWsTicker(message: unknown, now = Date.now()): TickerQuote | null {
+  if (!message || typeof message !== 'object') return null;
+  const root = message as Record<string, unknown>;
+  const payload =
+    root.data && typeof root.data === 'object' ? (root.data as Record<string, unknown>) : root;
+
+  if (payload.e !== '24hrTicker') return null;
+  const symbol = typeof payload.s === 'string' ? payload.s.toUpperCase() : '';
+  const last = Number(payload.c);
+  const changePct = Number(payload.P);
+  const high = payload.h !== undefined ? Number(payload.h) : undefined;
+  const low = payload.l !== undefined ? Number(payload.l) : undefined;
+  const volume = payload.v !== undefined ? Number(payload.v) : undefined;
+
+  if (!symbol || !Number.isFinite(last)) return null;
+
+  return {
+    symbol,
+    price: last,
+    changePct: Number.isFinite(changePct) ? changePct : 0,
+    high24h: high !== undefined && Number.isFinite(high) ? high : undefined,
+    low24h: low !== undefined && Number.isFinite(low) ? low : undefined,
+    volume24h: volume !== undefined && Number.isFinite(volume) ? volume : undefined,
+    updatedAt: now,
+  };
+}
+
+export const DEX_NETWORK_LABELS: Record<string, string> = {
+  solana: 'SOL',
+  eth: 'ETH',
+  base: 'BASE',
+  arbitrum: 'ARB',
+  bsc: 'BSC',
+  polygon: 'POL',
+  avax: 'AVAX',
+  optimism: 'OP',
+  sui: 'SUI',
+  ton: 'TON',
+};
+
+export const DEX_SYMBOL_REGEX =
+  /^DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):([A-Z0-9]{1,16}):([a-zA-Z0-9]{20,66})$/;
+
+export interface ParsedDexSymbol {
+  network:
+    | 'solana'
+    | 'eth'
+    | 'base'
+    | 'arbitrum'
+    | 'bsc'
+    | 'polygon'
+    | 'avax'
+    | 'optimism'
+    | 'sui'
+    | 'ton';
+  ticker: string;
+  poolAddress: string;
+  chainLabel: string;
+}
+
+export const BINANCE_SYMBOL_REGEX = /^[A-Z0-9]{1,16}(USDT|USDC|EUR)$/;
+export const OKX_SYMBOL_REGEX = /^OKX:([A-Z0-9]{1,20})-(USDT|USDC|EUR)$/;
+export const STOCK_SYMBOL_REGEX = /^[A-Z0-9^][A-Z0-9.\-^]{0,19}$/;
+
+export interface ParsedOkxSymbol {
+  instId: string;
+  base: string;
+  quote: QuoteAsset;
+}
+
+export function isDexSymbol(symbol: string): boolean {
+  return DEX_SYMBOL_REGEX.test(symbol);
+}
+
+export function isOkxSymbol(symbol: string): boolean {
+  return OKX_SYMBOL_REGEX.test(symbol);
+}
+
+export function parseOkxSymbol(symbol: string): ParsedOkxSymbol | null {
+  const match = OKX_SYMBOL_REGEX.exec(symbol);
+  if (!match) return null;
+  const base = match[1];
+  const quote = match[2] as QuoteAsset;
+  return {
+    instId: `${base}-${quote}`,
+    base,
+    quote,
+  };
+}
+
+export function isBinanceSymbol(symbol: string): boolean {
+  return !symbol.startsWith('DEX:') && !symbol.startsWith('OKX:') && BINANCE_SYMBOL_REGEX.test(symbol);
+}
+
+export function isStockSymbol(symbol: string): boolean {
+  if (!symbol || symbol.startsWith('DEX:') || symbol.startsWith('OKX:')) return false;
+  if (BINANCE_SYMBOL_REGEX.test(symbol)) return false;
+  return STOCK_SYMBOL_REGEX.test(symbol);
+}
+
+export function getAssetType(symbol: string): AssetType {
+  return isStockSymbol(symbol) ? 'stock' : 'crypto';
+}
+
+export function getSymbolSourceLabel(symbol: string): 'Binance' | 'OKX' | 'DEX' | 'Stock' {
+  if (isOkxSymbol(symbol)) return 'OKX';
+  if (isDexSymbol(symbol)) return 'DEX';
+  if (isStockSymbol(symbol)) return 'Stock';
+  return 'Binance';
+}
+
+export function intervalToOkxBar(interval: TimeframeInterval): string {
+  switch (interval) {
+    case '1m':
+      return '1m';
+    case '5m':
+      return '5m';
+    case '15m':
+      return '15m';
+    case '1h':
+      return '1H';
+    case '4h':
+      return '4H';
+    case '1d':
+      return '1Dutc';
+    case '1w':
+      return '1Wutc';
+    default:
+      return '1H';
+  }
+}
+
+export function normalizeOkxCandles(rows: unknown[]): OhlcBar[] {
+  const bars: OhlcBar[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const timestamp = Number(row[0]);
+    const open = Number(row[1]);
+    const high = Number(row[2]);
+    const low = Number(row[3]);
+    const close = Number(row[4]);
+    const volume = Number(row[5]);
+
+    if (
+      !Number.isFinite(timestamp) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      continue;
+    }
+
+    bars.push({
+      timestamp: Math.trunc(timestamp),
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    });
+  }
+
+  bars.sort((a, b) => a.timestamp - b.timestamp);
+  const deduped: OhlcBar[] = [];
+  for (const bar of bars) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
+export function getDefaultCurrencyForSymbol(symbol: string, quoteCurrency?: string): string {
+  if (quoteCurrency && /^[A-Z]{3,6}$/.test(quoteCurrency.trim().toUpperCase())) {
+    return quoteCurrency.trim().toUpperCase();
+  }
+  if (isDexSymbol(symbol)) return 'USD';
+  const okx = parseOkxSymbol(symbol);
+  if (okx) return okx.quote === 'EUR' ? 'EUR' : 'USD';
+  if (symbol.endsWith('EUR')) return 'EUR';
+  if (symbol.endsWith('USDT') || symbol.endsWith('USDC')) return 'USD';
+  if (/\.(AS|DE|PA|MI|MC|BR|VI|HE|LS|F)$/.test(symbol)) return 'EUR';
+  if (symbol.endsWith('.L')) return 'GBP';
+  if (symbol.endsWith('.SW')) return 'CHF';
+  if (symbol.endsWith('.TO')) return 'CAD';
+  if (symbol.endsWith('.AX')) return 'AUD';
+  if (symbol.endsWith('.T')) return 'JPY';
+  return 'USD';
+}
+
+export function parseDexSymbol(symbol: string): ParsedDexSymbol | null {
+  const match = DEX_SYMBOL_REGEX.exec(symbol);
+  if (!match) return null;
+  const network = match[1] as ParsedDexSymbol['network'];
+  const ticker = match[2];
+  const poolAddress = match[3];
+  return {
+    network,
+    ticker,
+    poolAddress,
+    chainLabel: DEX_NETWORK_LABELS[network] ?? network.toUpperCase(),
+  };
+}
+
+export function formatSymbolDisplay(symbol: string): string {
+  const dex = parseDexSymbol(symbol);
+  if (dex) return `${dex.ticker}/USD`;
+  const okx = parseOkxSymbol(symbol);
+  if (okx) return okx.instId;
+  return symbol;
+}
+
+export function getSymbolChainBadge(symbol: string): string | null {
+  const dex = parseDexSymbol(symbol);
+  return dex ? dex.chainLabel : null;
+}
+
+export function shortenAddress(address: string | undefined): string {
+  if (!address) return '';
+  if (address.length <= 12) return address;
+  return `${address.slice(0, 6)}...${address.slice(-4)}`;
+}
+
+export function normalizeGeckoTerminalOhlcv(rows: unknown[]): OhlcBar[] {
+  const bars: OhlcBar[] = [];
+
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const tsSec = Number(row[0]);
+    const open = Number(row[1]);
+    const high = Number(row[2]);
+    const low = Number(row[3]);
+    const close = Number(row[4]);
+    const volume = Number(row[5]);
+
+    if (
+      !Number.isFinite(tsSec) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      continue;
+    }
+
+    bars.push({
+      timestamp: Math.trunc(tsSec) * 1000,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    });
+  }
+
+  bars.sort((a, b) => a.timestamp - b.timestamp);
+
+  const deduped: OhlcBar[] = [];
+  for (const bar of bars) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
+export function aggregateDailyToWeeklyBars(dailyBars: OhlcBar[]): OhlcBar[] {
+  if (dailyBars.length === 0) return [];
+  const sorted = [...dailyBars].sort((a, b) => a.timestamp - b.timestamp);
+  const buckets = new Map<number, OhlcBar>();
+
+  for (const bar of sorted) {
+    const d = new Date(bar.timestamp);
+    const day = d.getUTCDay(); // 0=Sun..6=Sat
+    const diffToMonday = (day + 6) % 7;
+    const weekStart = Date.UTC(
+      d.getUTCFullYear(),
+      d.getUTCMonth(),
+      d.getUTCDate() - diffToMonday
+    );
+
+    const existing = buckets.get(weekStart);
+    if (!existing) {
+      buckets.set(weekStart, {
+        timestamp: weekStart,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+      });
+    } else {
+      existing.high = Math.max(existing.high, bar.high);
+      existing.low = Math.min(existing.low, bar.low);
+      existing.close = bar.close;
+      existing.volume += bar.volume;
+    }
+  }
+
+  return Array.from(buckets.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+export function inferPricePrecision(price: number): number {
+  if (!Number.isFinite(price) || price === 0) return 2;
+  const abs = Math.abs(price);
+  if (abs >= 1000) return 2;
+  if (abs >= 10) return 3;
+  if (abs >= 0.1) return 4;
+  if (abs >= 0.001) return 6;
+  return 8;
+}
+
+export function formatPrice(price: number | undefined, precision?: number): string {
+  if (price === undefined || !Number.isFinite(price)) return '—';
+  const dec =
+    precision !== undefined ? Math.max(0, Math.min(8, precision)) : inferPricePrecision(price);
+  return price.toLocaleString('en-US', {
+    minimumFractionDigits: dec,
+    maximumFractionDigits: dec,
+  });
+}
+
+export function formatPercent(pct: number | undefined): string {
+  if (pct === undefined || !Number.isFinite(pct)) return '—';
+  const sign = pct > 0 ? '+' : '';
+  return `${sign}${pct.toFixed(2)}%`;
+}
+
+export function aggregateHourlyTo4hBars(hourlyBars: OhlcBar[]): OhlcBar[] {
+  if (hourlyBars.length === 0) return [];
+  const sorted = [...hourlyBars].sort((a, b) => a.timestamp - b.timestamp);
+  const buckets = new Map<number, OhlcBar>();
+  const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
+
+  for (const bar of sorted) {
+    const bucketStart = Math.floor(bar.timestamp / FOUR_HOURS_MS) * FOUR_HOURS_MS;
+    const existing = buckets.get(bucketStart);
+    if (!existing) {
+      buckets.set(bucketStart, {
+        timestamp: bucketStart,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+      });
+    } else {
+      existing.high = Math.max(existing.high, bar.high);
+      existing.low = Math.min(existing.low, bar.low);
+      existing.close = bar.close;
+      existing.volume += bar.volume;
+    }
+  }
+
+  return Array.from(buckets.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+export function formatVolume(vol: number | undefined): string {
+  if (vol === undefined || !Number.isFinite(vol)) return '—';
+  if (vol >= 1_000_000_000) return `${(vol / 1_000_000_000).toFixed(2)}B`;
+  if (vol >= 1_000_000) return `${(vol / 1_000_000).toFixed(2)}M`;
+  if (vol >= 1_000) return `${(vol / 1_000).toFixed(2)}K`;
+  return vol.toFixed(2);
+}
+
+export function getCurrencySymbol(currency?: string): string {
+  switch ((currency ?? 'USD').toUpperCase()) {
+    case 'EUR':
+      return '€';
+    case 'GBP':
+      return '£';
+    case 'JPY':
+      return '¥';
+    case 'CHF':
+      return 'CHF ';
+    case 'CAD':
+      return 'CA$';
+    case 'AUD':
+      return 'A$';
+    default:
+      return '$';
+  }
+}
+
+export function formatCurrencyAmount(
+  amount: number | undefined,
+  currency = 'USD',
+  precision = 2,
+  showSign = false
+): string {
+  if (amount === undefined || !Number.isFinite(amount)) return '—';
+  const sign = amount < 0 ? '-' : showSign && amount > 0 ? '+' : '';
+  const sym = getCurrencySymbol(currency);
+  const absFormatted = Math.abs(amount).toLocaleString('en-US', {
+    minimumFractionDigits: precision,
+    maximumFractionDigits: precision,
+  });
+  return `${sign}${sym}${absFormatted}`;
+}

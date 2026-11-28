@@ -1,0 +1,195 @@
+export type TimeframeInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d' | '1w';
+
+export type TimeframeLabel = '1m' | '5m' | '15m' | '1h' | '4h' | '1D' | '1W';
+
+export type QuoteAsset = 'USDT' | 'USDC' | 'EUR';
+
+export type AssetType = 'crypto' | 'stock';
+
+export type DexNetwork =
+  | 'solana'
+  | 'eth'
+  | 'base'
+  | 'arbitrum'
+  | 'bsc'
+  | 'polygon'
+  | 'avax'
+  | 'optimism'
+  | 'sui'
+  | 'ton';
+
+export interface TimeframeOption {
+  label: TimeframeLabel;
+  interval: TimeframeInterval;
+  periodType: 'minute' | 'hour' | 'day' | 'week';
+  periodSpan: number;
+}
+
+export interface MarketPair {
+  symbol: string;
+  base: string;
+  quote: QuoteAsset | 'USD' | string;
+  pricePrecision: number;
+  volumePrecision: number;
+  assetType?: AssetType;
+  source?: 'binance' | 'okx' | 'dex' | 'yahoo';
+  instId?: string;
+  name?: string;
+  exchange?: string;
+  quoteType?: string;
+  currency?: string;
+  network?: DexNetwork;
+  chainLabel?: string;
+  dexId?: string;
+  tokenAddress?: string;
+  poolAddress?: string;
+  liquidityUsd?: number;
+  volume24hUsd?: number;
+  priceUsd?: number;
+  change24h?: number;
+}
+
+export interface StockSearchResult {
+  symbol: string;
+  name: string;
+  exchange: string;
+  quoteType: string;
+  assetType: 'stock';
+}
+
+export interface OhlcBar {
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  [key: string]: unknown;
+}
+
+export interface TickerQuote {
+  symbol: string;
+  price: number;
+  changePct: number;
+  previousClose?: number;
+  currency?: string;
+  name?: string;
+  exchange?: string;
+  high24h?: number;
+  low24h?: number;
+  volume24h?: number;
+  updatedAt: number;
+}
+
+export interface PortfolioHolding {
+  id: string;
+  symbol: string;
+  assetType: AssetType;
+  quantity: number;
+  avgBuyPrice: number;
+  currency: string;
+  notes?: string;
+}
+
+export type PersistedDrawingToolId =
+  | 'horizontalStraightLine'
+  | 'horizontalRayLine'
+  | 'priceLine'
+  | 'segment'
+  | 'rayLine'
+  | 'parallelStraightLine'
+  | 'fibonacciLine'
+  | 'simpleAnnotation'
+  | 'emojiMarker';
+
+export type DrawingToolId = 'cursor' | PersistedDrawingToolId | 'measureTool';
+
+export type MagnetMode = 'normal' | 'weak_magnet';
+
+export type LineStyleType = 'solid' | 'dashed';
+
+export interface EmojiMarkerExtendData {
+  symbol: string;
+  fontSize: number;
+  color: string;
+}
+
+export interface SerializedPoint {
+  timestamp?: number;
+  value?: number;
+  dataIndex?: number;
+}
+
+export interface SerializedDrawingStyles {
+  color: string;
+  lineStyle: LineStyleType;
+  lineWidth: number;
+}
+
+export interface SerializedDrawing {
+  id: string;
+  name: PersistedDrawingToolId;
+  points: SerializedPoint[];
+  styles: SerializedDrawingStyles;
+  lock: boolean;
+  extendData?: string | EmojiMarkerExtendData;
+}
+
+export interface IndicatorSettings {
+  ema: {
+    enabled: boolean;
+    periods: number[];
+  };
+  sma: {
+    enabled: boolean;
+    periods: number[];
+  };
+  boll: {
+    enabled: boolean;
+    period: number;
+    stdDev: number;
+  };
+  vol: {
+    enabled: boolean;
+  };
+  rsi: {
+    enabled: boolean;
+    period: number;
+  };
+  macd: {
+    enabled: boolean;
+    fast: number;
+    slow: number;
+    signal: number;
+  };
+}
+
+export type CandleStyleType = 'candle_solid' | 'candle_stroke' | 'area';
+
+export type PriceScaleMode = 'normal' | 'logarithm';
+
+export interface ChartDisplaySettings {
+  showGrid: boolean;
+  candleType: CandleStyleType;
+  priceScale: PriceScaleMode;
+}
+
+export interface WorkspaceState {
+  activeSymbol: string;
+  activeInterval: TimeframeInterval;
+  watchlist: string[];
+  indicators: IndicatorSettings;
+  display: ChartDisplaySettings;
+  drawingsBySymbol: Record<string, SerializedDrawing[]>;
+  updatedAt: number;
+}
+
+export interface WorkspaceBackupPayload {
+  version: 1 | 2;
+  exportedAt: string;
+  app: 'VinnieView' | 'KryptoDesk';
+  workspace: WorkspaceState;
+  portfolio?: PortfolioHolding[];
+}
+
+export type SaveStatus = 'local' | 'saving' | 'synced' | 'error';

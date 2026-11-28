@@ -1,0 +1,46 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const rulesContent = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+const blueprint = JSON.parse(
+  fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8')
+) as { firestore: Record<string, unknown> };
+
+test('firestore.rules enforces rules_version 2 and default-deny safety net', () => {
+  assert.match(rulesContent, /rules_version\s*=\s*'2'/);
+  assert.match(rulesContent, /match\s+\/\{document=\*\*\}\s*\{\s*allow read, write: if false;\s*\}/);
+});
+
+test('firestore.rules secures every collection defined in firebase-blueprint.json', () => {
+  assert.ok(blueprint.firestore['/users/{userId}']);
+  assert.ok(blueprint.firestore['/users/{userId}/symbolDrawings/{symbolKey}']);
+  assert.ok(blueprint.firestore['/users/{userId}/portfolio/{docId}']);
+  assert.match(rulesContent, /match\s+\/users\/\{userId\}/);
+  assert.match(rulesContent, /match\s+\/symbolDrawings\/\{symbolKey\}/);
+  assert.match(rulesContent, /match\s+\/portfolio\/\{docId\}/);
+});
+
+test('firestore.rules validates Binance, OKX, DEX, and stock/ETF symbols, portfolio holdings, and blocks bypasses', () => {
+  assert.match(rulesContent, /\(USDT\|USDC\|EUR\)/);
+  assert.match(rulesContent, /\^OKX:\[A-Z0-9\]\{1,20\}-\(USDT\|USDC\|EUR\)\$/);
+  assert.match(rulesContent, /DEX:\(solana\|eth\|base/);
+  assert.match(rulesContent, /\^\[A-Z0-9\^\]\[A-Z0-9\.\\\\-\^\]\{0,19\}\$/);
+  assert.match(rulesContent, /\['1m', '5m', '15m', '1h', '4h', '1d', '1w'\]/);
+  assert.match(rulesContent, /\['normal', 'logarithm'\]/);
+  assert.match(rulesContent, /request\.auth\.token\.email_verified\s*==\s*true/);
+  assert.match(rulesContent, /allow list:\s*if false;/);
+  assert.match(rulesContent, /resource\.data\.ownerId\s*==\s*request\.auth\.uid/);
+  assert.match(rulesContent, /affectedKeys\(\)\.hasOnly\(/);
+  assert.match(rulesContent, /incoming\(\)\.createdAt\s*==\s*request\.time/);
+  assert.match(rulesContent, /incoming\(\)\.updatedAt\s*==\s*request\.time/);
+  assert.match(rulesContent, /existsAfter\(/);
+  assert.match(rulesContent, /'emojiMarker'/);
+  assert.match(rulesContent, /isValidEmojiExtendData/);
+  assert.match(rulesContent, /isValidPortfolioHoldings/);
+  assert.match(rulesContent, /isValidHoldingItem/);
+  assert.match(rulesContent, /docId\s*==\s*'holdings'/);
+  assert.match(rulesContent, /\['crypto', 'stock'\]/);
+  assert.doesNotMatch(rulesContent, /'measureTool'/);
+});

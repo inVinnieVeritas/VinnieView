@@ -1,0 +1,269 @@
+import React from 'react';
+import { Copy, Lock, Trash2, Unlock, X } from 'lucide-react';
+import type {
+  EmojiMarkerExtendData,
+  LineStyleType,
+  SerializedDrawing,
+} from '../types/trading';
+import { EMOJI_SIZE_PRESETS } from '../utils/customOverlays';
+import {
+  DEFAULT_EMOJI_COLOR,
+  DEFAULT_EMOJI_FONT_SIZE,
+  MAX_NOTE_LENGTH,
+  sanitizeEmojiExtendData,
+} from '../utils/storage';
+
+const COLOR_SWATCHES = [
+  { hex: '#2962ff', label: 'Blue' },
+  { hex: '#089981', label: 'Green' },
+  { hex: '#f23645', label: 'Red' },
+  { hex: '#f59e0b', label: 'Amber' },
+  { hex: '#a855f7', label: 'Purple' },
+  { hex: '#06b6d4', label: 'Cyan' },
+  { hex: '#e2e8f0', label: 'White' },
+  { hex: '#787b86', label: 'Gray' },
+];
+
+const LINE_WIDTHS = [1, 2, 3, 4];
+
+interface FloatingDrawingToolbarProps {
+  drawing: SerializedDrawing;
+  onUpdate: (
+    patch: Partial<{
+      color: string;
+      lineStyle: LineStyleType;
+      lineWidth: number;
+      lock: boolean;
+      extendData: string | EmojiMarkerExtendData;
+    }>
+  ) => void;
+  onClone: () => void;
+  onDelete: () => void;
+  onClose: () => void;
+}
+
+export function FloatingDrawingToolbar({
+  drawing,
+  onUpdate,
+  onClone,
+  onDelete,
+  onClose,
+}: FloatingDrawingToolbarProps) {
+  const isEmoji = drawing.name === 'emojiMarker';
+  const emojiData: EmojiMarkerExtendData = isEmoji
+    ? sanitizeEmojiExtendData(drawing.extendData) ?? {
+        symbol: '🚀',
+        fontSize: DEFAULT_EMOJI_FONT_SIZE,
+        color: DEFAULT_EMOJI_COLOR,
+      }
+    : { symbol: '🚀', fontSize: DEFAULT_EMOJI_FONT_SIZE, color: DEFAULT_EMOJI_COLOR };
+
+  return (
+    <div
+      role="toolbar"
+      aria-label="Selected drawing properties"
+      data-testid="floating-drawing-toolbar"
+      className="absolute top-12 left-1/2 z-30 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded border border-[#2a2e39] bg-[#131722]/95 px-2.5 py-1.5 shadow-2xl backdrop-blur-sm"
+    >
+      {isEmoji ? (
+        <>
+          <span
+            className="flex h-6 w-6 items-center justify-center text-base select-none"
+            aria-hidden="true"
+          >
+            {emojiData.symbol}
+          </span>
+
+          <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
+
+          {/* Emoji Size Selector (S / M / L / XL) */}
+          <div className="flex items-center gap-0.5" role="group" aria-label="Emoji size">
+            {EMOJI_SIZE_PRESETS.map((preset) => {
+              const active = emojiData.fontSize === preset.size;
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  data-testid={`emoji-size-${preset.label}`}
+                  title={`Size ${preset.label} (${preset.size}px)`}
+                  aria-label={`Set emoji size ${preset.label}`}
+                  aria-pressed={active}
+                  onClick={() =>
+                    onUpdate({
+                      extendData: {
+                        ...emojiData,
+                        fontSize: preset.size,
+                      },
+                    })
+                  }
+                  className={`flex h-6 min-w-[26px] items-center justify-center rounded px-1.5 font-mono text-xs font-medium transition-colors ${
+                    active
+                      ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                      : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        <>
+          {/* Color Swatches */}
+          <div className="flex items-center gap-1" role="group" aria-label="Drawing color">
+            {COLOR_SWATCHES.map((swatch) => {
+              const active = drawing.styles.color.toLowerCase() === swatch.hex;
+              return (
+                <button
+                  key={swatch.hex}
+                  type="button"
+                  title={`Color: ${swatch.label}`}
+                  aria-label={`Set drawing color ${swatch.label}`}
+                  aria-pressed={active}
+                  onClick={() => onUpdate({ color: swatch.hex })}
+                  className={`h-5 w-5 rounded-sm border transition-transform ${
+                    active
+                      ? 'scale-110 border-white ring-1 ring-white/60'
+                      : 'border-[#2a2e39] hover:scale-105'
+                  }`}
+                  style={{ backgroundColor: swatch.hex }}
+                />
+              );
+            })}
+          </div>
+
+          <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
+
+          {/* Solid / Dashed */}
+          <div className="flex items-center gap-0.5" role="group" aria-label="Line style">
+            <button
+              type="button"
+              title="Solid line"
+              aria-label="Solid line style"
+              aria-pressed={drawing.styles.lineStyle === 'solid'}
+              onClick={() => onUpdate({ lineStyle: 'solid' })}
+              className={`flex h-6 items-center rounded px-2 text-xs font-medium transition-colors ${
+                drawing.styles.lineStyle === 'solid'
+                  ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                  : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+              }`}
+            >
+              Solid
+            </button>
+            <button
+              type="button"
+              title="Dashed line"
+              aria-label="Dashed line style"
+              aria-pressed={drawing.styles.lineStyle === 'dashed'}
+              onClick={() => onUpdate({ lineStyle: 'dashed' })}
+              className={`flex h-6 items-center rounded px-2 text-xs font-medium transition-colors ${
+                drawing.styles.lineStyle === 'dashed'
+                  ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                  : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+              }`}
+            >
+              Dashed
+            </button>
+          </div>
+
+          <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
+
+          {/* Thickness */}
+          <div className="flex items-center gap-0.5" role="group" aria-label="Line thickness">
+            {LINE_WIDTHS.map((w) => {
+              const active = drawing.styles.lineWidth === w;
+              return (
+                <button
+                  key={w}
+                  type="button"
+                  title={`Line width ${w}px`}
+                  aria-label={`Line width ${w} pixels`}
+                  aria-pressed={active}
+                  onClick={() => onUpdate({ lineWidth: w })}
+                  className={`flex h-6 w-6 items-center justify-center rounded font-mono text-xs transition-colors ${
+                    active
+                      ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                      : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+                  }`}
+                >
+                  {w}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Note Text Editor for simpleAnnotation */}
+          {drawing.name === 'simpleAnnotation' && (
+            <>
+              <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
+              <label className="sr-only" htmlFor="drawing-note-input">
+                Annotation text
+              </label>
+              <input
+                id="drawing-note-input"
+                type="text"
+                maxLength={MAX_NOTE_LENGTH}
+                value={typeof drawing.extendData === 'string' ? drawing.extendData : ''}
+                onChange={(e) => onUpdate({ extendData: e.target.value })}
+                placeholder="Note text..."
+                className="h-6 w-36 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
+              />
+            </>
+          )}
+        </>
+      )}
+
+      <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
+
+      {/* Clone */}
+      <button
+        type="button"
+        data-testid="clone-drawing-btn"
+        title="Clone drawing (Ctrl+C / Ctrl+V)"
+        aria-label="Clone selected drawing"
+        onClick={onClone}
+        className="flex h-6 w-6 items-center justify-center rounded text-[#868993] hover:bg-[#1e222d] hover:text-white transition-colors"
+      >
+        <Copy className="h-3.5 w-3.5" />
+      </button>
+
+      {/* Lock Toggle */}
+      <button
+        type="button"
+        title={drawing.lock ? 'Unlock drawing' : 'Lock drawing'}
+        aria-label={drawing.lock ? 'Unlock drawing' : 'Lock drawing'}
+        aria-pressed={drawing.lock}
+        onClick={() => onUpdate({ lock: !drawing.lock })}
+        className={`flex h-6 w-6 items-center justify-center rounded transition-colors ${
+          drawing.lock
+            ? 'bg-[#f59e0b]/20 text-[#f59e0b]'
+            : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+        }`}
+      >
+        {drawing.lock ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+      </button>
+
+      {/* Delete */}
+      <button
+        type="button"
+        title="Delete drawing (Delete)"
+        aria-label="Delete selected drawing"
+        onClick={onDelete}
+        className="flex h-6 w-6 items-center justify-center rounded text-[#868993] hover:bg-[#f23645]/15 hover:text-[#f23645] transition-colors"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+
+      <button
+        type="button"
+        title="Close drawing toolbar"
+        aria-label="Close drawing toolbar"
+        onClick={onClose}
+        className="flex h-6 w-6 items-center justify-center rounded text-[#868993] hover:bg-[#1e222d] hover:text-white transition-colors"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
+}
