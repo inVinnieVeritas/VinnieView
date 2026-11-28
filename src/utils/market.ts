@@ -238,6 +238,7 @@ export function parseBinanceWsTicker(message: unknown, now = Date.now()): Ticker
   const symbol = typeof payload.s === 'string' ? payload.s.toUpperCase() : '';
   const last = Number(payload.c);
   const changePct = Number(payload.P);
+  const change24h = payload.p !== undefined ? Number(payload.p) : undefined;
   const high = payload.h !== undefined ? Number(payload.h) : undefined;
   const low = payload.l !== undefined ? Number(payload.l) : undefined;
   const volume = payload.v !== undefined ? Number(payload.v) : undefined;
@@ -248,6 +249,7 @@ export function parseBinanceWsTicker(message: unknown, now = Date.now()): Ticker
     symbol,
     price: last,
     changePct: Number.isFinite(changePct) ? changePct : 0,
+    change24h: change24h !== undefined && Number.isFinite(change24h) ? change24h : undefined,
     high24h: high !== undefined && Number.isFinite(high) ? high : undefined,
     low24h: low !== undefined && Number.isFinite(low) ? low : undefined,
     volume24h: volume !== undefined && Number.isFinite(volume) ? volume : undefined,
@@ -337,6 +339,48 @@ export function getSymbolSourceLabel(symbol: string): 'Binance' | 'OKX' | 'DEX' 
   if (isDexSymbol(symbol)) return 'DEX';
   if (isStockSymbol(symbol)) return 'Stock';
   return 'Binance';
+}
+
+export function getSymbolVenueLabel(symbol: string): 'Binance' | 'OKX' | 'DEX' | 'Yahoo' {
+  if (isOkxSymbol(symbol)) return 'OKX';
+  if (isDexSymbol(symbol)) return 'DEX';
+  if (isStockSymbol(symbol)) return 'Yahoo';
+  return 'Binance';
+}
+
+const CRYPTO_QUOTE_SUFFIXES = ['USDT', 'USDC', 'EUR', 'BTC', 'BNB', 'USD'] as const;
+
+export function extractBaseTicker(symbol: string, assetType?: AssetType): string {
+  const trimmed = (symbol || '').trim();
+  if (!trimmed) return '?';
+
+  const dex = parseDexSymbol(trimmed);
+  if (dex) return dex.ticker.toUpperCase();
+
+  const okx = parseOkxSymbol(trimmed);
+  if (okx) return okx.base.toUpperCase();
+
+  const upper = trimmed.toUpperCase();
+  const resolvedType = assetType ?? getAssetType(upper);
+  if (resolvedType === 'stock') {
+    const cleanStock = upper.replace(/^\^/, '').split('.')[0];
+    return cleanStock || upper;
+  }
+
+  // Handle slash or hyphen formatted crypto pairs (e.g. BTC/USD, LIT-USDT)
+  if (upper.includes('/')) {
+    return upper.split('/')[0] || upper;
+  }
+  if (upper.includes('-')) {
+    return upper.split('-')[0] || upper;
+  }
+
+  for (const suffix of CRYPTO_QUOTE_SUFFIXES) {
+    if (upper.endsWith(suffix) && upper.length > suffix.length) {
+      return upper.slice(0, -suffix.length);
+    }
+  }
+  return upper;
 }
 
 export function intervalToOkxBar(interval: TimeframeInterval): string {

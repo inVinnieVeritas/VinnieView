@@ -215,6 +215,37 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+function resolveOverlayLineStyle(
+  styles:
+    | { line?: { color?: unknown; size?: unknown; style?: unknown; dashedValue?: unknown } }
+    | null
+    | undefined,
+  defaultWidth = 1.5
+): {
+  lineColor: string;
+  lineSize: number;
+  lineStyle: 'solid' | 'dashed';
+  dashedValue: number[];
+} {
+  const lineColor =
+    typeof styles?.line?.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(styles.line.color)
+      ? styles.line.color
+      : '#2962ff';
+  const lineSize =
+    typeof styles?.line?.size === 'number' && Number.isFinite(styles.line.size)
+      ? styles.line.size
+      : defaultWidth;
+  const lineStyle: 'solid' | 'dashed' = styles?.line?.style === 'dashed' ? 'dashed' : 'solid';
+  const rawDash = styles?.line?.dashedValue;
+  const dashedValue =
+    lineStyle === 'dashed'
+      ? Array.isArray(rawDash) && rawDash.length >= 2
+        ? rawDash.map((v) => Number(v) || 2)
+        : [6, 4]
+      : [0, 0];
+  return { lineColor, lineSize, lineStyle, dashedValue };
+}
+
 let overlaysRegistered = false;
 
 export function registerCustomOverlays(): void {
@@ -432,17 +463,10 @@ export function registerCustomOverlays(): void {
       }
 
       const precision = chart.getSymbol()?.pricePrecision ?? 2;
-      const lineColor =
-        typeof overlay.styles?.line?.color === 'string' &&
-        /^#[0-9a-fA-F]{6}$/.test(overlay.styles.line.color)
-          ? overlay.styles.line.color
-          : '#2962ff';
-      const lineSize =
-        typeof overlay.styles?.line?.size === 'number' && Number.isFinite(overlay.styles.line.size)
-          ? overlay.styles.line.size
-          : 1.5;
-      const lineStyle = overlay.styles?.line?.style === 'dashed' ? 'dashed' : 'solid';
-      const dashedValue = lineStyle === 'dashed' ? [6, 4] : [0, 0];
+      const { lineColor, lineSize, lineStyle, dashedValue } = resolveOverlayLineStyle(
+        overlay.styles,
+        1.5
+      );
 
       const startX = Math.min(c0.x, c1.x);
       const endX = Math.max(c0.x, c1.x);
@@ -548,6 +572,384 @@ export function registerCustomOverlays(): void {
             paddingRight: 4,
             paddingTop: 1,
             paddingBottom: 1,
+          },
+        },
+      ];
+    },
+  });
+
+  // 4. Shaded Rectangle / Zone Box overlay
+  registerOverlay({
+    name: 'rectBox',
+    totalStep: 3,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: true,
+    needDefaultYAxisFigure: true,
+    createPointFigures: ({ coordinates, overlay }) => {
+      if (coordinates.length < 2) return [];
+      const [c0, c1] = coordinates;
+      const { lineColor, lineSize, lineStyle, dashedValue } = resolveOverlayLineStyle(
+        overlay.styles,
+        1.5
+      );
+
+      const minX = Math.min(c0.x, c1.x);
+      const minY = Math.min(c0.y, c1.y);
+      const width = Math.max(1, Math.abs(c1.x - c0.x));
+      const height = Math.max(1, Math.abs(c1.y - c0.y));
+
+      return [
+        {
+          type: 'rect',
+          attrs: {
+            x: minX,
+            y: minY,
+            width,
+            height,
+          },
+          styles: {
+            style: 'stroke_fill',
+            color: hexToRgba(lineColor, 0.16),
+            borderColor: lineColor,
+            borderSize: lineSize,
+            borderStyle: lineStyle,
+            borderDashedValue: dashedValue,
+          },
+        },
+      ];
+    },
+  });
+
+  // 5. Persistent TradingView-style Price Range overlay
+  registerOverlay({
+    name: 'priceRange',
+    totalStep: 3,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: true,
+    needDefaultYAxisFigure: true,
+    createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
+      if (coordinates.length < 2) return [];
+      const [c0, c1] = coordinates;
+      const [p0, p1] = overlay.points;
+      if (typeof p0?.value !== 'number' || typeof p1?.value !== 'number') {
+        return [];
+      }
+
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const metrics = computeMeasureMetrics({
+        startValue: p0.value,
+        endValue: p1.value,
+        startTimestamp: p0.timestamp,
+        endTimestamp: p1.timestamp,
+        startDataIndex: p0.dataIndex,
+        endDataIndex: p1.dataIndex,
+        bars: chart.getDataList(),
+        pricePrecision: precision,
+      });
+
+      const {
+        lineColor: customColor,
+        lineSize,
+        lineStyle,
+        dashedValue,
+      } = resolveOverlayLineStyle(overlay.styles, 1.5);
+      const accent =
+        customColor.toLowerCase() === '#2962ff'
+          ? metrics.isUp
+            ? '#089981'
+            : '#f23645'
+          : customColor;
+
+      const minX = Math.min(c0.x, c1.x);
+      const maxX = Math.max(c0.x, c1.x);
+      const minY = Math.min(c0.y, c1.y);
+      const maxY = Math.max(c0.y, c1.y);
+      const width = Math.max(2, maxX - minX);
+      const height = Math.max(2, maxY - minY);
+      const midX = (minX + maxX) / 2;
+
+      const labelText = metrics.priceLineText;
+      const badgeW = Math.max(128, Math.round(labelText.length * 6.8 + 18));
+      const badgeH = 22;
+      const badgeX = Math.max(8, Math.min(bounding.width - badgeW - 8, midX - badgeW / 2));
+      const desiredY = metrics.isUp ? minY - badgeH - 6 : maxY + 6;
+      const badgeY = Math.max(8, Math.min(bounding.height - badgeH - 8, desiredY));
+
+      return [
+        {
+          type: 'rect',
+          attrs: {
+            x: minX,
+            y: minY,
+            width,
+            height,
+          },
+          styles: {
+            style: 'stroke_fill',
+            color: hexToRgba(accent, 0.14),
+            borderColor: accent,
+            borderSize: lineSize,
+            borderStyle: lineStyle,
+            borderDashedValue: dashedValue,
+          },
+        },
+        {
+          type: 'line',
+          ignoreEvent: true,
+          attrs: {
+            coordinates: [
+              { x: midX, y: minY },
+              { x: midX, y: maxY },
+            ],
+          },
+          styles: {
+            style: 'dashed',
+            dashedValue: [4, 4],
+            color: accent,
+            size: 1,
+          },
+        },
+        {
+          type: 'rect',
+          ignoreEvent: true,
+          attrs: {
+            x: badgeX,
+            y: badgeY,
+            width: badgeW,
+            height: badgeH,
+          },
+          styles: {
+            style: 'fill',
+            color: accent,
+            borderRadius: 3,
+          },
+        },
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: badgeX + badgeW / 2,
+            y: badgeY + badgeH / 2,
+            text: labelText,
+            align: 'center',
+            baseline: 'middle',
+          },
+          styles: {
+            color: '#ffffff',
+            size: 11,
+            weight: '600',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: 'transparent',
+            borderSize: 0,
+          },
+        },
+      ];
+    },
+  });
+
+  // 6. TradingView-style Info Line overlay (segment + price/percent/bars/angle readout)
+  registerOverlay({
+    name: 'infoLine',
+    totalStep: 3,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: true,
+    needDefaultYAxisFigure: true,
+    createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
+      if (coordinates.length < 2) return [];
+      const [c0, c1] = coordinates;
+      const [p0, p1] = overlay.points;
+      if (typeof p0?.value !== 'number' || typeof p1?.value !== 'number') {
+        return [];
+      }
+
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const { lineColor, lineSize, lineStyle, dashedValue } = resolveOverlayLineStyle(
+        overlay.styles,
+        2
+      );
+
+      const metrics = computeMeasureMetrics({
+        startValue: p0.value,
+        endValue: p1.value,
+        startTimestamp: p0.timestamp,
+        endTimestamp: p1.timestamp,
+        startDataIndex: p0.dataIndex,
+        endDataIndex: p1.dataIndex,
+        bars: chart.getDataList(),
+        pricePrecision: precision,
+      });
+
+      const dx = c1.x - c0.x;
+      const dy = -(c1.y - c0.y);
+      const angleDeg = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
+      const line1 = metrics.priceLineText;
+      const line2 = `${metrics.timeLineText} · ${angleDeg}°`;
+
+      const maxChars = Math.max(line1.length, line2.length);
+      const badgeW = Math.max(150, Math.round(maxChars * 6.5 + 18));
+      const badgeH = 36;
+      const midX = (c0.x + c1.x) / 2;
+      const midY = (c0.y + c1.y) / 2;
+      const badgeX = Math.max(8, Math.min(bounding.width - badgeW - 8, midX - badgeW / 2));
+      const desiredY = midY - badgeH - 10;
+      const badgeY = Math.max(8, Math.min(bounding.height - badgeH - 8, desiredY));
+      const badgeCenterX = badgeX + badgeW / 2;
+
+      return [
+        // Main clickable/draggable segment
+        {
+          type: 'line',
+          attrs: {
+            coordinates: [c0, c1],
+          },
+          styles: {
+            style: lineStyle,
+            dashedValue,
+            color: lineColor,
+            size: lineSize,
+          },
+        },
+        // Compact info card background
+        {
+          type: 'rect',
+          ignoreEvent: true,
+          attrs: {
+            x: badgeX,
+            y: badgeY,
+            width: badgeW,
+            height: badgeH,
+          },
+          styles: {
+            style: 'stroke_fill',
+            color: 'rgba(19, 23, 34, 0.92)',
+            borderColor: lineColor,
+            borderSize: 1,
+            borderRadius: 4,
+          },
+        },
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: badgeCenterX,
+            y: badgeY + 11,
+            text: line1,
+            align: 'center',
+            baseline: 'middle',
+          },
+          styles: {
+            color: metrics.isUp ? '#089981' : '#f23645',
+            size: 11,
+            weight: '600',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: 'transparent',
+            borderSize: 0,
+          },
+        },
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: badgeCenterX,
+            y: badgeY + 25,
+            text: line2,
+            align: 'center',
+            baseline: 'middle',
+          },
+          styles: {
+            color: '#d1d4dc',
+            size: 10,
+            weight: '500',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: 'transparent',
+            borderSize: 0,
+          },
+        },
+      ];
+    },
+  });
+
+  // 7. TradingView-style Crossline overlay (1-point full horizontal + vertical intersection)
+  registerOverlay({
+    name: 'crossline',
+    totalStep: 2,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: true,
+    needDefaultYAxisFigure: true,
+    createPointFigures: ({ coordinates, bounding, overlay }) => {
+      if (coordinates.length === 0) return [];
+      const c0 = coordinates[0];
+      const { lineColor, lineSize, lineStyle, dashedValue } = resolveOverlayLineStyle(
+        overlay.styles,
+        2
+      );
+
+      return [
+        {
+          type: 'line',
+          attrs: [
+            {
+              coordinates: [
+                { x: 0, y: c0.y },
+                { x: bounding.width, y: c0.y },
+              ],
+            },
+            {
+              coordinates: [
+                { x: c0.x, y: 0 },
+                { x: c0.x, y: bounding.height },
+              ],
+            },
+          ],
+          styles: {
+            style: lineStyle,
+            dashedValue,
+            color: lineColor,
+            size: lineSize,
+          },
+        },
+      ];
+    },
+  });
+
+  // 8. Interactive TradingView-style Text Note overlay (overrides built-in simpleAnnotation so text is clickable, draggable, and double-clickable)
+  registerOverlay({
+    name: 'simpleAnnotation',
+    totalStep: 2,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: false,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ coordinates, overlay }) => {
+      if (coordinates.length === 0) return [];
+      const c0 = coordinates[0];
+      const { lineColor } = resolveOverlayLineStyle(overlay.styles, 1.5);
+      const rawText = typeof overlay.extendData === 'string' ? overlay.extendData.trim() : '';
+      const displayText = rawText.length > 0 ? rawText : 'Text...';
+      const isPlaceholder = rawText.length === 0;
+
+      return [
+        {
+          type: 'text',
+          attrs: {
+            x: c0.x,
+            y: c0.y,
+            text: displayText,
+            align: 'left',
+            baseline: 'middle',
+          },
+          styles: {
+            color: isPlaceholder ? '#868993' : '#ffffff',
+            size: 12,
+            weight: '500',
+            family: 'Inter, system-ui, -apple-system, sans-serif',
+            backgroundColor: 'rgba(11, 14, 17, 0.92)',
+            borderColor: isPlaceholder ? '#2a2e39' : lineColor,
+            borderSize: 1,
+            borderRadius: 4,
+            paddingLeft: 8,
+            paddingRight: 8,
+            paddingTop: 5,
+            paddingBottom: 5,
           },
         },
       ];

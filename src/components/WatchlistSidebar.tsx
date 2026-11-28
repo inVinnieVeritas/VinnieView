@@ -32,11 +32,16 @@ import {
   formatQuantity,
 } from '../utils/portfolio';
 
+import { AssetIcon } from './AssetIcon';
+import { SymbolDetailsCard, type ActiveBarsSummary } from './SymbolDetailsCard';
+
 interface WatchlistSidebarProps {
   isOpen: boolean;
   watchlist: string[];
   holdings: PortfolioHolding[];
   activeSymbol: string;
+  activePricePrecision: number;
+  activeBarsSummary?: ActiveBarsSummary | null;
   pairs: MarketPair[];
   okxPairs: MarketPair[];
   dexPairs: Record<string, MarketPair>;
@@ -56,6 +61,8 @@ export function WatchlistSidebar({
   watchlist,
   holdings,
   activeSymbol,
+  activePricePrecision,
+  activeBarsSummary,
   pairs,
   okxPairs,
   dexPairs,
@@ -292,16 +299,19 @@ export function WatchlistSidebar({
                               onAddSymbol(st.symbol, undefined, st);
                               setSearchQuery('');
                             }}
-                            className="flex w-full items-center justify-between gap-1 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
                           >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="font-mono font-medium">{st.symbol}</span>
-                                <span className="text-[9px] text-[#5b8cff]">
-                                  {st.quoteType === 'ETF' ? 'ETF' : 'Stock'}
-                                </span>
+                            <div className="flex min-w-0 items-center gap-2">
+                              <AssetIcon symbol={st.symbol} assetType="stock" size={18} />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono font-medium">{st.symbol}</span>
+                                  <span className="text-[9px] text-[#5b8cff]">
+                                    {st.quoteType === 'ETF' ? 'ETF' : 'Stock'}
+                                  </span>
+                                </div>
+                                <div className="truncate text-[10px] text-[#787b86]">{st.name}</div>
                               </div>
-                              <div className="truncate text-[10px] text-[#787b86]">{st.name}</div>
                             </div>
                             <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
                           </button>
@@ -316,18 +326,21 @@ export function WatchlistSidebar({
                               onAddSymbol(pair.symbol, pair);
                               setSearchQuery('');
                             }}
-                            className="flex w-full items-center justify-between gap-1 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
                           >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="font-mono font-medium">{pair.symbol}</span>
-                                <span className="text-[9px] text-[#787b86]">Binance</span>
-                              </div>
-                              {pair.priceUsd !== undefined && (
-                                <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
-                                  ${formatPrice(pair.priceUsd, pair.pricePrecision)}
+                            <div className="flex min-w-0 items-center gap-2">
+                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono font-medium">{pair.symbol}</span>
+                                  <span className="text-[9px] text-[#787b86]">Binance</span>
                                 </div>
-                              )}
+                                {pair.priceUsd !== undefined && (
+                                  <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
+                                    ${formatPrice(pair.priceUsd, pair.pricePrecision)}
+                                  </div>
+                                )}
+                              </div>
                             </div>
                             <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
                           </button>
@@ -342,20 +355,23 @@ export function WatchlistSidebar({
                               onAddSymbol(pair.symbol, pair);
                               setSearchQuery('');
                             }}
-                            className="flex w-full items-center justify-between gap-1 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
                           >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="font-mono font-medium">
-                                  {formatSymbolDisplay(pair.symbol)}
-                                </span>
-                                <span className="text-[9px] text-[#f59e0b]">OKX</span>
-                              </div>
-                              {pair.priceUsd !== undefined && (
-                                <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
-                                  ${formatPrice(pair.priceUsd, pair.pricePrecision)}
+                            <div className="flex min-w-0 items-center gap-2">
+                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono font-medium">
+                                    {formatSymbolDisplay(pair.symbol)}
+                                  </span>
+                                  <span className="text-[9px] text-[#f59e0b]">OKX</span>
                                 </div>
-                              )}
+                                {pair.priceUsd !== undefined && (
+                                  <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
+                                    ${formatPrice(pair.priceUsd, pair.pricePrecision)}
+                                  </div>
+                                )}
+                              </div>
                             </div>
                             <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
                           </button>
@@ -379,9 +395,15 @@ export function WatchlistSidebar({
                               onAddSymbol(pair.symbol, pair);
                               setSearchQuery('');
                             }}
-                            className="flex w-full items-center justify-between gap-1 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
                           >
-                            <div className="flex min-w-0 items-center gap-1.5">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <AssetIcon
+                                symbol={pair.symbol}
+                                assetType="crypto"
+                                logoUrl={pair.logoUrl}
+                                size={18}
+                              />
                               <span className="truncate font-mono font-medium">
                                 {formatSymbolDisplay(pair.symbol)}
                               </span>
@@ -454,42 +476,50 @@ export function WatchlistSidebar({
                             onSelectSymbol(symbol);
                             if (window.innerWidth < 1024) onClose();
                           }}
-                          className="flex min-w-0 flex-1 items-center justify-between text-left"
+                          className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
                         >
-                          <div className="min-w-0 pr-1.5">
-                            <div className="flex items-center gap-1">
-                              <span
-                                className={`truncate font-mono text-xs font-semibold ${
-                                  isSelected ? 'text-white' : 'text-[#d1d4dc]'
-                                }`}
-                              >
-                                {displayLabel}
-                              </span>
-                              {drawCount > 0 && (
+                          <div className="flex min-w-0 items-center gap-2 pr-1">
+                            <AssetIcon
+                              symbol={symbol}
+                              assetType={isStock ? 'stock' : 'crypto'}
+                              logoUrl={pair?.logoUrl}
+                              size={20}
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1">
                                 <span
-                                  title={`${drawCount} saved drawings`}
-                                  className="shrink-0 font-mono text-[10px] text-[#5b8cff] tabular-nums"
+                                  className={`truncate font-mono text-xs font-semibold ${
+                                    isSelected ? 'text-white' : 'text-[#d1d4dc]'
+                                  }`}
                                 >
-                                  · {drawCount}
+                                  {displayLabel}
                                 </span>
+                                {drawCount > 0 && (
+                                  <span
+                                    title={`${drawCount} saved drawings`}
+                                    className="shrink-0 font-mono text-[10px] text-[#5b8cff] tabular-nums"
+                                  >
+                                    · {drawCount}
+                                  </span>
+                                )}
+                              </div>
+                              {chainBadge && (
+                                <div className="font-mono text-[9px] text-[#787b86]">
+                                  {chainBadge} DEX
+                                </div>
+                              )}
+                              {isOkx && (
+                                <div className="font-mono text-[9px] text-[#f59e0b]">
+                                  OKX Spot
+                                </div>
+                              )}
+                              {isStock && (
+                                <div className="truncate font-mono text-[9px] text-[#787b86]">
+                                  {stockInfo?.quoteType === 'ETF' ? 'ETF' : 'Stock'}
+                                  {quote?.currency ? ` · ${quote.currency}` : ''}
+                                </div>
                               )}
                             </div>
-                            {chainBadge && (
-                              <div className="font-mono text-[9px] text-[#787b86]">
-                                {chainBadge} DEX
-                              </div>
-                            )}
-                            {isOkx && (
-                              <div className="font-mono text-[9px] text-[#f59e0b]">
-                                OKX Spot
-                              </div>
-                            )}
-                            {isStock && (
-                              <div className="truncate font-mono text-[9px] text-[#787b86]">
-                                {stockInfo?.quoteType === 'ETF' ? 'ETF' : 'Stock'}
-                                {quote?.currency ? ` · ${quote.currency}` : ''}
-                              </div>
-                            )}
                           </div>
 
                           <div className="text-right font-mono tabular-nums">
@@ -615,12 +645,20 @@ export function WatchlistSidebar({
                             isSelected ? 'bg-[#2962ff]/15' : 'hover:bg-[#1e222d]'
                           }`}
                         >
-                          <div className="min-w-0 pr-1.5">
-                            <div className="truncate font-mono text-xs font-semibold text-white">
-                              {displayLabel}
-                            </div>
-                            <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
-                              {formatQuantity(h.quantity)} · {getSymbolSourceLabel(h.symbol)}
+                          <div className="flex min-w-0 items-center gap-2 pr-1.5">
+                            <AssetIcon
+                              symbol={h.symbol}
+                              assetType={h.assetType}
+                              logoUrl={pairMap.get(h.symbol)?.logoUrl}
+                              size={20}
+                            />
+                            <div className="min-w-0">
+                              <div className="truncate font-mono text-xs font-semibold text-white">
+                                {displayLabel}
+                              </div>
+                              <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
+                                {formatQuantity(h.quantity)} · {getSymbolSourceLabel(h.symbol)}
+                              </div>
                             </div>
                           </div>
                           <div className="text-right font-mono tabular-nums">
@@ -654,6 +692,16 @@ export function WatchlistSidebar({
             </div>
           </div>
         )}
+
+        {/* Collapsible Bottom-Right Symbol Details Card */}
+        <SymbolDetailsCard
+          symbol={activeSymbol}
+          pair={pairMap.get(activeSymbol)}
+          stockInfo={stockMeta[activeSymbol]}
+          quote={quotes[activeSymbol]}
+          fallbackRange={activeBarsSummary}
+          pricePrecision={activePricePrecision}
+        />
       </aside>
     </>
   );

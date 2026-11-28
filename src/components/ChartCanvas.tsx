@@ -16,6 +16,7 @@ import type {
   ChartDisplaySettings,
   DrawingToolId,
   EmojiMarkerExtendData,
+  IndicatorKey,
   IndicatorSettings,
   LineStyleType,
   MagnetMode,
@@ -25,6 +26,7 @@ import type {
   SerializedPoint,
   TimeframeInterval,
 } from '../types/trading';
+import { registerCustomIndicators } from '../utils/customIndicators';
 import { registerCustomOverlays } from '../utils/customOverlays';
 import {
   arePointsEqual,
@@ -45,6 +47,7 @@ import {
   formatPrice,
   formatSymbolDisplay,
   formatVolume,
+  getSymbolVenueLabel,
   intervalToOkxBar,
   intervalToPeriod,
   isDexSymbol,
@@ -52,6 +55,7 @@ import {
   isStockSymbol,
   parseOkxSymbol,
   periodToInterval,
+  TIMEFRAMES,
 } from '../utils/market';
 import {
   areDrawingsEqual,
@@ -61,15 +65,48 @@ import {
   sanitizeDrawing,
   sanitizeEmojiExtendData,
 } from '../utils/storage';
+import { ChartIndicatorLegend } from './ChartIndicatorLegend';
 import { FloatingDrawingToolbar } from './FloatingDrawingToolbar';
+import type { ActiveBarsSummary } from './SymbolDetailsCard';
+import { TextNotePopover } from './TextNotePopover';
 
 const USER_DRAWINGS_GROUP = 'user_drawings';
 const MEASURE_GROUP = 'temporary_measure';
 const BINANCE_PAGE_LIMIT = 1000;
 
+function computeRecentBarsSummary(bars: OhlcBar[]): ActiveBarsSummary | null {
+  if (bars.length === 0) return null;
+  const last = bars[bars.length - 1];
+  const cutoff = last.timestamp - 24 * 60 * 60 * 1000;
+  let high = last.high;
+  let low = last.low;
+  let volume = 0;
+
+  // For daily/weekly bars, use the latest candle directly; for intraday, roll up last 24h
+  const spacing =
+    bars.length >= 2 ? last.timestamp - bars[bars.length - 2].timestamp : 24 * 60 * 60 * 1000;
+  if (spacing >= 20 * 60 * 60 * 1000) {
+    return {
+      high: last.high,
+      low: last.low,
+      volume: last.volume ?? 0,
+    };
+  }
+
+  for (let i = bars.length - 1; i >= 0; i--) {
+    const b = bars[i];
+    if (b.timestamp < cutoff) break;
+    if (b.high > high) high = b.high;
+    if (b.low < low) low = b.low;
+    volume += b.volume ?? 0;
+  }
+  return { high, low, volume };
+}
+
 export interface ChartCanvasHandle {
   deleteSelectedDrawing: () => void;
   clearAllDrawings: () => void;
+  toggleLockAllDrawings: () => void;
   cancelActiveTool: () => void;
   undo: () => void;
   redo: () => void;
@@ -81,9 +118,12 @@ interface ChartCanvasProps {
   pricePrecision: number;
   volumePrecision: number;
   indicators: IndicatorSettings;
+  hiddenIndicators: Partial<Record<IndicatorKey, boolean>>;
   display: ChartDisplaySettings;
   activeTool: DrawingToolId;
   magnetMode: MagnetMode;
+  stayInDrawingMode: boolean;
+  drawingsHidden: boolean;
   selectedEmoji: string;
   savedDrawings: SerializedDrawing[];
   drawingsRevision: number;
@@ -92,8 +132,11 @@ interface ChartCanvasProps {
   onDrawingsChange: (symbol: string, drawings: SerializedDrawing[]) => void;
   onSelectedDrawingChange: (hasSelected: boolean) => void;
   onHistoryStateChange?: (state: { canUndo: boolean; canRedo: boolean }) => void;
+  onToggleIndicatorVisible: (key: IndicatorKey) => void;
+  onRemoveIndicator: (key: IndicatorKey) => void;
   onTogglePriceScale: () => void;
   onLatestBar?: (bar: OhlcBar) => void;
+  onActiveBarsSummary?: (summary: ActiveBarsSummary | null) => void;
   onResolvedPrecision?: (symbol: string, pricePrecision: number, volumePrecision: number) => void;
 }
 
@@ -103,13 +146,25 @@ interface PendingCtrlDragClone {
   initialPoints: SerializedPoint[];
 }
 
+interface TextNoteEditorState {
+  overlayId: string;
+  isNew: boolean;
+  initialText: string;
+  x: number;
+  y: number;
+}
+
 function toKLineOverlayStyles(s: SerializedDrawingStyles): DeepPartial<OverlayStyle> {
+  const klineLineStyle: 'solid' | 'dashed' = s.lineStyle === 'solid' ? 'solid' : 'dashed';
+  const dashedValue =
+    s.lineStyle === 'dotted' ? [2, 3] : s.lineStyle === 'dashed' ? [6, 4] : [0, 0];
+
   return {
     line: {
       color: s.color,
       size: s.lineWidth,
-      style: s.lineStyle,
-      dashedValue: s.lineStyle === 'dashed' ? [6, 4] : [0, 0],
+      style: klineLineStyle,
+      dashedValue,
     },
     point: {
       color: s.color,
@@ -138,13 +193,15 @@ function toKLineOverlayStyles(s: SerializedDrawingStyles): DeepPartial<OverlaySt
       color: `${s.color}22`,
       borderColor: s.color,
       borderSize: s.lineWidth,
-      borderStyle: s.lineStyle,
+      borderStyle: klineLineStyle,
+      borderDashedValue: dashedValue,
     },
     rect: {
       color: `${s.color}22`,
       borderColor: s.color,
       borderSize: s.lineWidth,
-      borderStyle: s.lineStyle,
+      borderStyle: klineLineStyle,
+      borderDashedValue: dashedValue,
     },
   };
 }
@@ -155,7 +212,11 @@ function extractDrawingStyles(overlay: Overlay): SerializedDrawingStyles {
     typeof line?.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(line.color)
       ? line.color
       : DEFAULT_DRAWING_COLOR;
-  const lineStyle: LineStyleType = line?.style === 'dashed' ? 'dashed' : 'solid';
+  let lineStyle: LineStyleType = 'solid';
+  if (line?.style === 'dashed') {
+    const firstDash = Array.isArray(line.dashedValue) ? Number(line.dashedValue[0]) : 6;
+    lineStyle = Number.isFinite(firstDash) && firstDash > 0 && firstDash <= 3 ? 'dotted' : 'dashed';
+  }
   const lineWidth =
     typeof line?.size === 'number' && Number.isFinite(line.size)
       ? Math.max(1, Math.min(4, Math.round(line.size)))
@@ -489,9 +550,12 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       pricePrecision,
       volumePrecision,
       indicators,
+      hiddenIndicators,
       display,
       activeTool,
       magnetMode,
+      stayInDrawingMode,
+      drawingsHidden,
       selectedEmoji,
       savedDrawings,
       drawingsRevision,
@@ -500,8 +564,11 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       onDrawingsChange,
       onSelectedDrawingChange,
       onHistoryStateChange,
+      onToggleIndicatorVisible,
+      onRemoveIndicator,
       onTogglePriceScale,
       onLatestBar,
+      onActiveBarsSummary,
       onResolvedPrecision,
     },
     ref
@@ -513,18 +580,25 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const [loadingOlderBars, setLoadingOlderBars] = useState(false);
     const [loadError, setLoadError] = useState<string | null>(null);
     const [selectedDrawing, setSelectedDrawing] = useState<SerializedDrawing | null>(null);
+    const [textNoteEditor, setTextNoteEditor] = useState<TextNoteEditorState | null>(null);
     const [barCount, setBarCount] = useState(0);
     const [measureActive, setMeasureActive] = useState(false);
+    const [rearmVersion, setRearmVersion] = useState(0);
 
     // Refs to prevent stale closures inside klinecharts callbacks
     const symbolRef = useRef(symbol);
+    const activeToolRef = useRef(activeTool);
     const magnetModeRef = useRef(magnetMode);
+    const stayInDrawingModeRef = useRef(stayInDrawingMode);
+    const drawingsHiddenRef = useRef(drawingsHidden);
+    const hiddenIndicatorsRef = useRef(hiddenIndicators);
     const savedDrawingsRef = useRef(savedDrawings);
     const disableShortcutsRef = useRef(disableShortcuts);
     const onActiveToolChangeRef = useRef(onActiveToolChange);
     const onDrawingsChangeRef = useRef(onDrawingsChange);
     const onHistoryStateChangeRef = useRef(onHistoryStateChange);
     const onLatestBarRef = useRef(onLatestBar);
+    const onActiveBarsSummaryRef = useRef(onActiveBarsSummary);
     const onResolvedPrecisionRef = useRef(onResolvedPrecision);
     const dexPollTimerRef = useRef<number | null>(null);
     const stockPollTimerRef = useRef<number | null>(null);
@@ -534,6 +608,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const isRestoringRef = useRef(false);
     const selectedIdRef = useRef<string | null>(null);
     const selectedDrawingRef = useRef<SerializedDrawing | null>(null);
+    const textNoteEditorRef = useRef<TextNoteEditorState | null>(null);
     const lastStyleRef = useRef<SerializedDrawingStyles>({
       color: DEFAULT_DRAWING_COLOR,
       lineStyle: 'solid',
@@ -549,15 +624,21 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const clipboardRef = useRef<SerializedDrawing | null>(null);
 
     symbolRef.current = symbol;
+    activeToolRef.current = activeTool;
     magnetModeRef.current = magnetMode;
+    stayInDrawingModeRef.current = stayInDrawingMode;
+    drawingsHiddenRef.current = drawingsHidden;
+    hiddenIndicatorsRef.current = hiddenIndicators;
     savedDrawingsRef.current = savedDrawings;
     disableShortcutsRef.current = disableShortcuts;
     onActiveToolChangeRef.current = onActiveToolChange;
     onDrawingsChangeRef.current = onDrawingsChange;
     onHistoryStateChangeRef.current = onHistoryStateChange;
     onLatestBarRef.current = onLatestBar;
+    onActiveBarsSummaryRef.current = onActiveBarsSummary;
     onResolvedPrecisionRef.current = onResolvedPrecision;
     selectedDrawingRef.current = selectedDrawing;
+    textNoteEditorRef.current = textNoteEditor;
 
     const notifyHistoryState = useCallback(() => {
       onHistoryStateChangeRef.current?.({
@@ -613,10 +694,14 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const readCurrentSerializedOverlays = useCallback((): SerializedDrawing[] => {
       const chart = chartRef.current;
       if (!chart) return [];
+      const pendingNewNoteId = textNoteEditorRef.current?.isNew
+        ? textNoteEditorRef.current.overlayId
+        : null;
       const overlays = chart.getOverlays({ groupId: USER_DRAWINGS_GROUP });
       const serialized: SerializedDrawing[] = [];
       for (const ov of overlays) {
         if (ov.id === pendingOverlayIdRef.current) continue;
+        if (pendingNewNoteId && ov.id === pendingNewNoteId) continue;
         const item = serializeOverlay(ov);
         if (item) serialized.push(item);
       }
@@ -636,6 +721,97 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       onDrawingsChangeRef.current(symbolRef.current, serialized);
     }, [readCurrentSerializedOverlays, notifyHistoryState]);
 
+    const openTextNoteEditor = useCallback((overlay: Overlay, isNew: boolean) => {
+      const chart = chartRef.current;
+      const el = containerRef.current;
+      const fallbackX = (el?.clientWidth ?? 800) / 2;
+      const fallbackY = (el?.clientHeight ?? 500) / 2;
+
+      let x = fallbackX;
+      let y = fallbackY;
+      const anchorPoint = overlay.points?.[0];
+      if (chart && anchorPoint) {
+        const px = chart.convertToPixel(anchorPoint, {
+          paneId: 'candle_pane',
+          absolute: true,
+        }) as { x?: number; y?: number } | undefined;
+        if (typeof px?.x === 'number' && Number.isFinite(px.x)) x = px.x;
+        if (typeof px?.y === 'number' && Number.isFinite(px.y)) y = px.y;
+      }
+
+      setSelectedDrawing(null);
+      setTextNoteEditor({
+        overlayId: overlay.id,
+        isNew,
+        initialText: typeof overlay.extendData === 'string' ? overlay.extendData : '',
+        x,
+        y,
+      });
+    }, []);
+
+    const dismissTextNoteEditor = useCallback((resetToolToCursor = false) => {
+      const editor = textNoteEditorRef.current;
+      if (!editor) return;
+      textNoteEditorRef.current = null;
+      setTextNoteEditor(null);
+      if (editor.isNew) {
+        const chart = chartRef.current;
+        if (chart) {
+          isRestoringRef.current = true;
+          try {
+            chart.removeOverlay({ id: editor.overlayId });
+          } finally {
+            isRestoringRef.current = false;
+          }
+        }
+        if (resetToolToCursor) {
+          onActiveToolChangeRef.current('cursor');
+        }
+      }
+    }, []);
+
+    const handleSaveTextNote = useCallback(
+      (text: string) => {
+        const editor = textNoteEditorRef.current;
+        const chart = chartRef.current;
+        if (!editor || !chart) return;
+
+        textNoteEditorRef.current = null;
+        setTextNoteEditor(null);
+
+        chart.overrideOverlay({
+          id: editor.overlayId,
+          extendData: text,
+        });
+
+        commitCurrentOverlays();
+
+        if (
+          editor.isNew &&
+          stayInDrawingModeRef.current &&
+          activeToolRef.current === 'simpleAnnotation'
+        ) {
+          setSelectedDrawing(null);
+          setRearmVersion((v) => v + 1);
+          return;
+        }
+
+        if (editor.isNew) {
+          onActiveToolChangeRef.current('cursor');
+        }
+        const savedOverlay = chart.getOverlays({ id: editor.overlayId })[0];
+        const serialized = savedOverlay ? serializeOverlay(savedOverlay) : null;
+        if (serialized) {
+          setSelectedDrawing(serialized);
+        }
+      },
+      [commitCurrentOverlays]
+    );
+
+    const handleCancelTextNote = useCallback(() => {
+      dismissTextNoteEditor(true);
+    }, [dismissTextNoteEditor]);
+
     // Forward ref so overlay callbacks can attach themselves cleanly to newly cloned overlays
     const buildOverlayCallbacksRef = useRef<() => Partial<OverlayCreate>>(() => ({}));
 
@@ -645,12 +821,25 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           if (pendingOverlayIdRef.current === event.overlay.id) {
             pendingOverlayIdRef.current = null;
           }
-          onActiveToolChangeRef.current('cursor');
-          const serialized = serializeOverlay(event.overlay);
-          if (serialized) {
-            setSelectedDrawing(serialized);
+          if (event.overlay.name === 'simpleAnnotation') {
+            openTextNoteEditor(event.overlay, true);
+            return;
           }
+          const serialized = serializeOverlay(event.overlay);
           commitCurrentOverlays();
+          if (
+            stayInDrawingModeRef.current &&
+            activeToolRef.current !== 'cursor' &&
+            activeToolRef.current !== 'measureTool'
+          ) {
+            setSelectedDrawing(null);
+            setRearmVersion((v) => v + 1);
+          } else {
+            onActiveToolChangeRef.current('cursor');
+            if (serialized) {
+              setSelectedDrawing(serialized);
+            }
+          }
         },
         onPressedMoveStart: (event: OverlayEvent<unknown>) => {
           if (
@@ -675,6 +864,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             groupId: USER_DRAWINGS_GROUP,
             mode: magnetModeRef.current,
             lock: false,
+            visible: !drawingsHiddenRef.current,
             points: preDrag.points.map((pt) => ({
               timestamp: pt.timestamp,
               value: pt.value,
@@ -741,13 +931,19 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           const serialized = serializeOverlay(event.overlay);
           if (serialized) setSelectedDrawing(serialized);
         },
+        onDoubleClick: (event: OverlayEvent<unknown>) => {
+          if (event.overlay.id === pendingOverlayIdRef.current) return;
+          if (event.overlay.name !== 'simpleAnnotation') return;
+          if (event.overlay.lock) return;
+          openTextNoteEditor(event.overlay, false);
+        },
         onDeselected: (event: OverlayEvent<unknown>) => {
           if (selectedIdRef.current === event.overlay.id) {
             setSelectedDrawing(null);
           }
         },
       };
-    }, [commitCurrentOverlays]);
+    }, [commitCurrentOverlays, openTextNoteEditor]);
 
     buildOverlayCallbacksRef.current = buildOverlayCallbacks;
 
@@ -770,6 +966,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               groupId: USER_DRAWINGS_GROUP,
               mode: magnetModeRef.current,
               lock: item.lock,
+              visible: !drawingsHiddenRef.current,
               points: item.points.map((pt) => ({
                 timestamp: pt.timestamp,
                 value: pt.value,
@@ -814,6 +1011,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     }, []);
 
     const handleUndo = useCallback(() => {
+      dismissTextNoteEditor(false);
       cancelPendingOverlay();
       clearTemporaryMeasure();
       const { state, changed } = undoDrawingHistory(historyRef.current);
@@ -822,9 +1020,16 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       notifyHistoryState();
       renderOverlaysFromSnapshot(state.present, selectedIdRef.current);
       onDrawingsChangeRef.current(symbolRef.current, state.present);
-    }, [cancelPendingOverlay, clearTemporaryMeasure, notifyHistoryState, renderOverlaysFromSnapshot]);
+    }, [
+      dismissTextNoteEditor,
+      cancelPendingOverlay,
+      clearTemporaryMeasure,
+      notifyHistoryState,
+      renderOverlaysFromSnapshot,
+    ]);
 
     const handleRedo = useCallback(() => {
+      dismissTextNoteEditor(false);
       cancelPendingOverlay();
       clearTemporaryMeasure();
       const { state, changed } = redoDrawingHistory(historyRef.current);
@@ -833,7 +1038,13 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       notifyHistoryState();
       renderOverlaysFromSnapshot(state.present, selectedIdRef.current);
       onDrawingsChangeRef.current(symbolRef.current, state.present);
-    }, [cancelPendingOverlay, clearTemporaryMeasure, notifyHistoryState, renderOverlaysFromSnapshot]);
+    }, [
+      dismissTextNoteEditor,
+      cancelPendingOverlay,
+      clearTemporaryMeasure,
+      notifyHistoryState,
+      renderOverlaysFromSnapshot,
+    ]);
 
     const createOffsetDuplicate = useCallback(
       (source: SerializedDrawing): SerializedDrawing | null => {
@@ -854,6 +1065,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           groupId: USER_DRAWINGS_GROUP,
           mode: magnetModeRef.current,
           lock: cloned.lock,
+          visible: !drawingsHiddenRef.current,
           points: cloned.points.map((pt) => ({
             timestamp: pt.timestamp,
             value: pt.value,
@@ -905,11 +1117,28 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       commitCurrentOverlays();
     }, [commitCurrentOverlays]);
 
+    const toggleLockAllDrawings = useCallback(() => {
+      const chart = chartRef.current;
+      if (!chart) return;
+      const current = readCurrentSerializedOverlays();
+      if (current.length === 0) return;
+      const shouldLock = current.some((d) => !d.lock);
+      chart.overrideOverlay({
+        groupId: USER_DRAWINGS_GROUP,
+        lock: shouldLock,
+      });
+      if (selectedDrawingRef.current) {
+        setSelectedDrawing({ ...selectedDrawingRef.current, lock: shouldLock });
+      }
+      commitCurrentOverlays();
+    }, [readCurrentSerializedOverlays, commitCurrentOverlays]);
+
     useImperativeHandle(
       ref,
       () => ({
         deleteSelectedDrawing,
         clearAllDrawings,
+        toggleLockAllDrawings,
         cancelActiveTool: () => {
           cancelPendingOverlay();
           onActiveToolChangeRef.current('cursor');
@@ -918,7 +1147,14 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         undo: handleUndo,
         redo: handleRedo,
       }),
-      [deleteSelectedDrawing, clearAllDrawings, cancelPendingOverlay, handleUndo, handleRedo]
+      [
+        deleteSelectedDrawing,
+        clearAllDrawings,
+        toggleLockAllDrawings,
+        cancelPendingOverlay,
+        handleUndo,
+        handleRedo,
+      ]
     );
 
     // Mount klinecharts v10 instance once
@@ -927,6 +1163,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       if (!el) return;
 
       registerCustomOverlays();
+      registerCustomIndicators();
 
       const chart = init(el, {
         locale: 'en-US',
@@ -1002,6 +1239,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               setBarCount(bars.length);
               const last = bars.length > 0 ? bars[bars.length - 1] : null;
               if (last) onLatestBarRef.current?.(last);
+              onActiveBarsSummaryRef.current?.(computeRecentBarsSummary(bars));
 
               const canPaginateLeft =
                 isStock || isOkx
@@ -1210,6 +1448,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       prevPrecisionRef.current = pricePrecision;
 
       if (symbolChanged) {
+        dismissTextNoteEditor(false);
         cancelPendingOverlay();
         clearTemporaryMeasure();
         ctrlDragCloneRef.current = null;
@@ -1229,6 +1468,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         });
       }
       if (intervalChanged) {
+        dismissTextNoteEditor(false);
         cancelPendingOverlay();
         clearTemporaryMeasure();
         chart.setPeriod(intervalToPeriod(interval));
@@ -1238,6 +1478,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       interval,
       pricePrecision,
       volumePrecision,
+      dismissTextNoteEditor,
       cancelPendingOverlay,
       clearTemporaryMeasure,
       notifyHistoryState,
@@ -1272,7 +1513,10 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       const chart = chartRef.current;
       if (!chart) return;
 
+      const hidden = hiddenIndicatorsRef.current;
+
       const syncOverlayIndicator = (
+        key: IndicatorKey,
         id: string,
         name: string,
         enabled: boolean,
@@ -1288,6 +1532,12 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               shortName: shortName ?? name,
               paneId: 'candle_pane',
               calcParams,
+              visible: !hidden[key],
+              styles: {
+                tooltip: {
+                  showRule: 'none',
+                },
+              },
             },
             true
           );
@@ -1295,6 +1545,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       };
 
       const syncSubPaneIndicator = (
+        key: IndicatorKey,
         id: string,
         paneId: string,
         name: string,
@@ -1310,6 +1561,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               name,
               paneId,
               calcParams,
+              visible: !hidden[key],
             },
             false
           );
@@ -1317,18 +1569,43 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         }
       };
 
-      syncOverlayIndicator('ind_ema', 'EMA', indicators.ema.enabled, indicators.ema.periods, 'EMA');
-      syncOverlayIndicator('ind_sma', 'MA', indicators.sma.enabled, indicators.sma.periods, 'SMA');
       syncOverlayIndicator(
+        'ema',
+        'ind_ema',
+        'EMA',
+        indicators.ema.enabled,
+        indicators.ema.periods,
+        'EMA'
+      );
+      syncOverlayIndicator(
+        'sma',
+        'ind_sma',
+        'MA',
+        indicators.sma.enabled,
+        indicators.sma.periods,
+        'SMA'
+      );
+      syncOverlayIndicator(
+        'boll',
         'ind_boll',
         'BOLL',
         indicators.boll.enabled,
         [indicators.boll.period, indicators.boll.stdDev],
         'BOLL'
       );
+      syncOverlayIndicator('vwap', 'ind_vwap', 'VWAP', indicators.vwap.enabled, [], 'VWAP');
 
-      syncSubPaneIndicator('ind_vol', 'pane_vol', 'VOL', indicators.vol.enabled, [5, 10, 20], 88);
       syncSubPaneIndicator(
+        'vol',
+        'ind_vol',
+        'pane_vol',
+        'VOL',
+        indicators.vol.enabled,
+        [5, 10, 20],
+        88
+      );
+      syncSubPaneIndicator(
+        'rsi',
         'ind_rsi',
         'pane_rsi',
         'RSI',
@@ -1337,6 +1614,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         104
       );
       syncSubPaneIndicator(
+        'macd',
         'ind_macd',
         'pane_macd',
         'MACD',
@@ -1346,11 +1624,30 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       );
     }, [indicators]);
 
+    // Update indicator visibility instantaneously without recreating panes
+    useEffect(() => {
+      const chart = chartRef.current;
+      if (!chart) return;
+      const map: Array<[IndicatorKey, string, string]> = [
+        ['ema', 'ind_ema', 'EMA'],
+        ['sma', 'ind_sma', 'MA'],
+        ['boll', 'ind_boll', 'BOLL'],
+        ['vwap', 'ind_vwap', 'VWAP'],
+        ['vol', 'ind_vol', 'VOL'],
+        ['rsi', 'ind_rsi', 'RSI'],
+        ['macd', 'ind_macd', 'MACD'],
+      ];
+      for (const [key, id, name] of map) {
+        chart.overrideIndicator({ id, name, visible: !hiddenIndicators[key] });
+      }
+    }, [hiddenIndicators]);
+
     // Activate drawing overlay when user selects a drawing tool
     useEffect(() => {
       const chart = chartRef.current;
       if (!chart) return;
 
+      dismissTextNoteEditor(false);
       cancelPendingOverlay();
 
       if (activeTool === 'cursor') return;
@@ -1401,7 +1698,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       const callbacks = buildOverlayCallbacks();
       const extendData =
         activeTool === 'simpleAnnotation'
-          ? 'Note'
+          ? ''
           : activeTool === 'emojiMarker'
             ? {
                 symbol: selectedEmoji,
@@ -1414,6 +1711,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         name: activeTool,
         groupId: USER_DRAWINGS_GROUP,
         mode: magnetMode,
+        visible: !drawingsHiddenRef.current,
         extendData,
         styles: toKLineOverlayStyles(lastStyleRef.current),
         ...callbacks,
@@ -1426,6 +1724,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       activeTool,
       selectedEmoji,
       magnetMode,
+      rearmVersion,
+      dismissTextNoteEditor,
       cancelPendingOverlay,
       clearTemporaryMeasure,
       buildOverlayCallbacks,
@@ -1440,6 +1740,19 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         mode: magnetMode,
       });
     }, [magnetMode]);
+
+    // Non-destructively hide/show all drawings on the active chart
+    useEffect(() => {
+      const chart = chartRef.current;
+      if (!chart) return;
+      chart.overrideOverlay({
+        groupId: USER_DRAWINGS_GROUP,
+        visible: !drawingsHidden,
+      });
+      if (drawingsHidden) {
+        setSelectedDrawing(null);
+      }
+    }, [drawingsHidden]);
 
     // Keyboard shortcuts: Undo/Redo, Copy/Paste, Escape, Delete/Backspace
     // Always ignored when focus is inside an input/textarea or when any modal is open
@@ -1573,6 +1886,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     );
 
     const isLogScale = display.priceScale === 'logarithm';
+    const timeframeLabel =
+      TIMEFRAMES.find((tf) => tf.interval === interval)?.label ?? interval.toUpperCase();
+    const venueLabel = getSymbolVenueLabel(symbol).toUpperCase();
 
     return (
       <main
@@ -1586,8 +1902,32 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         data-price-scale={display.priceScale}
       >
         <div className="relative min-h-0 flex-1 bg-[#131722]">
+          {/* Centered Non-Interactive Chart Background Watermark */}
+          {display.showWatermark && (
+            <div
+              aria-hidden="true"
+              data-testid="chart-watermark"
+              className="pointer-events-none absolute inset-0 z-0 flex flex-col items-center justify-center px-6 text-center select-none"
+            >
+              <span className="max-w-full truncate font-mono text-4xl font-bold tracking-wider text-white/[0.055] sm:text-5xl md:text-6xl">
+                {formatSymbolDisplay(symbol)}
+              </span>
+              <span className="mt-1 font-mono text-xs font-semibold tracking-[0.22em] text-white/[0.055] uppercase sm:text-sm">
+                {timeframeLabel} · {venueLabel}
+              </span>
+            </div>
+          )}
+
+          {/* Interactive Top-Left Active Indicator Legend */}
+          <ChartIndicatorLegend
+            indicators={indicators}
+            hiddenIndicators={hiddenIndicators}
+            onToggleVisible={onToggleIndicatorVisible}
+            onRemove={onRemoveIndicator}
+          />
+
           {/* Floating Drawing Properties Toolbar */}
-          {selectedDrawing && (
+          {selectedDrawing && !textNoteEditor && (
             <FloatingDrawingToolbar
               drawing={selectedDrawing}
               onUpdate={handleUpdateSelected}
@@ -1597,15 +1937,34 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             />
           )}
 
+          {/* Inline Text Note Input Popover */}
+          {textNoteEditor && (
+            <TextNotePopover
+              initialText={textNoteEditor.initialText}
+              isNew={textNoteEditor.isNew}
+              x={textNoteEditor.x}
+              y={textNoteEditor.y}
+              containerWidth={containerRef.current?.clientWidth ?? 800}
+              containerHeight={containerRef.current?.clientHeight ?? 500}
+              onSave={handleSaveTextNote}
+              onCancel={handleCancelTextNote}
+            />
+          )}
+
           {/* Active Drawing Hint */}
-          {activeTool !== 'cursor' && !selectedDrawing && (
+          {activeTool !== 'cursor' && !selectedDrawing && !textNoteEditor && (
             <div className="pointer-events-none absolute bottom-9 left-1/2 z-20 -translate-x-1/2 rounded border border-[#2a2e39] bg-[#131722]/95 px-3 py-1 text-[11px] text-[#d1d4dc]">
               {activeTool === 'emojiMarker'
                 ? `Click on chart to place ${selectedEmoji}`
                 : activeTool === 'measureTool'
                   ? 'Click start and end points to measure'
-                  : 'Click on chart to place drawing'}{' '}
-              · Press <span className="font-mono text-white">Esc</span> to cancel
+                  : activeTool === 'brush'
+                    ? 'Click and drag on chart to draw freehand'
+                    : activeTool === 'simpleAnnotation'
+                      ? 'Click on chart to place text note'
+                      : 'Click on chart to place drawing'}
+              {stayInDrawingMode && activeTool !== 'measureTool' && ' (Continuous)'} · Press{' '}
+              <span className="font-mono text-white">Esc</span> to cancel
             </div>
           )}
 
@@ -1635,11 +1994,13 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             </div>
           )}
 
-          {/* klinecharts Canvas Mount */}
+          {/* klinecharts Canvas Mount (transparent so watermark shines behind candles) */}
           <div
             ref={containerRef}
             data-testid="klinechart-canvas"
-            className="h-full w-full touch-none bg-[#131722]"
+            className={`relative z-[1] h-full w-full touch-none bg-transparent ${
+              activeTool === 'simpleAnnotation' ? 'cursor-text' : ''
+            }`}
           />
 
           {/* Bottom-Right Log / Normal Price-Axis Scale Toggle */}

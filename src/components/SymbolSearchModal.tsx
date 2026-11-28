@@ -9,6 +9,7 @@ import {
   getCurrencySymbol,
   shortenAddress,
 } from '../utils/market';
+import { AssetIcon } from './AssetIcon';
 
 type SearchTab = 'ALL' | 'BINANCE' | 'OKX' | 'DEX' | 'STOCK';
 type DexNetworkFilter = 'all' | 'eth' | 'base' | 'arbitrum' | 'bsc' | 'solana';
@@ -429,6 +430,7 @@ export function SymbolSearchModal({
                             className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
                           >
                             <div className="flex min-w-0 items-center gap-2.5">
+                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={20} />
                               <span className="font-mono text-xs font-semibold text-white">
                                 {displayLabel}
                               </span>
@@ -510,6 +512,7 @@ export function SymbolSearchModal({
                             className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
                           >
                             <div className="flex min-w-0 items-center gap-2.5">
+                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={20} />
                               <span className="font-mono text-xs font-semibold text-white">
                                 {pair.symbol}
                               </span>
@@ -605,22 +608,25 @@ export function SymbolSearchModal({
                               }}
                               className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
                             >
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-xs font-semibold text-white">
-                                    {item.symbol}
-                                  </span>
-                                  <span className="text-[11px] font-medium text-[#5b8cff]">
-                                    {item.quoteType === 'ETF' ? 'ETF' : 'Stock'}
-                                  </span>
-                                  {item.exchange && (
-                                    <span className="truncate text-[11px] text-[#787b86]">
-                                      · {item.exchange}
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <AssetIcon symbol={item.symbol} assetType="stock" size={22} />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-mono text-xs font-semibold text-white">
+                                      {item.symbol}
                                     </span>
-                                  )}
-                                </div>
-                                <div className="mt-0.5 truncate text-[11px] text-[#868993]">
-                                  {item.name}
+                                    <span className="text-[11px] font-medium text-[#5b8cff]">
+                                      {item.quoteType === 'ETF' ? 'ETF' : 'Stock'}
+                                    </span>
+                                    {item.exchange && (
+                                      <span className="truncate text-[11px] text-[#787b86]">
+                                        · {item.exchange}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="mt-0.5 truncate text-[11px] text-[#868993]">
+                                    {item.name}
+                                  </div>
                                 </div>
                               </div>
 
@@ -822,29 +828,37 @@ function DexResultsSection({
                   onClick={() => onSelectSymbol(pair.symbol, pair)}
                   className="flex min-w-0 flex-1 items-center justify-between gap-3 pr-3 text-left"
                 >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span className="font-mono text-xs font-semibold text-white">
-                        {displayLabel}
-                      </span>
-                      {pair.name && pair.name.toUpperCase() !== pair.base && (
-                        <span className="truncate text-[11px] text-[#d1d4dc]">{pair.name}</span>
-                      )}
-                      <span className="font-mono text-[10px] font-semibold text-[#5b8cff]">
-                        {pair.chainLabel ? `${pair.chainLabel} · DEX` : 'DEX'}
-                      </span>
-                      {pair.dexId && (
-                        <span className="truncate text-[11px] text-[#787b86]">{pair.dexId}</span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-[#787b86] tabular-nums">
-                      {tokenAddressShort && <span>{tokenAddressShort}</span>}
-                      {pair.liquidityUsd !== undefined && pair.liquidityUsd > 0 && (
-                        <span>Liq ${formatVolume(pair.liquidityUsd)}</span>
-                      )}
-                      {pair.volume24hUsd !== undefined && pair.volume24hUsd > 0 && (
-                        <span>24h Vol ${formatVolume(pair.volume24hUsd)}</span>
-                      )}
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <AssetIcon
+                      symbol={pair.symbol}
+                      assetType="crypto"
+                      logoUrl={pair.logoUrl}
+                      size={22}
+                    />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="font-mono text-xs font-semibold text-white">
+                          {displayLabel}
+                        </span>
+                        {pair.name && pair.name.toUpperCase() !== pair.base && (
+                          <span className="truncate text-[11px] text-[#d1d4dc]">{pair.name}</span>
+                        )}
+                        <span className="font-mono text-[10px] font-semibold text-[#5b8cff]">
+                          {pair.chainLabel ? `${pair.chainLabel} · DEX` : 'DEX'}
+                        </span>
+                        {pair.dexId && (
+                          <span className="truncate text-[11px] text-[#787b86]">{pair.dexId}</span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-[#787b86] tabular-nums">
+                        {tokenAddressShort && <span>{tokenAddressShort}</span>}
+                        {pair.liquidityUsd !== undefined && pair.liquidityUsd > 0 && (
+                          <span>Liq ${formatVolume(pair.liquidityUsd)}</span>
+                        )}
+                        {pair.volume24hUsd !== undefined && pair.volume24hUsd > 0 && (
+                          <span>24h Vol ${formatVolume(pair.volume24hUsd)}</span>
+                        )}
+                      </div>
                     </div>
                   </div>
 

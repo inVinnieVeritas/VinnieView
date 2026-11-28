@@ -104,6 +104,9 @@ interface MarketPairRecord {
   volume24hUsd?: number;
   priceUsd?: number;
   change24h?: number;
+  high24h?: number;
+  low24h?: number;
+  logoUrl?: string;
 }
 
 interface OhlcBarRecord {
@@ -148,6 +151,7 @@ interface DexScreenerPairRaw {
   priceChange?: { h24?: number };
   volume?: { h24?: number };
   liquidity?: { usd?: number };
+  info?: { imageUrl?: string };
 }
 
 interface StockSearchItem {
@@ -166,6 +170,9 @@ interface StockQuoteRecord {
   currency: string;
   name?: string;
   exchange?: string;
+  high24h?: number;
+  low24h?: number;
+  volume24h?: number;
   updatedAt: number;
 }
 
@@ -188,6 +195,9 @@ interface YahooChartResponseRaw {
         longName?: string;
         exchangeName?: string;
         regularMarketPrice?: number;
+        regularMarketDayHigh?: number;
+        regularMarketDayLow?: number;
+        regularMarketVolume?: number;
         previousClose?: number;
         chartPreviousClose?: number;
         firstTradeDate?: number;
@@ -220,6 +230,10 @@ interface OkxTickerRaw {
   instId?: string;
   last?: string;
   open24h?: string;
+  high24h?: string;
+  low24h?: string;
+  vol24h?: string;
+  volCcy24h?: string;
 }
 
 interface GeckoIncludedItemRaw {
@@ -229,6 +243,7 @@ interface GeckoIncludedItemRaw {
     address?: string;
     name?: string;
     symbol?: string;
+    image_url?: string;
   };
 }
 
@@ -250,6 +265,14 @@ interface GeckoPoolItemRaw {
   };
 }
 
+interface TickerSnapshot {
+  price: number;
+  change24h: number;
+  high24h?: number;
+  low24h?: number;
+  volume24h?: number;
+}
+
 let pairsCache: {
   pairs: MarketPairRecord[];
   bySymbol: Map<string, MarketPairRecord>;
@@ -257,7 +280,7 @@ let pairsCache: {
 } | null = null;
 
 let binanceTickersCache: {
-  bySymbol: Map<string, { price: number; change24h: number }>;
+  bySymbol: Map<string, TickerSnapshot>;
   cachedAt: number;
 } | null = null;
 
@@ -268,7 +291,7 @@ let okxPairsCache: {
 } | null = null;
 
 let okxTickersCache: {
-  byInstId: Map<string, { price: number; change24h: number }>;
+  byInstId: Map<string, TickerSnapshot>;
   cachedAt: number;
 } | null = null;
 
@@ -392,9 +415,7 @@ async function getBinancePairs(forceRefresh = false): Promise<{
   }
 }
 
-async function getBinanceTickerSnapshots(): Promise<
-  Map<string, { price: number; change24h: number }>
-> {
+async function getBinanceTickerSnapshots(): Promise<Map<string, TickerSnapshot>> {
   const now = Date.now();
   if (binanceTickersCache && now - binanceTickersCache.cachedAt < BINANCE_TICKERS_CACHE_TTL_MS) {
     return binanceTickersCache.bySymbol;
@@ -412,17 +433,29 @@ async function getBinanceTickerSnapshots(): Promise<
       symbol?: string;
       lastPrice?: string;
       openPrice?: string;
+      highPrice?: string;
+      lowPrice?: string;
+      volume?: string;
     }>;
     if (!Array.isArray(rows)) return binanceTickersCache?.bySymbol ?? new Map();
 
-    const bySymbol = new Map<string, { price: number; change24h: number }>();
+    const bySymbol = new Map<string, TickerSnapshot>();
     for (const row of rows) {
       const sym = typeof row?.symbol === 'string' ? row.symbol.toUpperCase() : '';
       const price = Number(row?.lastPrice);
       const open = Number(row?.openPrice);
+      const high24h = Number(row?.highPrice);
+      const low24h = Number(row?.lowPrice);
+      const volume24h = Number(row?.volume);
       if (!sym || !Number.isFinite(price) || price <= 0) continue;
       const change24h = Number.isFinite(open) && open > 0 ? ((price - open) / open) * 100 : 0;
-      bySymbol.set(sym, { price, change24h: Number.isFinite(change24h) ? change24h : 0 });
+      bySymbol.set(sym, {
+        price,
+        change24h: Number.isFinite(change24h) ? change24h : 0,
+        high24h: Number.isFinite(high24h) && high24h > 0 ? high24h : undefined,
+        low24h: Number.isFinite(low24h) && low24h > 0 ? low24h : undefined,
+        volume24h: Number.isFinite(volume24h) && volume24h >= 0 ? volume24h : undefined,
+      });
     }
     binanceTickersCache = { bySymbol, cachedAt: now };
     return bySymbol;
@@ -505,9 +538,7 @@ async function getOkxPairs(forceRefresh = false): Promise<{
   }
 }
 
-async function getOkxTickerSnapshots(): Promise<
-  Map<string, { price: number; change24h: number }>
-> {
+async function getOkxTickerSnapshots(): Promise<Map<string, TickerSnapshot>> {
   const now = Date.now();
   if (okxTickersCache && now - okxTickersCache.cachedAt < OKX_TICKERS_CACHE_TTL_MS) {
     return okxTickersCache.byInstId;
@@ -526,15 +557,24 @@ async function getOkxTickerSnapshots(): Promise<
       return okxTickersCache?.byInstId ?? new Map();
     }
 
-    const byInstId = new Map<string, { price: number; change24h: number }>();
+    const byInstId = new Map<string, TickerSnapshot>();
     for (const row of payload.data) {
       const instId = typeof row?.instId === 'string' ? row.instId.trim().toUpperCase() : '';
       const price = Number(row?.last);
       const open24h = Number(row?.open24h);
+      const high24h = Number(row?.high24h);
+      const low24h = Number(row?.low24h);
+      const volume24h = Number(row?.vol24h);
       if (!instId || !Number.isFinite(price) || price <= 0) continue;
       const change24h =
         Number.isFinite(open24h) && open24h > 0 ? ((price - open24h) / open24h) * 100 : 0;
-      byInstId.set(instId, { price, change24h: Number.isFinite(change24h) ? change24h : 0 });
+      byInstId.set(instId, {
+        price,
+        change24h: Number.isFinite(change24h) ? change24h : 0,
+        high24h: Number.isFinite(high24h) && high24h > 0 ? high24h : undefined,
+        low24h: Number.isFinite(low24h) && low24h > 0 ? low24h : undefined,
+        volume24h: Number.isFinite(volume24h) && volume24h >= 0 ? volume24h : undefined,
+      });
     }
     okxTickersCache = { byInstId, cachedAt: now };
     return byInstId;
@@ -719,6 +759,11 @@ function normalizeDexScreenerPairs(rawPairs: DexScreenerPairRaw[], query: string
     const liqClean = Number.isFinite(liquidityUsd) ? liquidityUsd : 0;
     const score = volClean + liqClean * 0.5;
 
+    const logoUrl =
+      typeof p.info?.imageUrl === 'string' && /^https?:\/\//i.test(p.info.imageUrl.trim())
+        ? p.info.imageUrl.trim()
+        : undefined;
+
     candidates.push({
       record: {
         symbol: canonicalSymbol,
@@ -737,6 +782,7 @@ function normalizeDexScreenerPairs(rawPairs: DexScreenerPairRaw[], query: string
         volume24hUsd: volClean,
         priceUsd,
         change24h: Number.isFinite(change24h) ? change24h : 0,
+        ...(logoUrl ? { logoUrl } : {}),
       },
       tokenKey: `${network}:${(tokenAddress || rawBaseTicker).toLowerCase()}`,
       exactMatch,
@@ -802,15 +848,25 @@ async function fetchGeckoTerminalTokenPoolsForNetwork(
   const pools = Array.isArray(payload.data) ? payload.data : [];
   const included = Array.isArray(payload.included) ? payload.included : [];
 
-  const tokenById = new Map<string, { address: string; name: string; symbol: string }>();
+  const tokenById = new Map<
+    string,
+    { address: string; name: string; symbol: string; logoUrl?: string }
+  >();
   const dexNameById = new Map<string, string>();
   for (const inc of included) {
     if (!inc?.id) continue;
     if (inc.type === 'token') {
+      const rawImg =
+        typeof inc.attributes?.image_url === 'string' ? inc.attributes.image_url.trim() : '';
+      const validLogo =
+        rawImg && /^https?:\/\//i.test(rawImg) && !rawImg.endsWith('missing.png')
+          ? rawImg
+          : undefined;
       tokenById.set(inc.id, {
         address: typeof inc.attributes?.address === 'string' ? inc.attributes.address.trim() : '',
         name: typeof inc.attributes?.name === 'string' ? inc.attributes.name.trim() : '',
         symbol: typeof inc.attributes?.symbol === 'string' ? inc.attributes.symbol.trim() : '',
+        logoUrl: validLogo,
       });
     } else if (inc.type === 'dex' && typeof inc.attributes?.name === 'string') {
       dexNameById.set(inc.id, inc.attributes.name.trim());
@@ -873,6 +929,7 @@ async function fetchGeckoTerminalTokenPoolsForNetwork(
       volume24hUsd: Number.isFinite(volume24hUsd) ? volume24hUsd : 0,
       priceUsd,
       change24h: Number.isFinite(change24h) ? change24h : 0,
+      ...(targetToken?.logoUrl ? { logoUrl: targetToken.logoUrl } : {}),
     });
   }
 
@@ -1386,6 +1443,42 @@ async function fetchYahooStockQuote(symbol: string): Promise<StockQuoteRecord | 
       ? meta.exchangeName.trim().slice(0, 32)
       : undefined;
 
+  const quoteArr = result.indicators?.quote?.[0];
+  const highs = (quoteArr?.high ?? []).filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
+  );
+  const lows = (quoteArr?.low ?? []).filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
+  );
+  const vols = (quoteArr?.volume ?? []).filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
+  );
+
+  const high24h =
+    typeof meta.regularMarketDayHigh === 'number' &&
+    Number.isFinite(meta.regularMarketDayHigh) &&
+    meta.regularMarketDayHigh > 0
+      ? meta.regularMarketDayHigh
+      : highs.length > 0
+        ? highs[highs.length - 1]
+        : undefined;
+  const low24h =
+    typeof meta.regularMarketDayLow === 'number' &&
+    Number.isFinite(meta.regularMarketDayLow) &&
+    meta.regularMarketDayLow > 0
+      ? meta.regularMarketDayLow
+      : lows.length > 0
+        ? lows[lows.length - 1]
+        : undefined;
+  const volume24h =
+    typeof meta.regularMarketVolume === 'number' &&
+    Number.isFinite(meta.regularMarketVolume) &&
+    meta.regularMarketVolume >= 0
+      ? meta.regularMarketVolume
+      : vols.length > 0
+        ? vols[vols.length - 1]
+        : undefined;
+
   const quote: StockQuoteRecord = {
     symbol,
     price,
@@ -1394,6 +1487,9 @@ async function fetchYahooStockQuote(symbol: string): Promise<StockQuoteRecord | 
     currency,
     name,
     exchange,
+    high24h,
+    low24h,
+    volume24h,
     updatedAt: now,
   };
 
@@ -1422,6 +1518,9 @@ async function startServer() {
           ...p,
           priceUsd: snap.price,
           change24h: snap.change24h,
+          high24h: snap.high24h,
+          low24h: snap.low24h,
+          volume24hUsd: snap.volume24h,
         };
       });
       res.setHeader('Cache-Control', 'public, max-age=20');
@@ -1449,6 +1548,9 @@ async function startServer() {
           ...p,
           priceUsd: snap.price,
           change24h: snap.change24h,
+          high24h: snap.high24h,
+          low24h: snap.low24h,
+          volume24hUsd: snap.volume24h,
         };
       });
       res.setHeader('Cache-Control', 'public, max-age=20');

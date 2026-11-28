@@ -26,8 +26,11 @@ import {
   TIMEFRAMES,
 } from '../utils/market';
 
+import { AssetIcon } from './AssetIcon';
+
 interface TopBarProps {
   activeSymbol: string;
+  activePairLogoUrl?: string;
   activeInterval: TimeframeInterval;
   pricePrecision: number;
   liveQuote?: TickerQuote;
@@ -53,6 +56,7 @@ interface TopBarProps {
 
 export function TopBar({
   activeSymbol,
+  activePairLogoUrl,
   activeInterval,
   pricePrecision,
   liveQuote,
@@ -102,8 +106,14 @@ export function TopBar({
           aria-label={`Search symbol, currently ${displaySymbol}`}
           className="flex h-7 items-center gap-1.5 rounded px-2 text-xs font-semibold text-white hover:bg-[#1e222d] transition-colors whitespace-nowrap shrink-0"
         >
-          <Search className="h-3.5 w-3.5 text-[#868993]" />
+          <AssetIcon
+            symbol={activeSymbol}
+            assetType={isStock ? 'stock' : 'crypto'}
+            logoUrl={activePairLogoUrl}
+            size={18}
+          />
           <span className="font-mono tracking-tight">{displaySymbol}</span>
+          <Search className="h-3 w-3 text-[#787b86]" />
           {chainBadge && (
             <span className="font-mono text-[10px] font-medium text-[#5b8cff]">
               {chainBadge}

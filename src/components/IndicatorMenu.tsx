@@ -10,6 +10,38 @@ interface IndicatorMenuProps {
   onClose: () => void;
 }
 
+function ToggleSwitch({
+  checked,
+  label,
+  testId,
+  onToggle,
+}: {
+  checked: boolean;
+  label: string;
+  testId?: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      data-testid={testId}
+      aria-label={label}
+      aria-checked={checked}
+      onClick={onToggle}
+      className={`h-5 w-9 shrink-0 rounded-full transition-colors ${
+        checked ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
+      }`}
+    >
+      <span
+        className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+          checked ? 'translate-x-4' : 'translate-x-0.5'
+        }`}
+      />
+    </button>
+  );
+}
+
 export function IndicatorMenu({
   isOpen,
   indicators,
@@ -18,11 +50,23 @@ export function IndicatorMenu({
 }: IndicatorMenuProps) {
   const [emaInput, setEmaInput] = useState(indicators.ema.periods.join(', '));
   const [smaInput, setSmaInput] = useState(indicators.sma.periods.join(', '));
+  const [bollPeriodInput, setBollPeriodInput] = useState(String(indicators.boll.period));
+  const [bollStdInput, setBollStdInput] = useState(String(indicators.boll.stdDev));
+  const [rsiPeriodInput, setRsiPeriodInput] = useState(String(indicators.rsi.period));
+  const [macdFastInput, setMacdFastInput] = useState(String(indicators.macd.fast));
+  const [macdSlowInput, setMacdSlowInput] = useState(String(indicators.macd.slow));
+  const [macdSignalInput, setMacdSignalInput] = useState(String(indicators.macd.signal));
 
   useEffect(() => {
     setEmaInput(indicators.ema.periods.join(', '));
     setSmaInput(indicators.sma.periods.join(', '));
-  }, [indicators.ema.periods, indicators.sma.periods, isOpen]);
+    setBollPeriodInput(String(indicators.boll.period));
+    setBollStdInput(String(indicators.boll.stdDev));
+    setRsiPeriodInput(String(indicators.rsi.period));
+    setMacdFastInput(String(indicators.macd.fast));
+    setMacdSlowInput(String(indicators.macd.slow));
+    setMacdSignalInput(String(indicators.macd.signal));
+  }, [indicators, isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -64,17 +108,59 @@ export function IndicatorMenu({
     });
   };
 
+  const commitBollParams = () => {
+    const rawPeriod = Number(bollPeriodInput);
+    const rawStd = Number(bollStdInput);
+    const period =
+      Number.isFinite(rawPeriod) ? Math.max(5, Math.min(200, Math.round(rawPeriod))) : 20;
+    const stdDev =
+      Number.isFinite(rawStd) ? Math.max(0.5, Math.min(5, Math.round(rawStd * 10) / 10)) : 2;
+    setBollPeriodInput(String(period));
+    setBollStdInput(String(stdDev));
+    onChange({
+      ...indicators,
+      boll: { ...indicators.boll, period, stdDev },
+    });
+  };
+
+  const commitRsiParams = () => {
+    const raw = Number(rsiPeriodInput);
+    const period = Number.isFinite(raw) ? Math.max(2, Math.min(100, Math.round(raw))) : 14;
+    setRsiPeriodInput(String(period));
+    onChange({
+      ...indicators,
+      rsi: { ...indicators.rsi, period },
+    });
+  };
+
+  const commitMacdParams = () => {
+    const rawFast = Number(macdFastInput);
+    const rawSlow = Number(macdSlowInput);
+    const rawSignal = Number(macdSignalInput);
+    const fast = Number.isFinite(rawFast) ? Math.max(2, Math.min(100, Math.round(rawFast))) : 12;
+    const slow = Number.isFinite(rawSlow) ? Math.max(3, Math.min(200, Math.round(rawSlow))) : 26;
+    const signal =
+      Number.isFinite(rawSignal) ? Math.max(2, Math.min(100, Math.round(rawSignal))) : 9;
+    setMacdFastInput(String(fast));
+    setMacdSlowInput(String(slow));
+    setMacdSignalInput(String(signal));
+    onChange({
+      ...indicators,
+      macd: { ...indicators.macd, fast, slow, signal },
+    });
+  };
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Technical Indicators"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-14 px-3 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-12 px-3 backdrop-blur-[1px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-md rounded border border-[#2a2e39] bg-[#131722] shadow-2xl">
+      <div className="flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden rounded border border-[#2a2e39] bg-[#131722] shadow-2xl">
         <div className="flex items-center justify-between border-b border-[#2a2e39] px-4 py-3">
           <h2 className="text-sm font-semibold text-white">Indicators</h2>
           <button
@@ -87,242 +173,350 @@ export function IndicatorMenu({
           </button>
         </div>
 
-        <div className="divide-y divide-[#1e222d] px-4 py-1">
-          {/* EMA */}
-          <div className="py-3">
-            <div className="flex items-center justify-between">
+        <div className="flex-1 overflow-y-auto px-4 py-2">
+          {/* Price Overlays */}
+          <div className="pt-1 pb-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+            Price Overlays
+          </div>
+
+          <div className="divide-y divide-[#1e222d]">
+            {/* Bollinger Bands (Shaded) */}
+            <div className="py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <span className="h-2 w-2 rounded-full bg-[#26a69a]" aria-hidden="true" />
+                    <span>Bollinger Bands (Shaded)</span>
+                  </div>
+                  <div className="text-[11px] text-[#787b86]">
+                    Upper / Lower bands with translucent cloud &amp; dashed basis
+                  </div>
+                </div>
+                <ToggleSwitch
+                  testId="toggle-boll"
+                  label="Toggle BOLL indicator"
+                  checked={indicators.boll.enabled}
+                  onToggle={() =>
+                    onChange({
+                      ...indicators,
+                      boll: { ...indicators.boll, enabled: !indicators.boll.enabled },
+                    })
+                  }
+                />
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <label htmlFor="boll-period-input" className="text-[11px] text-[#868993]">
+                  Length
+                </label>
+                <input
+                  id="boll-period-input"
+                  type="number"
+                  min={5}
+                  max={200}
+                  value={bollPeriodInput}
+                  onChange={(e) => setBollPeriodInput(e.target.value)}
+                  onBlur={commitBollParams}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitBollParams();
+                  }}
+                  className="h-7 w-16 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
+                />
+                <label htmlFor="boll-std-input" className="text-[11px] text-[#868993]">
+                  StdDev
+                </label>
+                <input
+                  id="boll-std-input"
+                  type="number"
+                  step="0.5"
+                  min={0.5}
+                  max={5}
+                  value={bollStdInput}
+                  onChange={(e) => setBollStdInput(e.target.value)}
+                  onBlur={commitBollParams}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitBollParams();
+                  }}
+                  className="h-7 w-16 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={commitBollParams}
+                  className="ml-auto h-7 rounded border border-[#2a2e39] bg-[#1e222d] px-2.5 text-xs font-medium text-[#d1d4dc] hover:text-white"
+                >
+                  Apply
+                </button>
+              </div>
+            </div>
+
+            {/* EMA */}
+            <div className="py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <span className="h-2 w-2 rounded-full bg-[#f59e0b]" aria-hidden="true" />
+                    <span>EMA</span>
+                  </div>
+                  <div className="text-[11px] text-[#787b86]">
+                    Exponential Moving Average (multi-period)
+                  </div>
+                </div>
+                <ToggleSwitch
+                  testId="toggle-ema"
+                  label="Toggle EMA indicator"
+                  checked={indicators.ema.enabled}
+                  onToggle={() =>
+                    onChange({
+                      ...indicators,
+                      ema: { ...indicators.ema, enabled: !indicators.ema.enabled },
+                    })
+                  }
+                />
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <label htmlFor="ema-periods-input" className="text-[11px] text-[#868993]">
+                  Periods
+                </label>
+                <input
+                  id="ema-periods-input"
+                  type="text"
+                  value={emaInput}
+                  onChange={(e) => setEmaInput(e.target.value)}
+                  onBlur={commitEmaPeriods}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitEmaPeriods();
+                  }}
+                  placeholder="20, 50, 200"
+                  className="h-7 flex-1 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={commitEmaPeriods}
+                  className="h-7 rounded border border-[#2a2e39] bg-[#1e222d] px-2.5 text-xs font-medium text-[#d1d4dc] hover:text-white"
+                >
+                  Apply
+                </button>
+              </div>
+            </div>
+
+            {/* SMA */}
+            <div className="py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <span className="h-2 w-2 rounded-full bg-[#2962ff]" aria-hidden="true" />
+                    <span>SMA</span>
+                  </div>
+                  <div className="text-[11px] text-[#787b86]">
+                    Simple Moving Average (multi-period)
+                  </div>
+                </div>
+                <ToggleSwitch
+                  testId="toggle-sma"
+                  label="Toggle SMA indicator"
+                  checked={indicators.sma.enabled}
+                  onToggle={() =>
+                    onChange({
+                      ...indicators,
+                      sma: { ...indicators.sma, enabled: !indicators.sma.enabled },
+                    })
+                  }
+                />
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <label htmlFor="sma-periods-input" className="text-[11px] text-[#868993]">
+                  Periods
+                </label>
+                <input
+                  id="sma-periods-input"
+                  type="text"
+                  value={smaInput}
+                  onChange={(e) => setSmaInput(e.target.value)}
+                  onBlur={commitSmaPeriods}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitSmaPeriods();
+                  }}
+                  placeholder="20, 50"
+                  className="h-7 flex-1 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={commitSmaPeriods}
+                  className="h-7 rounded border border-[#2a2e39] bg-[#1e222d] px-2.5 text-xs font-medium text-[#d1d4dc] hover:text-white"
+                >
+                  Apply
+                </button>
+              </div>
+            </div>
+
+            {/* VWAP */}
+            <div className="flex items-center justify-between gap-2 py-2.5">
               <div>
-                <div className="text-xs font-semibold text-white">EMA</div>
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                  <span className="h-2 w-2 rounded-full bg-[#06b6d4]" aria-hidden="true" />
+                  <span>VWAP</span>
+                </div>
                 <div className="text-[11px] text-[#787b86]">
-                  Exponential Moving Average (main pane)
+                  Volume Weighted Average Price (resets daily on intraday)
                 </div>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-label="Toggle EMA indicator"
-                aria-checked={indicators.ema.enabled}
-                onClick={() =>
+              <ToggleSwitch
+                testId="toggle-vwap"
+                label="Toggle VWAP indicator"
+                checked={indicators.vwap.enabled}
+                onToggle={() =>
                   onChange({
                     ...indicators,
-                    ema: { ...indicators.ema, enabled: !indicators.ema.enabled },
+                    vwap: { enabled: !indicators.vwap.enabled },
                   })
                 }
-                className={`h-5 w-9 rounded-full transition-colors ${
-                  indicators.ema.enabled ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
-                }`}
-              >
-                <span
-                  className={`block h-4 w-4 translate-x-0.5 rounded-full bg-white transition-transform ${
-                    indicators.ema.enabled ? 'translate-x-4' : 'translate-x-0.5'
-                  }`}
-                />
-              </button>
-            </div>
-            <div className="mt-2 flex items-center gap-2">
-              <label htmlFor="ema-periods-input" className="text-[11px] text-[#868993]">
-                Periods
-              </label>
-              <input
-                id="ema-periods-input"
-                type="text"
-                value={emaInput}
-                onChange={(e) => setEmaInput(e.target.value)}
-                onBlur={commitEmaPeriods}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitEmaPeriods();
-                }}
-                placeholder="20, 50, 200"
-                className="h-7 flex-1 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
               />
-              <button
-                type="button"
-                onClick={commitEmaPeriods}
-                className="h-7 rounded border border-[#2a2e39] bg-[#1e222d] px-2.5 text-xs font-medium text-[#d1d4dc] hover:text-white"
-              >
-                Apply
-              </button>
             </div>
           </div>
 
-          {/* SMA */}
-          <div className="py-3">
-            <div className="flex items-center justify-between">
+          {/* Oscillators & Volume */}
+          <div className="mt-2 border-t border-[#2a2e39] pt-3 pb-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+            Oscillators &amp; Volume
+          </div>
+
+          <div className="divide-y divide-[#1e222d]">
+            {/* VOL */}
+            <div className="flex items-center justify-between gap-2 py-2.5">
               <div>
-                <div className="text-xs font-semibold text-white">SMA</div>
-                <div className="text-[11px] text-[#787b86]">
-                  Simple Moving Average (main pane)
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                  <span className="h-2 w-2 rounded-full bg-[#089981]" aria-hidden="true" />
+                  <span>Volume</span>
                 </div>
+                <div className="text-[11px] text-[#787b86]">Volume histogram (sub-pane)</div>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-label="Toggle SMA indicator"
-                aria-checked={indicators.sma.enabled}
-                onClick={() =>
+              <ToggleSwitch
+                testId="toggle-vol"
+                label="Toggle VOL indicator"
+                checked={indicators.vol.enabled}
+                onToggle={() =>
                   onChange({
                     ...indicators,
-                    sma: { ...indicators.sma, enabled: !indicators.sma.enabled },
+                    vol: { enabled: !indicators.vol.enabled },
                   })
                 }
-                className={`h-5 w-9 rounded-full transition-colors ${
-                  indicators.sma.enabled ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
-                }`}
-              >
-                <span
-                  className={`block h-4 w-4 rounded-full bg-white transition-transform ${
-                    indicators.sma.enabled ? 'translate-x-4' : 'translate-x-0.5'
-                  }`}
+              />
+            </div>
+
+            {/* RSI */}
+            <div className="py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <span className="h-2 w-2 rounded-full bg-[#a855f7]" aria-hidden="true" />
+                    <span>RSI</span>
+                  </div>
+                  <div className="text-[11px] text-[#787b86]">
+                    Relative Strength Index ({indicators.rsi.period})
+                  </div>
+                </div>
+                <ToggleSwitch
+                  testId="toggle-rsi"
+                  label="Toggle RSI indicator"
+                  checked={indicators.rsi.enabled}
+                  onToggle={() =>
+                    onChange({
+                      ...indicators,
+                      rsi: { ...indicators.rsi, enabled: !indicators.rsi.enabled },
+                    })
+                  }
                 />
-              </button>
-            </div>
-            <div className="mt-2 flex items-center gap-2">
-              <label htmlFor="sma-periods-input" className="text-[11px] text-[#868993]">
-                Periods
-              </label>
-              <input
-                id="sma-periods-input"
-                type="text"
-                value={smaInput}
-                onChange={(e) => setSmaInput(e.target.value)}
-                onBlur={commitSmaPeriods}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitSmaPeriods();
-                }}
-                placeholder="20, 50"
-                className="h-7 flex-1 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={commitSmaPeriods}
-                className="h-7 rounded border border-[#2a2e39] bg-[#1e222d] px-2.5 text-xs font-medium text-[#d1d4dc] hover:text-white"
-              >
-                Apply
-              </button>
-            </div>
-          </div>
-
-          {/* BOLL */}
-          <div className="flex items-center justify-between py-3">
-            <div>
-              <div className="text-xs font-semibold text-white">BOLL</div>
-              <div className="text-[11px] text-[#787b86]">
-                Bollinger Bands ({indicators.boll.period}, {indicators.boll.stdDev})
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <label htmlFor="rsi-period-input" className="text-[11px] text-[#868993]">
+                  Length
+                </label>
+                <input
+                  id="rsi-period-input"
+                  type="number"
+                  min={2}
+                  max={100}
+                  value={rsiPeriodInput}
+                  onChange={(e) => setRsiPeriodInput(e.target.value)}
+                  onBlur={commitRsiParams}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitRsiParams();
+                  }}
+                  className="h-7 w-16 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={commitRsiParams}
+                  className="ml-auto h-7 rounded border border-[#2a2e39] bg-[#1e222d] px-2.5 text-xs font-medium text-[#d1d4dc] hover:text-white"
+                >
+                  Apply
+                </button>
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-label="Toggle BOLL indicator"
-              aria-checked={indicators.boll.enabled}
-              onClick={() =>
-                onChange({
-                  ...indicators,
-                  boll: { ...indicators.boll, enabled: !indicators.boll.enabled },
-                })
-              }
-              className={`h-5 w-9 rounded-full transition-colors ${
-                indicators.boll.enabled ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
-              }`}
-            >
-              <span
-                className={`block h-4 w-4 rounded-full bg-white transition-transform ${
-                  indicators.boll.enabled ? 'translate-x-4' : 'translate-x-0.5'
-                }`}
-              />
-            </button>
-          </div>
 
-          {/* VOL */}
-          <div className="flex items-center justify-between py-3">
-            <div>
-              <div className="text-xs font-semibold text-white">VOL</div>
-              <div className="text-[11px] text-[#787b86]">Volume histogram (sub-pane)</div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-label="Toggle VOL indicator"
-              aria-checked={indicators.vol.enabled}
-              onClick={() =>
-                onChange({
-                  ...indicators,
-                  vol: { enabled: !indicators.vol.enabled },
-                })
-              }
-              className={`h-5 w-9 rounded-full transition-colors ${
-                indicators.vol.enabled ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
-              }`}
-            >
-              <span
-                className={`block h-4 w-4 rounded-full bg-white transition-transform ${
-                  indicators.vol.enabled ? 'translate-x-4' : 'translate-x-0.5'
-                }`}
-              />
-            </button>
-          </div>
-
-          {/* RSI */}
-          <div className="flex items-center justify-between py-3">
-            <div>
-              <div className="text-xs font-semibold text-white">RSI</div>
-              <div className="text-[11px] text-[#787b86]">
-                Relative Strength Index ({indicators.rsi.period})
+            {/* MACD */}
+            <div className="py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <span className="h-2 w-2 rounded-full bg-[#f59e0b]" aria-hidden="true" />
+                    <span>MACD</span>
+                  </div>
+                  <div className="text-[11px] text-[#787b86]">
+                    Moving Average Convergence Divergence ({indicators.macd.fast},{' '}
+                    {indicators.macd.slow}, {indicators.macd.signal})
+                  </div>
+                </div>
+                <ToggleSwitch
+                  testId="toggle-macd"
+                  label="Toggle MACD indicator"
+                  checked={indicators.macd.enabled}
+                  onToggle={() =>
+                    onChange({
+                      ...indicators,
+                      macd: { ...indicators.macd, enabled: !indicators.macd.enabled },
+                    })
+                  }
+                />
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <input
+                  aria-label="MACD fast length"
+                  type="number"
+                  min={2}
+                  max={100}
+                  value={macdFastInput}
+                  onChange={(e) => setMacdFastInput(e.target.value)}
+                  onBlur={commitMacdParams}
+                  className="h-7 w-14 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
+                />
+                <input
+                  aria-label="MACD slow length"
+                  type="number"
+                  min={3}
+                  max={200}
+                  value={macdSlowInput}
+                  onChange={(e) => setMacdSlowInput(e.target.value)}
+                  onBlur={commitMacdParams}
+                  className="h-7 w-14 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
+                />
+                <input
+                  aria-label="MACD signal length"
+                  type="number"
+                  min={2}
+                  max={100}
+                  value={macdSignalInput}
+                  onChange={(e) => setMacdSignalInput(e.target.value)}
+                  onBlur={commitMacdParams}
+                  className="h-7 w-14 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={commitMacdParams}
+                  className="ml-auto h-7 rounded border border-[#2a2e39] bg-[#1e222d] px-2.5 text-xs font-medium text-[#d1d4dc] hover:text-white"
+                >
+                  Apply
+                </button>
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-label="Toggle RSI indicator"
-              aria-checked={indicators.rsi.enabled}
-              onClick={() =>
-                onChange({
-                  ...indicators,
-                  rsi: { ...indicators.rsi, enabled: !indicators.rsi.enabled },
-                })
-              }
-              className={`h-5 w-9 rounded-full transition-colors ${
-                indicators.rsi.enabled ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
-              }`}
-            >
-              <span
-                className={`block h-4 w-4 rounded-full bg-white transition-transform ${
-                  indicators.rsi.enabled ? 'translate-x-4' : 'translate-x-0.5'
-                }`}
-              />
-            </button>
-          </div>
-
-          {/* MACD */}
-          <div className="flex items-center justify-between py-3">
-            <div>
-              <div className="text-xs font-semibold text-white">MACD</div>
-              <div className="text-[11px] text-[#787b86]">
-                Moving Average Convergence Divergence ({indicators.macd.fast},{' '}
-                {indicators.macd.slow}, {indicators.macd.signal})
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-label="Toggle MACD indicator"
-              aria-checked={indicators.macd.enabled}
-              onClick={() =>
-                onChange({
-                  ...indicators,
-                  macd: { ...indicators.macd, enabled: !indicators.macd.enabled },
-                })
-              }
-              className={`h-5 w-9 rounded-full transition-colors ${
-                indicators.macd.enabled ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
-              }`}
-            >
-              <span
-                className={`block h-4 w-4 rounded-full bg-white transition-transform ${
-                  indicators.macd.enabled ? 'translate-x-4' : 'translate-x-0.5'
-                }`}
-              />
-            </button>
           </div>
         </div>
       </div>

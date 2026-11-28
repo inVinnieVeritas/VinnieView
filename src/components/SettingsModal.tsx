@@ -290,6 +290,32 @@ export function SettingsModal({
                   />
                 </button>
               </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-[#868993]">Chart Watermark</span>
+                <button
+                  type="button"
+                  role="switch"
+                  data-testid="toggle-watermark"
+                  aria-label="Toggle Chart Watermark"
+                  aria-checked={workspace.display.showWatermark}
+                  onClick={() =>
+                    onUpdateDisplay({
+                      ...workspace.display,
+                      showWatermark: !workspace.display.showWatermark,
+                    })
+                  }
+                  className={`h-5 w-9 rounded-full transition-colors ${
+                    workspace.display.showWatermark ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
+                  }`}
+                >
+                  <span
+                    className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                      workspace.display.showWatermark ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
             </div>
           </section>
 

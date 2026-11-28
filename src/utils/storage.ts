@@ -34,14 +34,24 @@ export const MAX_EMOJI_SYMBOL_LENGTH = 16;
 export const DEFAULT_EMOJI_FONT_SIZE = 24;
 export const DEFAULT_EMOJI_COLOR = '#ffffff';
 
+export const MAX_BRUSH_POINTS = 200;
+
 export const ALLOWED_OVERLAY_NAMES = new Set<PersistedDrawingToolId>([
   'horizontalStraightLine',
   'horizontalRayLine',
+  'verticalStraightLine',
+  'straightLine',
   'priceLine',
   'segment',
   'rayLine',
+  'infoLine',
+  'crossline',
   'parallelStraightLine',
+  'priceChannelLine',
   'fibonacciLine',
+  'rectBox',
+  'priceRange',
+  'brush',
   'simpleAnnotation',
   'emojiMarker',
 ]);
@@ -108,6 +118,7 @@ export function createDefaultIndicators(): IndicatorSettings {
     ema: { enabled: true, periods: [20, 50, 200] },
     sma: { enabled: false, periods: [20, 50] },
     boll: { enabled: false, period: 20, stdDev: 2 },
+    vwap: { enabled: false },
     vol: { enabled: true },
     rsi: { enabled: false, period: 14 },
     macd: { enabled: false, fast: 12, slow: 26, signal: 9 },
@@ -119,6 +130,7 @@ export function createDefaultDisplay(): ChartDisplaySettings {
     showGrid: true,
     candleType: 'candle_solid',
     priceScale: 'normal',
+    showWatermark: true,
   };
 }
 
@@ -205,11 +217,15 @@ export function sanitizeDrawing(raw: unknown): SerializedDrawing | null {
       ? obj.id.trim()
       : `drw_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-  if (!Array.isArray(obj.points) || obj.points.length === 0 || obj.points.length > 10) {
+  const maxPoints = name === 'brush' ? MAX_BRUSH_POINTS : 10;
+  if (!Array.isArray(obj.points) || obj.points.length === 0) {
+    return null;
+  }
+  if (name !== 'brush' && obj.points.length > maxPoints) {
     return null;
   }
 
-  const points: SerializedPoint[] = [];
+  const rawPoints: SerializedPoint[] = [];
   for (const pt of obj.points) {
     if (!pt || typeof pt !== 'object') continue;
     const p = pt as Record<string, unknown>;
@@ -224,11 +240,22 @@ export function sanitizeDrawing(raw: unknown): SerializedDrawing | null {
       cleanPt.dataIndex = Math.trunc(p.dataIndex);
     }
     if (cleanPt.timestamp !== undefined || cleanPt.value !== undefined) {
-      points.push(cleanPt);
+      rawPoints.push(cleanPt);
     }
   }
 
-  if (points.length === 0) return null;
+  if (rawPoints.length === 0) return null;
+
+  let points = rawPoints;
+  if (name === 'brush' && rawPoints.length > MAX_BRUSH_POINTS) {
+    const sampled: SerializedPoint[] = [];
+    const lastIndex = rawPoints.length - 1;
+    for (let i = 0; i < MAX_BRUSH_POINTS; i++) {
+      const idx = Math.round((i * lastIndex) / (MAX_BRUSH_POINTS - 1));
+      sampled.push(rawPoints[idx]);
+    }
+    points = sampled;
+  }
 
   const rawStyles = (obj.styles && typeof obj.styles === 'object' ? obj.styles : {}) as Record<
     string,
@@ -238,7 +265,12 @@ export function sanitizeDrawing(raw: unknown): SerializedDrawing | null {
     typeof rawStyles.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(rawStyles.color)
       ? rawStyles.color
       : DEFAULT_DRAWING_COLOR;
-  const lineStyle: LineStyleType = rawStyles.lineStyle === 'dashed' ? 'dashed' : 'solid';
+  const lineStyle: LineStyleType =
+    rawStyles.lineStyle === 'dashed'
+      ? 'dashed'
+      : rawStyles.lineStyle === 'dotted'
+        ? 'dotted'
+        : 'solid';
   const rawWidth = Number(rawStyles.lineWidth);
   const lineWidth = Number.isFinite(rawWidth) ? Math.max(1, Math.min(4, Math.round(rawWidth))) : 2;
 
@@ -300,6 +332,9 @@ export function sanitizeIndicators(raw: unknown): IndicatorSettings {
           ? Number(obj.boll.stdDev)
           : defaults.boll.stdDev,
     },
+    vwap: {
+      enabled: typeof obj.vwap?.enabled === 'boolean' ? obj.vwap.enabled : defaults.vwap.enabled,
+    },
     vol: {
       enabled: typeof obj.vol?.enabled === 'boolean' ? obj.vol.enabled : defaults.vol.enabled,
     },
@@ -342,6 +377,8 @@ export function sanitizeDisplay(raw: unknown): ChartDisplaySettings {
     showGrid: typeof obj.showGrid === 'boolean' ? obj.showGrid : defaults.showGrid,
     candleType,
     priceScale,
+    showWatermark:
+      typeof obj.showWatermark === 'boolean' ? obj.showWatermark : defaults.showWatermark,
   };
 }
 

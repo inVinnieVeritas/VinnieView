@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { extractBaseTicker, getSymbolVenueLabel } from './market';
+import { sanitizeDrawing, sanitizeWorkspace } from './storage';
+
+if (typeof globalThis.window === 'undefined') {
+  Object.defineProperty(globalThis, 'window', {
+    value: { navigator: { userAgent: 'node' } },
+    configurable: true,
+  });
+}
+
+const { calculateBollingerBands, calculateVwap } = await import('./customIndicators');
+
+test('calculateBollingerBands computes accurate SMA mid and stdDev bands', () => {
+  const closes = [10, 12, 14, 16, 18];
+  const bars = closes.map((close, idx) => ({
+    timestamp: 1_700_000_000_000 + idx * 3_600_000,
+    open: close,
+    high: close + 1,
+    low: close - 1,
+    close,
+    volume: 100,
+  }));
+
+  const result = calculateBollingerBands(bars, 3, 2);
+  assert.equal(result.length, 5);
+  assert.equal(result[0].mid, undefined);
+  assert.equal(result[1].mid, undefined);
+
+  // Window [10, 12, 14] -> mean = 12, variance = (4 + 0 + 4)/3 = 8/3
+  const expectedSigma = Math.sqrt(8 / 3);
+  assert.ok(Math.abs((result[2].mid ?? 0) - 12) < 1e-9);
+  assert.ok(Math.abs((result[2].up ?? 0) - (12 + 2 * expectedSigma)) < 1e-9);
+  assert.ok(Math.abs((result[2].dn ?? 0) - (12 - 2 * expectedSigma)) < 1e-9);
+
+  // Window [14, 16, 18] -> mean = 16
+  assert.ok(Math.abs((result[4].mid ?? 0) - 16) < 1e-9);
+  assert.ok((result[4].up ?? 0) > (result[4].mid ?? 0));
+  assert.ok((result[4].dn ?? 0) < (result[4].mid ?? 0));
+});
+
+test('calculateVwap resets per UTC day on intraday bars and runs cumulatively on daily bars', () => {
+  const day1 = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const day2 = Date.UTC(2026, 0, 2, 0, 0, 0);
+
+  const intradayBars = [
+    { timestamp: day1, open: 100, high: 103, low: 97, close: 100, volume: 10 }, // tp = 100
+    { timestamp: day1 + 3_600_000, open: 100, high: 113, low: 107, close: 110, volume: 30 }, // tp = 110 -> vwap = (1000+3300)/40 = 107.5
+    { timestamp: day2, open: 200, high: 203, low: 197, close: 200, volume: 5 }, // resets on day2 -> tp = 200
+  ];
+
+  const intraday = calculateVwap(intradayBars);
+  assert.ok(Math.abs((intraday[0].vwap ?? 0) - 100) < 1e-9);
+  assert.ok(Math.abs((intraday[1].vwap ?? 0) - 107.5) < 1e-9);
+  assert.ok(Math.abs((intraday[2].vwap ?? 0) - 200) < 1e-9);
+
+  const dailyBars = [
+    { timestamp: day1, open: 100, high: 100, low: 100, close: 100, volume: 10 },
+    { timestamp: day2, open: 200, high: 200, low: 200, close: 200, volume: 10 },
+  ];
+  const daily = calculateVwap(dailyBars);
+  assert.ok(Math.abs((daily[0].vwap ?? 0) - 100) < 1e-9);
+  assert.ok(Math.abs((daily[1].vwap ?? 0) - 150) < 1e-9);
+});
+
+test('extractBaseTicker and getSymbolVenueLabel normalize Binance, OKX, DEX, and Stocks cleanly', () => {
+  assert.equal(extractBaseTicker('BTCUSDT'), 'BTC');
+  assert.equal(extractBaseTicker('ETHUSDC'), 'ETH');
+  assert.equal(extractBaseTicker('SOLEUR'), 'SOL');
+  assert.equal(extractBaseTicker('OKX:LIT-USDT'), 'LIT');
+  assert.equal(
+    extractBaseTicker('DEX:solana:GRASS:7qbRF6YsyGuLUVs6Y1q64bdVrfe4ZcUUz1JRdoVNUJnm'),
+    'GRASS'
+  );
+  assert.equal(extractBaseTicker('AAPL', 'stock'), 'AAPL');
+  assert.equal(extractBaseTicker('IWDA.AS', 'stock'), 'IWDA');
+
+  assert.equal(getSymbolVenueLabel('BTCUSDT'), 'Binance');
+  assert.equal(getSymbolVenueLabel('OKX:LIT-USDT'), 'OKX');
+  assert.equal(
+    getSymbolVenueLabel('DEX:solana:GRASS:7qbRF6YsyGuLUVs6Y1q64bdVrfe4ZcUUz1JRdoVNUJnm'),
+    'DEX'
+  );
+  assert.equal(getSymbolVenueLabel('NVDA'), 'Yahoo');
+});
+
+test('storage sanitizer accepts new drawing overlays, VWAP, and showWatermark preference', () => {
+  for (const name of ['verticalStraightLine', 'straightLine', 'rectBox', 'priceRange']) {
+    const clean = sanitizeDrawing({
+      id: `id_${name}`,
+      name,
+      points: [
+        { timestamp: 1_700_000_000_000, value: 100 },
+        { timestamp: 1_700_003_600_000, value: 120 },
+      ],
+      styles: { color: '#2962ff', lineStyle: 'solid', lineWidth: 2 },
+      lock: false,
+    });
+    assert.ok(clean, `Expected ${name} to pass sanitizeDrawing`);
+    assert.equal(clean?.name, name);
+  }
+
+  const ws = sanitizeWorkspace({
+    indicators: {
+      vwap: { enabled: true },
+      boll: { enabled: true, period: 25, stdDev: 2.5 },
+    },
+    display: {
+      showWatermark: false,
+    },
+  });
+  assert.equal(ws.indicators.vwap.enabled, true);
+  assert.equal(ws.indicators.boll.enabled, true);
+  assert.equal(ws.indicators.boll.period, 25);
+  assert.equal(ws.indicators.boll.stdDev, 2.5);
+  assert.equal(ws.display.showWatermark, false);
+});

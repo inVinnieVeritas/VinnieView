@@ -67,7 +67,7 @@ service cloud.firestore {
     function isValidIndicatorConfig(ind) {
       return ind is map &&
         ind.keys().hasAll(['ema', 'sma', 'boll', 'vol', 'rsi', 'macd']) &&
-        ind.keys().hasOnly(['ema', 'sma', 'boll', 'vol', 'rsi', 'macd']) &&
+        ind.keys().hasOnly(['ema', 'sma', 'boll', 'vwap', 'vol', 'rsi', 'macd']) &&
         ind.ema is map &&
         ind.ema.keys().hasAll(['enabled', 'periods']) &&
         ind.ema.keys().hasOnly(['enabled', 'periods']) &&
@@ -98,6 +98,15 @@ service cloud.firestore {
         ind.boll.stdDev is number &&
         ind.boll.stdDev >= 1 &&
         ind.boll.stdDev <= 5 &&
+        (
+          !('vwap' in ind) ||
+          (
+            ind.vwap is map &&
+            ind.vwap.keys().hasAll(['enabled']) &&
+            ind.vwap.keys().hasOnly(['enabled']) &&
+            ind.vwap.enabled is bool
+          )
+        ) &&
         ind.vol is map &&
         ind.vol.keys().hasAll(['enabled']) &&
         ind.vol.keys().hasOnly(['enabled']) &&
@@ -127,14 +136,15 @@ service cloud.firestore {
     function isValidDisplaySettings(disp) {
       return disp is map &&
         disp.keys().hasAll(['showGrid', 'candleType', 'priceScale']) &&
-        disp.keys().hasOnly(['showGrid', 'candleType', 'priceScale']) &&
+        disp.keys().hasOnly(['showGrid', 'candleType', 'priceScale', 'showWatermark']) &&
         disp.showGrid is bool &&
         disp.candleType is string &&
         disp.candleType.size() <= 24 &&
         disp.candleType in ['candle_solid', 'candle_stroke', 'area'] &&
         disp.priceScale is string &&
         disp.priceScale.size() <= 16 &&
-        disp.priceScale in ['normal', 'logarithm'];
+        disp.priceScale in ['normal', 'logarithm'] &&
+        (!('showWatermark' in disp) || disp.showWatermark is bool);
     }
 
     function isValidUserWorkspace(data, userId) {
@@ -197,17 +207,25 @@ service cloud.firestore {
         item.name in [
           'horizontalStraightLine',
           'horizontalRayLine',
+          'verticalStraightLine',
+          'straightLine',
           'priceLine',
           'segment',
           'rayLine',
+          'infoLine',
+          'crossline',
           'parallelStraightLine',
+          'priceChannelLine',
           'fibonacciLine',
+          'rectBox',
+          'priceRange',
+          'brush',
           'simpleAnnotation',
           'emojiMarker'
         ] &&
         item.points is list &&
         item.points.size() >= 1 &&
-        item.points.size() <= 10 &&
+        (item.name == 'brush' ? item.points.size() <= 200 : item.points.size() <= 10) &&
         item.styles is map &&
         item.styles.keys().hasAll(['color', 'lineStyle', 'lineWidth']) &&
         item.styles.keys().hasOnly(['color', 'lineStyle', 'lineWidth']) &&
@@ -215,7 +233,8 @@ service cloud.firestore {
         item.styles.color.size() == 7 &&
         item.styles.color.matches('^#[0-9a-fA-F]{6}$') &&
         item.styles.lineStyle is string &&
-        item.styles.lineStyle in ['solid', 'dashed'] &&
+        item.styles.lineStyle.size() <= 10 &&
+        item.styles.lineStyle in ['solid', 'dashed', 'dotted'] &&
         item.styles.lineWidth is int &&
         item.styles.lineWidth >= 1 &&
         item.styles.lineWidth <= 4 &&

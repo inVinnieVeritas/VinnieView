@@ -4,9 +4,11 @@ import {
   areDrawingsEqual,
   buildWorkspaceBackup,
   createDefaultWorkspace,
+  MAX_BRUSH_POINTS,
   mergeWorkspaces,
   migrateLegacyInterval,
   migrateLegacySymbol,
+  sanitizeDrawing,
   sanitizeWorkspace,
   symbolToDocKey,
   validateWorkspaceBackup,
@@ -206,5 +208,67 @@ describe('Workspace migration, sanitization, and backup validation', () => {
     assert.equal(sanitized.activeSymbol, okxSym);
     assert.deepEqual(sanitized.watchlist, ['BTCUSDT', okxSym]);
     assert.equal(sanitized.drawingsBySymbol[okxSym]?.length, 1);
+  });
+
+  it('sanitizes rayLine, infoLine, crossline, priceChannelLine, brush, and dotted lineStyle cleanly', () => {
+    for (const tool of ['rayLine', 'infoLine', 'crossline', 'priceChannelLine'] as const) {
+      const clean = sanitizeDrawing({
+        id: `id_${tool}`,
+        name: tool,
+        points: [
+          { timestamp: 1700000000000, value: 100 },
+          { timestamp: 1700003600000, value: 105 },
+        ],
+        styles: { color: '#ffffff', lineStyle: 'dotted', lineWidth: 3 },
+        lock: false,
+      });
+      assert.ok(clean, `Expected ${tool} to sanitize`);
+      assert.equal(clean.styles.lineStyle, 'dotted');
+      assert.equal(clean.styles.lineWidth, 3);
+      assert.equal(clean.styles.color, '#ffffff');
+    }
+
+    // Brush with >200 points should be downsampled cleanly to MAX_BRUSH_POINTS preserving endpoints
+    const rawBrushPoints = Array.from({ length: 350 }, (_, i) => ({
+      timestamp: 1700000000000 + i * 60_000,
+      value: 100 + i * 0.25,
+    }));
+    const brushClean = sanitizeDrawing({
+      id: 'brush_1',
+      name: 'brush',
+      points: rawBrushPoints,
+      styles: { color: '#a855f7', lineStyle: 'dotted', lineWidth: 2 },
+      lock: false,
+    });
+    assert.ok(brushClean);
+    assert.equal(brushClean.points.length, MAX_BRUSH_POINTS);
+    assert.equal(brushClean.points[0].timestamp, rawBrushPoints[0].timestamp);
+    assert.equal(
+      brushClean.points[MAX_BRUSH_POINTS - 1].timestamp,
+      rawBrushPoints[rawBrushPoints.length - 1].timestamp
+    );
+
+    // Non-brush overlays with >10 points remain rejected
+    const oversizedSegment = sanitizeDrawing({
+      id: 'bad_seg',
+      name: 'segment',
+      points: rawBrushPoints.slice(0, 12),
+      styles: { color: '#2962ff', lineStyle: 'solid', lineWidth: 2 },
+      lock: false,
+    });
+    assert.equal(oversizedSegment, null);
+
+    // simpleAnnotation with extendData text note serializes cleanly and clamps at 200 chars
+    const noteClean = sanitizeDrawing({
+      id: 'note_1',
+      name: 'simpleAnnotation',
+      points: [{ timestamp: 1700000000000, value: 94500 }],
+      styles: { color: '#2962ff', lineStyle: 'solid', lineWidth: 2 },
+      lock: false,
+      extendData: 'Breakout retest zone ' + 'x'.repeat(250),
+    });
+    assert.ok(noteClean);
+    assert.equal(typeof noteClean.extendData, 'string');
+    assert.equal((noteClean.extendData as string).length, 200);
   });
 });

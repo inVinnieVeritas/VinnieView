@@ -37,12 +37,14 @@ import {
   formatQuantity,
   MAX_HOLDING_NOTES_LENGTH,
 } from '../utils/portfolio';
+import { AssetIcon } from './AssetIcon';
 
 interface PortfolioViewProps {
   holdings: PortfolioHolding[];
   quotes: Record<string, TickerQuote>;
   pairs: MarketPair[];
   okxPairs: MarketPair[];
+  dexPairs?: Record<string, MarketPair>;
   stockMeta: Record<string, StockSearchResult>;
   onAddHolding: (holding: Omit<PortfolioHolding, 'id'>, pairMeta?: MarketPair, stockInfo?: StockSearchResult) => void;
   onUpdateHolding: (holding: PortfolioHolding) => void;
@@ -82,6 +84,7 @@ export function PortfolioView({
   quotes,
   pairs,
   okxPairs,
+  dexPairs = {},
   stockMeta,
   onAddHolding,
   onUpdateHolding,
@@ -539,25 +542,35 @@ export function PortfolioView({
                         className="cursor-pointer transition-colors hover:bg-[#1e222d]"
                       >
                         <td className="px-4 py-3">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono text-xs font-semibold text-white">
-                              {displayLabel}
-                            </span>
-                            <span className="text-[11px] text-[#787b86]">
-                              {h.assetType === 'stock'
-                                ? stockInfo?.quoteType === 'ETF'
-                                  ? 'ETF'
-                                  : 'Stock'
-                                : chainBadge
-                                  ? `${chainBadge} DEX`
-                                  : getSymbolSourceLabel(h.symbol)}
-                            </span>
-                          </div>
-                          {(stockInfo?.name || quote?.name || h.notes) && (
-                            <div className="mt-0.5 max-w-[260px] truncate text-[11px] text-[#787b86]">
-                              {h.notes || stockInfo?.name || quote?.name}
+                          <div className="flex items-center gap-2.5">
+                            <AssetIcon
+                              symbol={h.symbol}
+                              assetType={h.assetType}
+                              logoUrl={dexPairs[h.symbol]?.logoUrl}
+                              size={24}
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-xs font-semibold text-white">
+                                  {displayLabel}
+                                </span>
+                                <span className="text-[11px] text-[#787b86]">
+                                  {h.assetType === 'stock'
+                                    ? stockInfo?.quoteType === 'ETF'
+                                      ? 'ETF'
+                                      : 'Stock'
+                                    : chainBadge
+                                      ? `${chainBadge} DEX`
+                                      : getSymbolSourceLabel(h.symbol)}
+                                </span>
+                              </div>
+                              {(stockInfo?.name || quote?.name || h.notes) && (
+                                <div className="mt-0.5 max-w-[260px] truncate text-[11px] text-[#787b86]">
+                                  {h.notes || stockInfo?.name || quote?.name}
+                                </div>
+                              )}
                             </div>
-                          )}
+                          </div>
                         </td>
 
                         <td className="px-3 py-3 text-right font-mono text-[#d1d4dc] tabular-nums">
@@ -675,22 +688,30 @@ export function PortfolioView({
                     className="rounded border border-[#2a2e39] bg-[#0b0e11]/70 p-3.5"
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-sm font-semibold text-white">
-                            {displayLabel}
-                          </span>
-                          <span className="text-[11px] text-[#787b86]">
-                            {h.assetType === 'stock'
-                              ? 'Stock'
-                              : chainBadge
-                                ? `${chainBadge} DEX`
-                                : getSymbolSourceLabel(h.symbol)}
-                          </span>
+                      <div className="flex items-center gap-2.5">
+                        <AssetIcon
+                          symbol={h.symbol}
+                          assetType={h.assetType}
+                          logoUrl={dexPairs[h.symbol]?.logoUrl}
+                          size={24}
+                        />
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-sm font-semibold text-white">
+                              {displayLabel}
+                            </span>
+                            <span className="text-[11px] text-[#787b86]">
+                              {h.assetType === 'stock'
+                                ? 'Stock'
+                                : chainBadge
+                                  ? `${chainBadge} DEX`
+                                  : getSymbolSourceLabel(h.symbol)}
+                            </span>
+                          </div>
+                          {h.notes && (
+                            <div className="mt-0.5 text-[11px] text-[#787b86]">{h.notes}</div>
+                          )}
                         </div>
-                        {h.notes && (
-                          <div className="mt-0.5 text-[11px] text-[#787b86]">{h.notes}</div>
-                        )}
                       </div>
 
                       <div className="text-right font-mono tabular-nums">
@@ -807,14 +828,22 @@ export function PortfolioView({
                   <label className="block text-xs font-medium text-[#d1d4dc]">Asset</label>
                   {pickedAsset ? (
                     <div className="mt-1.5 flex items-center justify-between rounded border border-[#2962ff]/50 bg-[#2962ff]/10 px-3 py-2">
-                      <div>
-                        <span className="font-mono text-xs font-semibold text-white">
-                          {pickedAsset.label}
-                        </span>
-                        <span className="ml-2 text-[11px] text-[#868993]">
-                          {pickedAsset.assetType === 'stock' ? 'Stock / ETF' : 'Crypto'} ·{' '}
-                          {pickedAsset.currency}
-                        </span>
+                      <div className="flex items-center gap-2">
+                        <AssetIcon
+                          symbol={pickedAsset.symbol}
+                          assetType={pickedAsset.assetType}
+                          logoUrl={pickedAsset.pairMeta?.logoUrl}
+                          size={20}
+                        />
+                        <div>
+                          <span className="font-mono text-xs font-semibold text-white">
+                            {pickedAsset.label}
+                          </span>
+                          <span className="ml-2 text-[11px] text-[#868993]">
+                            {pickedAsset.assetType === 'stock' ? 'Stock / ETF' : 'Crypto'} ·{' '}
+                            {pickedAsset.currency}
+                          </span>
+                        </div>
                       </div>
                       <button
                         type="button"
@@ -893,6 +922,7 @@ export function PortfolioView({
                                 className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-[#1e222d]"
                               >
                                 <div className="flex items-center gap-2">
+                                  <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
                                   <span className="font-mono font-semibold text-white">
                                     {pair.symbol}
                                   </span>
@@ -932,6 +962,7 @@ export function PortfolioView({
                                   className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-[#1e222d]"
                                 >
                                   <div className="flex items-center gap-2">
+                                    <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
                                     <span className="font-mono font-semibold text-white">
                                       {formatSymbolDisplay(pair.symbol)}
                                     </span>
@@ -964,13 +995,16 @@ export function PortfolioView({
                               }
                               className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-[#1e222d]"
                             >
-                              <div className="min-w-0">
-                                <span className="font-mono font-semibold text-white">
-                                  {st.symbol}
-                                </span>
-                                <span className="ml-2 truncate text-[11px] text-[#787b86]">
-                                  {st.name}
-                                </span>
+                              <div className="flex min-w-0 items-center gap-2">
+                                <AssetIcon symbol={st.symbol} assetType="stock" size={18} />
+                                <div className="min-w-0 truncate">
+                                  <span className="font-mono font-semibold text-white">
+                                    {st.symbol}
+                                  </span>
+                                  <span className="ml-2 text-[11px] text-[#787b86]">
+                                    {st.name}
+                                  </span>
+                                </div>
                               </div>
                               <span className="shrink-0 text-[10px] text-[#787b86]">
                                 {st.exchange || st.quoteType}
@@ -1009,35 +1043,43 @@ export function PortfolioView({
                                   }
                                   className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-[#1e222d]"
                                 >
-                                  <div className="min-w-0">
-                                    <div className="flex items-center gap-1.5">
-                                      <span className="font-mono font-semibold text-white">
-                                        {formatSymbolDisplay(pair.symbol)}
-                                      </span>
-                                      {pair.name && pair.name.toUpperCase() !== pair.base && (
-                                        <span className="truncate text-[10px] text-[#d1d4dc]">
-                                          {pair.name}
+                                  <div className="flex min-w-0 items-center gap-2">
+                                    <AssetIcon
+                                      symbol={pair.symbol}
+                                      assetType="crypto"
+                                      logoUrl={pair.logoUrl}
+                                      size={20}
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="font-mono font-semibold text-white">
+                                          {formatSymbolDisplay(pair.symbol)}
                                         </span>
-                                      )}
-                                      {pair.chainLabel && (
-                                        <span className="shrink-0 font-mono text-[10px] text-[#5b8cff]">
-                                          {pair.chainLabel}
-                                        </span>
-                                      )}
-                                      {pair.dexId && (
-                                        <span className="truncate text-[10px] text-[#787b86]">
-                                          {pair.dexId}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-[#787b86] tabular-nums">
-                                      {addrShort && <span>{addrShort}</span>}
-                                      {pair.liquidityUsd !== undefined && pair.liquidityUsd > 0 && (
-                                        <span>Liq ${formatVolume(pair.liquidityUsd)}</span>
-                                      )}
-                                      {pair.volume24hUsd !== undefined && pair.volume24hUsd > 0 && (
-                                        <span>Vol ${formatVolume(pair.volume24hUsd)}</span>
-                                      )}
+                                        {pair.name && pair.name.toUpperCase() !== pair.base && (
+                                          <span className="truncate text-[10px] text-[#d1d4dc]">
+                                            {pair.name}
+                                          </span>
+                                        )}
+                                        {pair.chainLabel && (
+                                          <span className="shrink-0 font-mono text-[10px] text-[#5b8cff]">
+                                            {pair.chainLabel}
+                                          </span>
+                                        )}
+                                        {pair.dexId && (
+                                          <span className="truncate text-[10px] text-[#787b86]">
+                                            {pair.dexId}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-[#787b86] tabular-nums">
+                                        {addrShort && <span>{addrShort}</span>}
+                                        {pair.liquidityUsd !== undefined && pair.liquidityUsd > 0 && (
+                                          <span>Liq ${formatVolume(pair.liquidityUsd)}</span>
+                                        )}
+                                        {pair.volume24hUsd !== undefined && pair.volume24hUsd > 0 && (
+                                          <span>Vol ${formatVolume(pair.volume24hUsd)}</span>
+                                        )}
+                                      </div>
                                     </div>
                                   </div>
                                   {pair.priceUsd !== undefined && (

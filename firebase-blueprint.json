@@ -30,11 +30,11 @@
         },
         "indicators": {
           "type": "object",
-          "description": "Active indicator toggles and periods (EMA, SMA, BOLL, VOL, RSI, MACD)."
+          "description": "Active indicator toggles and periods (EMA, SMA, BOLL, VWAP, VOL, RSI, MACD)."
         },
         "display": {
           "type": "object",
-          "description": "Chart visual display settings (showGrid, candleType, priceScale)."
+          "description": "Chart visual display settings (showGrid, candleType, priceScale, showWatermark)."
         },
         "createdAt": {
           "type": "string",
@@ -79,7 +79,7 @@
         },
         "drawings": {
           "type": "array",
-          "description": "List of serialized klinecharts overlay definitions including trendlines, fibonacciLine, simpleAnnotation, and emojiMarker with native extendData map { symbol, fontSize, color } (up to 500 items; temporary measureTool is never persisted)."
+          "description": "List of serialized klinecharts overlay definitions including trendlines, rayLine, horizontal/vertical/extended lines, infoLine, crossline, parallelStraightLine, priceChannelLine, fibonacciLine, rectBox, priceRange, brush (up to 200 sampled points), simpleAnnotation, and emojiMarker with native extendData map { symbol, fontSize, color } and solid/dashed/dotted lineStyle (up to 500 items; temporary measureTool is never persisted)."
         },
         "createdAt": {
           "type": "string",

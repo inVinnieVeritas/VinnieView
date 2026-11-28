@@ -17,6 +17,7 @@ import { okxWs } from './services/okxWs';
 import type {
   ChartDisplaySettings,
   DrawingToolId,
+  IndicatorKey,
   IndicatorSettings,
   MagnetMode,
   MarketPair,
@@ -57,6 +58,7 @@ import { IndicatorMenu } from './components/IndicatorMenu';
 import { PortfolioView } from './components/PortfolioView';
 import { SettingsModal } from './components/SettingsModal';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
+import type { ActiveBarsSummary } from './components/SymbolDetailsCard';
 import { TopBar } from './components/TopBar';
 import { WatchlistSidebar } from './components/WatchlistSidebar';
 
@@ -82,6 +84,12 @@ function VinnieViewApp() {
 
   const [activeTool, setActiveTool] = useState<DrawingToolId>('cursor');
   const [magnetMode, setMagnetMode] = useState<MagnetMode>('normal');
+  const [stayInDrawingMode, setStayInDrawingMode] = useState(false);
+  const [drawingsHidden, setDrawingsHidden] = useState(false);
+  const [hiddenIndicators, setHiddenIndicators] = useState<Partial<Record<IndicatorKey, boolean>>>(
+    {}
+  );
+  const [activeBarsSummary, setActiveBarsSummary] = useState<ActiveBarsSummary | null>(null);
   const [selectedEmoji, setSelectedEmoji] = useState<string>('🚀');
   const [hasSelectedDrawing, setHasSelectedDrawing] = useState(false);
   const [historyState, setHistoryState] = useState({ canUndo: false, canRedo: false });
@@ -549,6 +557,7 @@ function VinnieViewApp() {
       registerAssetMeta(pair, stockInfo);
       setPortfolioOpen(false);
       if (symbol === workspaceRef.current.activeSymbol) return;
+      setActiveBarsSummary(null);
       updateWorkspaceMeta((prev) => ({ ...prev, activeSymbol: symbol }));
     },
     [registerAssetMeta, updateWorkspaceMeta]
@@ -569,6 +578,48 @@ function VinnieViewApp() {
     },
     [updateWorkspaceMeta]
   );
+
+  const handleToggleIndicatorVisible = useCallback((key: IndicatorKey) => {
+    setHiddenIndicators((prev) => ({
+      ...prev,
+      [key]: !prev[key],
+    }));
+  }, []);
+
+  const handleRemoveIndicator = useCallback(
+    (key: IndicatorKey) => {
+      setHiddenIndicators((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      updateWorkspaceMeta((prev) => ({
+        ...prev,
+        indicators: {
+          ...prev.indicators,
+          [key]: { ...prev.indicators[key], enabled: false },
+        },
+      }));
+    },
+    [updateWorkspaceMeta]
+  );
+
+  const handleRemoveAllIndicators = useCallback(() => {
+    setHiddenIndicators({});
+    updateWorkspaceMeta((prev) => ({
+      ...prev,
+      indicators: {
+        ema: { ...prev.indicators.ema, enabled: false },
+        sma: { ...prev.indicators.sma, enabled: false },
+        boll: { ...prev.indicators.boll, enabled: false },
+        vwap: { ...prev.indicators.vwap, enabled: false },
+        vol: { ...prev.indicators.vol, enabled: false },
+        rsi: { ...prev.indicators.rsi, enabled: false },
+        macd: { ...prev.indicators.macd, enabled: false },
+      },
+    }));
+  }, [updateWorkspaceMeta]);
 
   const handleDisplayChange = useCallback(
     (display: ChartDisplaySettings) => {
@@ -875,6 +926,7 @@ function VinnieViewApp() {
       ind.ema.enabled,
       ind.sma.enabled,
       ind.boll.enabled,
+      ind.vwap.enabled,
       ind.vol.enabled,
       ind.rsi.enabled,
       ind.macd.enabled,
@@ -890,12 +942,15 @@ function VinnieViewApp() {
   }, [workspace.drawingsBySymbol]);
 
   const activeSymbolDrawings = workspace.drawingsBySymbol[workspace.activeSymbol] ?? [];
+  const allDrawingsLocked =
+    activeSymbolDrawings.length > 0 && activeSymbolDrawings.every((d) => d.lock);
   const anyModalOpen = symbolSearchOpen || indicatorsOpen || settingsOpen || portfolioOpen;
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#131722] text-[#d1d4dc]">
       <TopBar
         activeSymbol={workspace.activeSymbol}
+        activePairLogoUrl={activePair?.logoUrl}
         activeInterval={workspace.activeInterval}
         pricePrecision={activePricePrecision}
         liveQuote={quotes[workspace.activeSymbol]}
@@ -957,9 +1012,13 @@ function VinnieViewApp() {
           <DrawingToolbar
             activeTool={activeTool}
             magnetMode={magnetMode}
-            selectedEmoji={selectedEmoji}
+            stayInDrawingMode={stayInDrawingMode}
+            allDrawingsLocked={allDrawingsLocked}
+            drawingsHidden={drawingsHidden}
             hasSelectedDrawing={hasSelectedDrawing}
+            selectedEmoji={selectedEmoji}
             drawingCount={activeSymbolDrawings.length}
+            activeIndicatorCount={activeIndicatorCount}
             activeSymbol={workspace.activeSymbol}
             onSelectTool={setActiveTool}
             onSelectEmoji={(emoji) => {
@@ -969,8 +1028,16 @@ function VinnieViewApp() {
             onToggleMagnet={() =>
               setMagnetMode((m) => (m === 'normal' ? 'weak_magnet' : 'normal'))
             }
+            onToggleStayInDrawingMode={() => setStayInDrawingMode((v) => !v)}
+            onToggleLockAllDrawings={() => chartHandleRef.current?.toggleLockAllDrawings()}
+            onToggleHideAllDrawings={() => setDrawingsHidden((v) => !v)}
             onDeleteSelected={() => chartHandleRef.current?.deleteSelectedDrawing()}
             onClearAll={() => chartHandleRef.current?.clearAllDrawings()}
+            onClearAllIndicators={handleRemoveAllIndicators}
+            onClearDrawingsAndIndicators={() => {
+              chartHandleRef.current?.clearAllDrawings();
+              handleRemoveAllIndicators();
+            }}
           />
 
           <ChartCanvas
@@ -984,9 +1051,12 @@ function VinnieViewApp() {
               (isStockSymbol(workspace.activeSymbol) ? 0 : 4)
             }
             indicators={workspace.indicators}
+            hiddenIndicators={hiddenIndicators}
             display={workspace.display}
             activeTool={activeTool}
             magnetMode={magnetMode}
+            stayInDrawingMode={stayInDrawingMode}
+            drawingsHidden={drawingsHidden}
             selectedEmoji={selectedEmoji}
             savedDrawings={activeSymbolDrawings}
             drawingsRevision={drawingsRevision}
@@ -995,8 +1065,11 @@ function VinnieViewApp() {
             onDrawingsChange={handleDrawingsChange}
             onSelectedDrawingChange={setHasSelectedDrawing}
             onHistoryStateChange={setHistoryState}
+            onToggleIndicatorVisible={handleToggleIndicatorVisible}
+            onRemoveIndicator={handleRemoveIndicator}
             onTogglePriceScale={handleTogglePriceScale}
             onLatestBar={handleLatestBar}
+            onActiveBarsSummary={setActiveBarsSummary}
             onResolvedPrecision={handleResolvedPrecision}
           />
         </div>
@@ -1007,6 +1080,7 @@ function VinnieViewApp() {
             quotes={quotes}
             pairs={pairs}
             okxPairs={okxPairs}
+            dexPairs={dexPairs}
             stockMeta={stockMeta}
             onAddHolding={handleAddHolding}
             onUpdateHolding={handleUpdateHolding}
@@ -1023,6 +1097,8 @@ function VinnieViewApp() {
           watchlist={workspace.watchlist}
           holdings={portfolio}
           activeSymbol={workspace.activeSymbol}
+          activePricePrecision={activePricePrecision}
+          activeBarsSummary={activeBarsSummary}
           pairs={pairs}
           okxPairs={okxPairs}
           dexPairs={dexPairs}

@@ -19,12 +19,10 @@ const COLOR_SWATCHES = [
   { hex: '#f23645', label: 'Red' },
   { hex: '#f59e0b', label: 'Amber' },
   { hex: '#a855f7', label: 'Purple' },
-  { hex: '#06b6d4', label: 'Cyan' },
-  { hex: '#e2e8f0', label: 'White' },
-  { hex: '#787b86', label: 'Gray' },
+  { hex: '#ffffff', label: 'White' },
 ];
 
-const LINE_WIDTHS = [1, 2, 3, 4];
+const LINE_WIDTHS = [1, 2, 3];
 
 interface FloatingDrawingToolbarProps {
   drawing: SerializedDrawing;
@@ -135,10 +133,11 @@ export function FloatingDrawingToolbar({
 
           <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
 
-          {/* Solid / Dashed */}
+          {/* Solid / Dashed / Dotted */}
           <div className="flex items-center gap-0.5" role="group" aria-label="Line style">
             <button
               type="button"
+              data-testid="line-style-solid"
               title="Solid line"
               aria-label="Solid line style"
               aria-pressed={drawing.styles.lineStyle === 'solid'}
@@ -153,6 +152,7 @@ export function FloatingDrawingToolbar({
             </button>
             <button
               type="button"
+              data-testid="line-style-dashed"
               title="Dashed line"
               aria-label="Dashed line style"
               aria-pressed={drawing.styles.lineStyle === 'dashed'}
@@ -165,11 +165,26 @@ export function FloatingDrawingToolbar({
             >
               Dashed
             </button>
+            <button
+              type="button"
+              data-testid="line-style-dotted"
+              title="Dotted line"
+              aria-label="Dotted line style"
+              aria-pressed={drawing.styles.lineStyle === 'dotted'}
+              onClick={() => onUpdate({ lineStyle: 'dotted' })}
+              className={`flex h-6 items-center rounded px-2 text-xs font-medium transition-colors ${
+                drawing.styles.lineStyle === 'dotted'
+                  ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                  : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+              }`}
+            >
+              Dotted
+            </button>
           </div>
 
           <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
 
-          {/* Thickness */}
+          {/* Thickness (1px / 2px / 3px) */}
           <div className="flex items-center gap-0.5" role="group" aria-label="Line thickness">
             {LINE_WIDTHS.map((w) => {
               const active = drawing.styles.lineWidth === w;
@@ -177,17 +192,18 @@ export function FloatingDrawingToolbar({
                 <button
                   key={w}
                   type="button"
+                  data-testid={`line-width-${w}`}
                   title={`Line width ${w}px`}
                   aria-label={`Line width ${w} pixels`}
                   aria-pressed={active}
                   onClick={() => onUpdate({ lineWidth: w })}
-                  className={`flex h-6 w-6 items-center justify-center rounded font-mono text-xs transition-colors ${
+                  className={`flex h-6 min-w-[28px] items-center justify-center rounded px-1 font-mono text-[11px] transition-colors ${
                     active
                       ? 'bg-[#2962ff]/20 text-[#5b8cff]'
                       : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
                   }`}
                 >
-                  {w}
+                  {w}px
                 </button>
               );
             })}

@@ -47,6 +47,9 @@ export interface MarketPair {
   volume24hUsd?: number;
   priceUsd?: number;
   change24h?: number;
+  high24h?: number;
+  low24h?: number;
+  logoUrl?: string;
 }
 
 export interface StockSearchResult {
@@ -71,6 +74,7 @@ export interface TickerQuote {
   symbol: string;
   price: number;
   changePct: number;
+  change24h?: number;
   previousClose?: number;
   currency?: string;
   name?: string;
@@ -94,11 +98,19 @@ export interface PortfolioHolding {
 export type PersistedDrawingToolId =
   | 'horizontalStraightLine'
   | 'horizontalRayLine'
+  | 'verticalStraightLine'
+  | 'straightLine'
   | 'priceLine'
   | 'segment'
   | 'rayLine'
+  | 'infoLine'
+  | 'crossline'
   | 'parallelStraightLine'
+  | 'priceChannelLine'
   | 'fibonacciLine'
+  | 'rectBox'
+  | 'priceRange'
+  | 'brush'
   | 'simpleAnnotation'
   | 'emojiMarker';
 
@@ -106,7 +118,7 @@ export type DrawingToolId = 'cursor' | PersistedDrawingToolId | 'measureTool';
 
 export type MagnetMode = 'normal' | 'weak_magnet';
 
-export type LineStyleType = 'solid' | 'dashed';
+export type LineStyleType = 'solid' | 'dashed' | 'dotted';
 
 export interface EmojiMarkerExtendData {
   symbol: string;
@@ -135,6 +147,8 @@ export interface SerializedDrawing {
   extendData?: string | EmojiMarkerExtendData;
 }
 
+export type IndicatorKey = 'ema' | 'sma' | 'boll' | 'vwap' | 'vol' | 'rsi' | 'macd';
+
 export interface IndicatorSettings {
   ema: {
     enabled: boolean;
@@ -148,6 +162,9 @@ export interface IndicatorSettings {
     enabled: boolean;
     period: number;
     stdDev: number;
+  };
+  vwap: {
+    enabled: boolean;
   };
   vol: {
     enabled: boolean;
@@ -172,6 +189,7 @@ export interface ChartDisplaySettings {
   showGrid: boolean;
   candleType: CandleStyleType;
   priceScale: PriceScaleMode;
+  showWatermark: boolean;
 }
 
 export interface WorkspaceState {
