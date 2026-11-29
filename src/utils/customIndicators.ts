@@ -1,4 +1,4 @@
-import { registerIndicator, type KLineData } from 'klinecharts';
+import { registerIndicator, type IndicatorFigure, type KLineData } from 'klinecharts';
 
 export interface BollPoint {
   up?: number;
@@ -8,6 +8,131 @@ export interface BollPoint {
 
 export interface VwapPoint {
   vwap?: number;
+}
+
+export type SmaPoint = Record<string, number | undefined>;
+
+export interface RsiPoint {
+  rsi?: number;
+}
+
+/**
+ * Distinct per-period line colors for SMA (chosen to stay visually distinct from EMA's
+ * amber / blue / purple palette when both moving average overlays are enabled together).
+ */
+export const SMA_LINE_COLORS = [
+  '#38bdf8', // Sky
+  '#ec4899', // Pink
+  '#84cc16', // Lime
+  '#f97316', // Orange
+  '#14b8a6', // Teal
+  '#e879f9', // Fuchsia
+] as const;
+
+/**
+ * Computes true arithmetic Simple Moving Averages across all configured periods,
+ * matching TradingView's ta.sma(close, length) exactly.
+ */
+export function calculateSimpleMovingAverages(
+  dataList: readonly KLineData[],
+  periods: readonly number[] = [20, 50]
+): SmaPoint[] {
+  const safePeriods =
+    periods.length > 0
+      ? periods.map((p) => Math.max(1, Math.min(500, Math.round(Number.isFinite(p) ? p : 20))))
+      : [20, 50];
+
+  const result: SmaPoint[] = Array.from({ length: dataList.length }, () => ({}));
+  const rollingSums = new Array<number>(safePeriods.length).fill(0);
+
+  for (let i = 0; i < dataList.length; i++) {
+    const close = dataList[i].close;
+    const row = result[i];
+
+    for (let idx = 0; idx < safePeriods.length; idx++) {
+      const period = safePeriods[idx];
+      rollingSums[idx] += close;
+      if (i >= period) {
+        rollingSums[idx] -= dataList[i - period].close;
+      }
+      if (i >= period - 1) {
+        row[`sma${idx}`] = rollingSums[idx] / period;
+      }
+    }
+  }
+
+  return result;
+}
+
+function buildSmaFigures(params: readonly number[]): Array<IndicatorFigure<SmaPoint>> {
+  const safePeriods =
+    params.length > 0
+      ? params.map((p) => Math.max(1, Math.min(500, Math.round(Number.isFinite(p) ? p : 20))))
+      : [20, 50];
+
+  return safePeriods.map((period, idx) => {
+    const fallbackColor = SMA_LINE_COLORS[idx % SMA_LINE_COLORS.length];
+    return {
+      key: `sma${idx}`,
+      title: `SMA${period}: `,
+      type: 'line',
+      styles: ({ indicator }) => {
+        const lineStyle = indicator.styles?.lines?.[idx];
+        return {
+          color: lineStyle?.color ?? fallbackColor,
+          size: lineStyle?.size ?? 1.5,
+          style: lineStyle?.style ?? 'solid',
+        };
+      },
+    };
+  });
+}
+
+/**
+ * Computes standard Wilder's Relative Strength Index (RMA smoothing),
+ * matching TradingView's ta.rsi(close, length) exactly.
+ */
+export function calculateWilderRsi(
+  dataList: readonly KLineData[],
+  period = 14
+): RsiPoint[] {
+  const safePeriod = Math.max(2, Math.min(100, Math.round(Number.isFinite(period) ? period : 14)));
+  const result: RsiPoint[] = Array.from({ length: dataList.length }, () => ({}));
+  if (dataList.length <= safePeriod) return result;
+
+  let gainSum = 0;
+  let lossSum = 0;
+
+  for (let i = 1; i <= safePeriod; i++) {
+    const diff = dataList[i].close - dataList[i - 1].close;
+    if (diff > 0) gainSum += diff;
+    else if (diff < 0) lossSum -= diff;
+  }
+
+  let avgGain = gainSum / safePeriod;
+  let avgLoss = lossSum / safePeriod;
+
+  const computeRsiValue = (gain: number, loss: number): number => {
+    if (gain === 0 && loss === 0) return 50;
+    if (loss === 0) return 100;
+    const rs = gain / loss;
+    return 100 - 100 / (1 + rs);
+  };
+
+  result[safePeriod] = { rsi: computeRsiValue(avgGain, avgLoss) };
+
+  for (let i = safePeriod + 1; i < dataList.length; i++) {
+    const diff = dataList[i].close - dataList[i - 1].close;
+    const gain = diff > 0 ? diff : 0;
+    const loss = diff < 0 ? -diff : 0;
+
+    avgGain = (avgGain * (safePeriod - 1) + gain) / safePeriod;
+    avgLoss = (avgLoss * (safePeriod - 1) + loss) / safePeriod;
+
+    result[i] = { rsi: computeRsiValue(avgGain, avgLoss) };
+  }
+
+  return result;
 }
 
 /**
@@ -97,9 +222,10 @@ export function calculateVwap(
     }
 
     const typicalPrice = (bar.high + bar.low + bar.close) / 3;
-    const volume = typeof bar.volume === 'number' && Number.isFinite(bar.volume) && bar.volume > 0
-      ? bar.volume
-      : 0;
+    const volume =
+      typeof bar.volume === 'number' && Number.isFinite(bar.volume) && bar.volume > 0
+        ? bar.volume
+        : 0;
 
     cumPV += typicalPrice * volume;
     cumVol += volume;
@@ -115,13 +241,108 @@ export function calculateVwap(
 let indicatorsRegistered = false;
 
 /**
- * Registers TradingView-style shaded Bollinger Bands (`BOLL`) and `VWAP` in klinecharts v10.
+ * Registers custom TradingView-accurate indicators (`SMA`, `RSI`, shaded `BOLL`, `VWAP`) in klinecharts v10.
  */
 export function registerCustomIndicators(): void {
   if (indicatorsRegistered) return;
   indicatorsRegistered = true;
 
-  // 1. Shaded Bollinger Bands (overrides built-in BOLL with TradingView-style translucent cloud)
+  // 1. True Arithmetic Simple Moving Average (overrides klinecharts' weighted [12, 2] SMA)
+  registerIndicator<SmaPoint, number>({
+    name: 'SMA',
+    shortName: 'SMA',
+    series: 'price',
+    precision: 2,
+    calcParams: [20, 50],
+    figures: buildSmaFigures([20, 50]),
+    regenerateFigures: (params) => buildSmaFigures(params),
+    calc: (dataList, indicator) => calculateSimpleMovingAverages(dataList, indicator.calcParams),
+  });
+
+  // 2. TradingView-style Single-Line Wilder's RSI with 70/30 reference bands & translucent channel
+  registerIndicator<RsiPoint, number>({
+    name: 'RSI',
+    shortName: 'RSI',
+    series: 'normal',
+    precision: 2,
+    calcParams: [14],
+    minValue: 0,
+    maxValue: 100,
+    figures: [
+      {
+        key: 'rsi',
+        title: 'RSI: ',
+        type: 'line',
+        styles: () => ({
+          color: '#a855f7',
+          size: 1.75,
+          style: 'solid',
+        }),
+      },
+    ],
+    calc: (dataList, indicator) => {
+      const period = Number(indicator.calcParams[0] ?? 14);
+      return calculateWilderRsi(dataList, period);
+    },
+    draw: ({ ctx, indicator, bounding, yAxis }) => {
+      if (!indicator.visible) return false;
+
+      const y70 = yAxis.convertToPixel(70);
+      const y50 = yAxis.convertToPixel(50);
+      const y30 = yAxis.convertToPixel(30);
+
+      if (!Number.isFinite(y70) || !Number.isFinite(y50) || !Number.isFinite(y30)) {
+        return false;
+      }
+
+      const left = bounding.left;
+      const right = bounding.left + bounding.width;
+      const bandTop = Math.min(y70, y30);
+      const bandHeight = Math.abs(y30 - y70);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(bounding.left, bounding.top, bounding.width, bounding.height);
+      ctx.clip();
+
+      // Translucent purple channel between 30 and 70
+      ctx.fillStyle = 'rgba(168, 85, 247, 0.08)';
+      ctx.fillRect(left, bandTop, bounding.width, bandHeight);
+
+      // Horizontal dashed reference lines at 70 (overbought) and 30 (oversold)
+      ctx.strokeStyle = 'rgba(168, 85, 247, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+
+      const y70Crisp = Math.round(y70) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(left, y70Crisp);
+      ctx.lineTo(right, y70Crisp);
+      ctx.stroke();
+
+      const y30Crisp = Math.round(y30) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(left, y30Crisp);
+      ctx.lineTo(right, y30Crisp);
+      ctx.stroke();
+
+      // Subtle 50 midline
+      ctx.strokeStyle = 'rgba(134, 137, 147, 0.25)';
+      ctx.setLineDash([2, 4]);
+      const y50Crisp = Math.round(y50) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(left, y50Crisp);
+      ctx.lineTo(right, y50Crisp);
+      ctx.stroke();
+
+      ctx.restore();
+
+      // Return false so klinecharts draws the crisp RSI line on top of the bands
+      return false;
+    },
+  });
+
+  // 3. Shaded Bollinger Bands (overrides built-in BOLL with TradingView-style translucent cloud)
   registerIndicator<BollPoint, number>({
     name: 'BOLL',
     shortName: 'BOLL',
@@ -225,7 +446,7 @@ export function registerCustomIndicators(): void {
     },
   });
 
-  // 2. Volume Weighted Average Price (VWAP)
+  // 4. Volume Weighted Average Price (VWAP)
   registerIndicator<VwapPoint, number>({
     name: 'VWAP',
     shortName: 'VWAP',

@@ -2921,6 +2921,147 @@ async function startServer() {
     }
   });
 
+  // Cached token/asset logo fallback for newer crypto tokens missing from Elbstream (24h memory cache)
+  const ICON_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+  const ICON_MISS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+  const ICON_CACHE_MAX_ENTRIES = 1000;
+  const ICON_SYMBOL_REGEX = /^[A-Z0-9.\-^]{1,20}$/;
+  const iconCache = new Map<string, { url: string | null; cachedAt: number; ttl: number }>();
+
+  const isSafeHttpsIconUrl = (candidate: unknown): candidate is string => {
+    if (typeof candidate !== 'string') return false;
+    const trimmed = candidate.trim();
+    if (!trimmed || trimmed.length > 512) return false;
+    if (/missing[._-]/i.test(trimmed)) return false;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:') return false;
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '0.0.0.0' ||
+        host === '::1' ||
+        host.startsWith('169.254.') ||
+        host.startsWith('10.') ||
+        host.startsWith('192.168.') ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  app.get('/api/icon/:symbol', async (req, res) => {
+    const rawSym = String(req.params.symbol ?? '').trim().toUpperCase();
+    if (!ICON_SYMBOL_REGEX.test(rawSym)) {
+      res.status(400).json({ error: 'Invalid symbol parameter.' });
+      return;
+    }
+
+    const now = Date.now();
+    const cached = iconCache.get(rawSym);
+    if (cached && now - cached.cachedAt < cached.ttl) {
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.json({ symbol: rawSym, url: cached.url });
+      return;
+    }
+
+    let resolvedUrl: string | null = null;
+
+    // 1. Try GeckoTerminal token search first (strong coverage of modern DEX / meme tokens)
+    try {
+      const gtUrl = new URL(`${GECKOTERMINAL_BASE_URL}/search/pools`);
+      gtUrl.searchParams.set('query', rawSym);
+      gtUrl.searchParams.set('include', 'base_token');
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      try {
+        const response = await fetch(gtUrl.toString(), {
+          signal: controller.signal,
+          headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+        });
+        if (response.ok) {
+          const json = (await response.json()) as {
+            included?: Array<{
+              type?: string;
+              attributes?: { symbol?: string; image_url?: string | null };
+            }>;
+          };
+          if (Array.isArray(json.included)) {
+            const exact = json.included.find(
+              (item) =>
+                item.type === 'token' &&
+                item.attributes?.symbol?.trim().toUpperCase() === rawSym &&
+                isSafeHttpsIconUrl(item.attributes?.image_url)
+            );
+            if (exact && isSafeHttpsIconUrl(exact.attributes?.image_url)) {
+              resolvedUrl = exact.attributes.image_url.trim();
+            }
+          }
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      // Fall through to CoinGecko search
+    }
+
+    // 2. Fallback to CoinGecko public search API
+    if (!resolvedUrl) {
+      try {
+        const cgUrl = new URL('https://api.coingecko.com/api/v3/search');
+        cgUrl.searchParams.set('query', rawSym);
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        try {
+          const response = await fetch(cgUrl.toString(), {
+            signal: controller.signal,
+            headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+          });
+          if (response.ok) {
+            const json = (await response.json()) as {
+              coins?: Array<{ symbol?: string; large?: string; thumb?: string }>;
+            };
+            if (Array.isArray(json.coins)) {
+              const exact = json.coins.find(
+                (coin) =>
+                  coin.symbol?.trim().toUpperCase() === rawSym &&
+                  (isSafeHttpsIconUrl(coin.large) || isSafeHttpsIconUrl(coin.thumb))
+              );
+              if (exact) {
+                const candidate = isSafeHttpsIconUrl(exact.large) ? exact.large : exact.thumb;
+                if (isSafeHttpsIconUrl(candidate)) {
+                  resolvedUrl = candidate.trim();
+                }
+              }
+            }
+          }
+        } finally {
+          clearTimeout(timeout);
+        }
+      } catch {
+        // Ignore transient upstream errors and return null fallback cleanly
+      }
+    }
+
+    if (iconCache.size >= ICON_CACHE_MAX_ENTRIES) {
+      const oldestKey = iconCache.keys().next().value;
+      if (oldestKey) iconCache.delete(oldestKey);
+    }
+    iconCache.set(rawSym, {
+      url: resolvedUrl,
+      cachedAt: now,
+      ttl: resolvedUrl ? ICON_CACHE_TTL_MS : ICON_MISS_CACHE_TTL_MS,
+    });
+
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.json({ symbol: rawSym, url: resolvedUrl });
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(__dirname, 'dist');
 

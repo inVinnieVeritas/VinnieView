@@ -1,5 +1,6 @@
 import { registerOverlay, type KLineData } from 'klinecharts';
 import type { EmojiMarkerExtendData } from '../types/trading';
+import { isLightHexColor, resolveHorizontalLineLabel } from './chartChrome';
 import { formatPrice } from './market';
 import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
 
@@ -955,4 +956,223 @@ export function registerCustomOverlays(): void {
       ];
     },
   });
+
+  // 9. TradingView-style Horizontal Line with always-visible color-matched Y-axis price pill + optional inline label
+  registerOverlay({
+    name: 'horizontalStraightLine',
+    totalStep: 2,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: true,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ coordinates, bounding, overlay }) => {
+      if (coordinates.length === 0) return [];
+      const c0 = coordinates[0];
+      const { lineColor, lineSize, lineStyle, dashedValue } = resolveOverlayLineStyle(
+        overlay.styles,
+        2
+      );
+      const figures: Array<Record<string, unknown>> = [
+        {
+          type: 'line',
+          attrs: {
+            coordinates: [
+              { x: 0, y: c0.y },
+              { x: bounding.width, y: c0.y },
+            ],
+          },
+          styles: {
+            style: lineStyle,
+            dashedValue,
+            color: lineColor,
+            size: lineSize,
+          },
+        },
+      ];
+
+      const labelText = resolveHorizontalLineLabel(overlay.extendData);
+      if (labelText) {
+        const anchorX = Math.max(12, Math.min(bounding.width - 12, c0.x));
+        const alignRight = anchorX > bounding.width * 0.7;
+        figures.push({
+          type: 'text',
+          attrs: {
+            x: anchorX,
+            y: c0.y - 6,
+            text: labelText,
+            align: alignRight ? 'right' : 'left',
+            baseline: 'bottom',
+          },
+          styles: {
+            color: lineColor,
+            size: 11,
+            weight: '600',
+            family: 'Inter, system-ui, -apple-system, sans-serif',
+            backgroundColor: 'rgba(19, 23, 34, 0.82)',
+            borderColor: 'transparent',
+            borderSize: 0,
+            borderRadius: 3,
+            paddingLeft: 5,
+            paddingRight: 5,
+            paddingTop: 2,
+            paddingBottom: 2,
+          },
+        });
+      }
+
+      return figures as never;
+    },
+    createYAxisFigures: ({ chart, overlay, coordinates, bounding, yAxis }) => {
+      if (coordinates.length === 0) return [];
+      const val = overlay.points?.[0]?.value;
+      if (typeof val !== 'number' || !Number.isFinite(val)) return [];
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const { lineColor } = resolveOverlayLineStyle(overlay.styles, 2);
+      const isFromZero = yAxis?.isFromZero() ?? true;
+      const x = isFromZero ? 0 : bounding.width;
+      const align = isFromZero ? 'left' : 'right';
+
+      return [
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x,
+            y: coordinates[0].y,
+            text: formatPrice(val, precision),
+            align,
+            baseline: 'middle',
+          },
+          styles: {
+            color: isLightHexColor(lineColor) ? '#0b0e11' : '#ffffff',
+            size: 11,
+            weight: '600',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: lineColor,
+            borderColor: lineColor,
+            borderSize: 1,
+            borderRadius: 2,
+            paddingLeft: 5,
+            paddingRight: 5,
+            paddingTop: 3,
+            paddingBottom: 3,
+          },
+        },
+      ];
+    },
+  });
+
+  // 10. TradingView-style Horizontal Ray with always-visible color-matched Y-axis price pill + optional inline label
+  registerOverlay({
+    name: 'horizontalRayLine',
+    totalStep: 3,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: true,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ coordinates, bounding, overlay }) => {
+      if (coordinates.length === 0) return [];
+      const c0 = coordinates[0];
+      const extendsRight = !coordinates[1] || coordinates[0].x <= coordinates[1].x;
+      const endPoint = { x: extendsRight ? bounding.width : 0, y: c0.y };
+      const { lineColor, lineSize, lineStyle, dashedValue } = resolveOverlayLineStyle(
+        overlay.styles,
+        2
+      );
+
+      const figures: Array<Record<string, unknown>> = [
+        {
+          type: 'line',
+          attrs: {
+            coordinates: [c0, endPoint],
+          },
+          styles: {
+            style: lineStyle,
+            dashedValue,
+            color: lineColor,
+            size: lineSize,
+          },
+        },
+      ];
+
+      const labelText = resolveHorizontalLineLabel(overlay.extendData);
+      if (labelText) {
+        const labelX = extendsRight
+          ? Math.max(8, Math.min(bounding.width - 12, c0.x + 8))
+          : Math.max(12, Math.min(bounding.width - 8, c0.x - 8));
+        figures.push({
+          type: 'text',
+          attrs: {
+            x: labelX,
+            y: c0.y - 6,
+            text: labelText,
+            align: extendsRight ? 'left' : 'right',
+            baseline: 'bottom',
+          },
+          styles: {
+            color: lineColor,
+            size: 11,
+            weight: '600',
+            family: 'Inter, system-ui, -apple-system, sans-serif',
+            backgroundColor: 'rgba(19, 23, 34, 0.82)',
+            borderColor: 'transparent',
+            borderSize: 0,
+            borderRadius: 3,
+            paddingLeft: 5,
+            paddingRight: 5,
+            paddingTop: 2,
+            paddingBottom: 2,
+          },
+        });
+      }
+
+      return figures as never;
+    },
+    createYAxisFigures: ({ chart, overlay, coordinates, bounding, yAxis }) => {
+      if (coordinates.length === 0) return [];
+      const val = overlay.points?.[0]?.value;
+      if (typeof val !== 'number' || !Number.isFinite(val)) return [];
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const { lineColor } = resolveOverlayLineStyle(overlay.styles, 2);
+      const isFromZero = yAxis?.isFromZero() ?? true;
+      const x = isFromZero ? 0 : bounding.width;
+      const align = isFromZero ? 'left' : 'right';
+
+      return [
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x,
+            y: coordinates[0].y,
+            text: formatPrice(val, precision),
+            align,
+            baseline: 'middle',
+          },
+          styles: {
+            color: isLightHexColor(lineColor) ? '#0b0e11' : '#ffffff',
+            size: 11,
+            weight: '600',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: lineColor,
+            borderColor: lineColor,
+            borderSize: 1,
+            borderRadius: 2,
+            paddingLeft: 5,
+            paddingRight: 5,
+            paddingTop: 3,
+            paddingBottom: 3,
+          },
+        },
+      ];
+    },
+    performEventPressedMove: ({ points, performPoint }) => {
+      if (points[0]) points[0].value = performPoint.value;
+      if (points[1]) points[1].value = performPoint.value;
+    },
+    performEventMoveForDrawing: ({ currentStep, points, performPoint }) => {
+      if (currentStep === 2 && points[0]) {
+        points[0].value = performPoint.value;
+      }
+    },
+  });
 }
+

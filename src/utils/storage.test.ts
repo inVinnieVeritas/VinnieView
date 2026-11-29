@@ -4,11 +4,21 @@ import {
   areDrawingsEqual,
   buildWorkspaceBackup,
   createDefaultWorkspace,
+  DEFAULT_EMA_COLORS,
+  DEFAULT_SMA_COLORS,
+  getWatchlistSectionKey,
+  hasUnmergedLocalDifferences,
   MAX_BRUSH_POINTS,
   mergeWorkspaces,
   migrateLegacyInterval,
   migrateLegacySymbol,
+  nextWatchlistFlagColor,
+  resolveMovingAverageColors,
+  sanitizeCollapsedWatchlistSections,
   sanitizeDrawing,
+  sanitizeIndicatorColors,
+  sanitizeIndicators,
+  sanitizeWatchlistFlags,
   sanitizeWorkspace,
   symbolToDocKey,
   validateWorkspaceBackup,
@@ -273,4 +283,208 @@ describe('Workspace migration, sanitization, and backup validation', () => {
     assert.equal(typeof noteClean.extendData, 'string');
     assert.equal((noteClean.extendData as string).length, 200);
   });
+
+  it('sanitizes optional EMA/SMA per-period hex colors cleanly while preserving backward compatibility', () => {
+    // Existing workspaces without colors keep colors omitted and resolve to defaults
+    const legacyIndicators = sanitizeIndicators({
+      ema: { enabled: true, periods: [20, 50, 200] },
+      sma: { enabled: true, periods: [20, 50] },
+    });
+    assert.equal('colors' in legacyIndicators.ema, false);
+    assert.equal('colors' in legacyIndicators.sma, false);
+    assert.deepEqual(
+      resolveMovingAverageColors(legacyIndicators.ema.periods, legacyIndicators.ema.colors, DEFAULT_EMA_COLORS),
+      ['#f59e0b', '#2962ff', '#a855f7']
+    );
+    assert.deepEqual(
+      resolveMovingAverageColors(legacyIndicators.sma.periods, legacyIndicators.sma.colors, DEFAULT_SMA_COLORS),
+      ['#38bdf8', '#ec4899']
+    );
+
+    // Custom valid hex colors are normalized to lowercase, clamped to period count, and invalid entries stripped
+    const customIndicators = sanitizeIndicators({
+      ema: {
+        enabled: true,
+        periods: [10, 20, 50],
+        colors: ['#FF00AA', 'not-a-color', '#00FF99', '#112233', '#445566'],
+      },
+      sma: {
+        enabled: true,
+        periods: [20, 50],
+        colors: ['#AABBCC'],
+      },
+    });
+    assert.deepEqual(customIndicators.ema.colors, ['#ff00aa', '#00ff99', '#112233']);
+    assert.deepEqual(customIndicators.sma.colors, ['#aabbcc']);
+    assert.deepEqual(
+      resolveMovingAverageColors(customIndicators.sma.periods, customIndicators.sma.colors, DEFAULT_SMA_COLORS),
+      ['#aabbcc', '#ec4899']
+    );
+
+    // All-invalid colors array collapses to undefined so no empty array is sent to Firestore
+    assert.equal(sanitizeIndicatorColors(['bad', '#123', 123]), undefined);
+
+    // Backup round-trip preserves custom EMA/SMA colors
+    const ws = createDefaultWorkspace();
+    ws.indicators.ema.colors = ['#ff5500', '#00cc88', '#ffffff'];
+    ws.indicators.sma.colors = ['#eab308', '#f43f5e'];
+    const backup = buildWorkspaceBackup(ws);
+    const parsed = validateWorkspaceBackup(JSON.stringify(backup));
+    assert.equal(parsed.ok, true);
+    if (parsed.ok) {
+      assert.deepEqual(parsed.workspace.indicators.ema.colors, ['#ff5500', '#00cc88', '#ffffff']);
+      assert.deepEqual(parsed.workspace.indicators.sma.colors, ['#eab308', '#f43f5e']);
+    }
+  });
+
+  it('cycles watchlist flag colors and categorizes symbols into crypto (including DEX) and stocks sections', () => {
+    assert.equal(nextWatchlistFlagColor(null), 'red');
+    assert.equal(nextWatchlistFlagColor(undefined), 'red');
+    assert.equal(nextWatchlistFlagColor('red'), 'blue');
+    assert.equal(nextWatchlistFlagColor('blue'), 'green');
+    assert.equal(nextWatchlistFlagColor('green'), 'amber');
+    assert.equal(nextWatchlistFlagColor('amber'), null);
+
+    // Binance, OKX & on-chain DEX pools -> crypto
+    assert.equal(getWatchlistSectionKey('BTCUSDT'), 'crypto');
+    assert.equal(getWatchlistSectionKey('ETHUSDC'), 'crypto');
+    assert.equal(getWatchlistSectionKey('OKX:LIT-USDT'), 'crypto');
+    assert.equal(
+      getWatchlistSectionKey('DEX:solana:GRASS:GTJ2S27UL7yZ3TdTwpKjfNcxeEZRkRPHjpj5Fubwb8Mk'),
+      'crypto'
+    );
+    // Stocks & ETFs -> stocks
+    assert.equal(getWatchlistSectionKey('AAPL'), 'stocks');
+    assert.equal(getWatchlistSectionKey('IWDA.AS'), 'stocks');
+    assert.equal(getWatchlistSectionKey('BRK-B'), 'stocks');
+  });
+
+  it('sanitizes watchlist flags and collapsed sections cleanly while remaining backward-compatible', () => {
+    // Legacy workspace without flags or collapsed sections stays valid with undefined optional fields
+    const legacy = sanitizeWorkspace({
+      activeSymbol: 'BTCUSDT',
+      watchlist: ['BTCUSDT', 'AAPL'],
+    });
+    assert.equal(legacy.watchlistFlags, undefined);
+    assert.equal(legacy.collapsedWatchlistSections, undefined);
+
+    // Direct helper sanitization rejects invalid colors/keys and strips orphaned flags
+    const flags = sanitizeWatchlistFlags(
+      {
+        'BTC/USD': 'red',
+        AAPL: 'green',
+        INVALID: 'purple',
+        NOT_IN_LIST: 'blue',
+      },
+      ['BTCUSDT', 'AAPL']
+    );
+    assert.deepEqual(flags, { BTCUSDT: 'red', AAPL: 'green' });
+    assert.equal(sanitizeWatchlistFlags({ AAPL: 'purple' }, ['AAPL']), undefined);
+
+    // Legacy dex key is gracefully ignored while crypto and stocks are preserved
+    const collapsed = sanitizeCollapsedWatchlistSections({
+      crypto: true,
+      dex: true,
+      stocks: 'yes',
+      unknown: true,
+    });
+    assert.deepEqual(collapsed, { crypto: true });
+    assert.equal(sanitizeCollapsedWatchlistSections({ crypto: false, dex: true }), undefined);
+
+    // Absorbs inline WatchlistItem objects ({ symbol, flagColor }) into watchlist + watchlistFlags
+    const withInlineItems = sanitizeWorkspace({
+      activeSymbol: 'BTCUSDT',
+      watchlist: [
+        { symbol: 'BTCUSDT', flagColor: 'amber' },
+        { symbol: 'AAPL', flagColor: 'blue' },
+        'OKX:LIT-USDT',
+      ],
+      collapsedWatchlistSections: { stocks: true },
+    });
+    assert.deepEqual(withInlineItems.watchlist, ['BTCUSDT', 'AAPL', 'OKX:LIT-USDT']);
+    assert.deepEqual(withInlineItems.watchlistFlags, { BTCUSDT: 'amber', AAPL: 'blue' });
+    assert.deepEqual(withInlineItems.collapsedWatchlistSections, { stocks: true });
+
+    // Merge preserves cloud flags while filling in local-only entries, and uses newer updatedAt for collapsed sections
+    const cloud = createDefaultWorkspace();
+    cloud.watchlist = ['BTCUSDT', 'ETHUSDT'];
+    cloud.watchlistFlags = { BTCUSDT: 'red' };
+    cloud.collapsedWatchlistSections = { crypto: true };
+    cloud.updatedAt = 2000;
+
+    const local = createDefaultWorkspace();
+    local.watchlist = ['ETHUSDT', 'AAPL'];
+    local.watchlistFlags = { BTCUSDT: 'green', AAPL: 'blue' };
+    local.collapsedWatchlistSections = { stocks: true };
+    local.updatedAt = 1000;
+
+    const merged = mergeWorkspaces(cloud, local);
+    assert.deepEqual(merged.watchlistFlags, { BTCUSDT: 'red', AAPL: 'blue' });
+    assert.deepEqual(merged.collapsedWatchlistSections, { crypto: true });
+
+    local.updatedAt = 3000;
+    const mergedNewerLocal = mergeWorkspaces(cloud, local);
+    assert.deepEqual(mergedNewerLocal.collapsedWatchlistSections, { stocks: true });
+  });
+
+  it('suppresses local-merge banner when local data matches default seed symbols or is already synced in cloud', () => {
+    const cloud = createDefaultWorkspace();
+    cloud.watchlist = ['NVDA', 'BTCUSDT'];
+    cloud.watchlistFlags = { NVDA: 'green' };
+    cloud.drawingsBySymbol.NVDA = [
+      {
+        id: 'line_1',
+        name: 'horizontalStraightLine',
+        points: [{ timestamp: 1700000000000, value: 140 }],
+        styles: { color: '#2962ff', lineStyle: 'solid', lineWidth: 2 },
+        lock: false,
+      },
+    ];
+    const cloudPortfolio = [
+      {
+        id: 'h_nvda',
+        symbol: 'NVDA',
+        assetType: 'stock' as const,
+        quantity: 1,
+        avgBuyPrice: 120,
+        currency: 'USD',
+      },
+    ];
+
+    // 1. Fresh default seed local workspace -> suppressed automatically
+    const defaultLocal = createDefaultWorkspace();
+    assert.equal(hasUnmergedLocalDifferences(defaultLocal, cloud, [], cloudPortfolio), false);
+
+    // 2. Local offline cache identical to cloud workspace + portfolio -> suppressed automatically
+    assert.equal(
+      hasUnmergedLocalDifferences(structuredClone(cloud), cloud, [...cloudPortfolio], cloudPortfolio),
+      false
+    );
+
+    // 3. Genuine unmerged local symbol -> detected
+    const customLocal = structuredClone(cloud);
+    customLocal.watchlist.push('AAPL');
+    assert.equal(hasUnmergedLocalDifferences(customLocal, cloud, [], cloudPortfolio), true);
+
+    // 4. Genuine unmerged local portfolio holding -> detected
+    assert.equal(
+      hasUnmergedLocalDifferences(
+        defaultLocal,
+        cloud,
+        [
+          {
+            id: 'h_sol',
+            symbol: 'SOLUSDT',
+            assetType: 'crypto',
+            quantity: 10,
+            avgBuyPrice: 150,
+            currency: 'USD',
+          },
+        ],
+        cloudPortfolio
+      ),
+      true
+    );
+  });
 });
+

@@ -5,6 +5,7 @@ import {
   DEX_SYMBOL_REGEX,
   isDexSymbol,
   isOkxSymbol,
+  isStockSymbol,
   OKX_SYMBOL_REGEX,
   STOCK_SYMBOL_REGEX,
 } from './market';
@@ -20,13 +21,17 @@ import type {
   SerializedDrawing,
   SerializedPoint,
   TimeframeInterval,
+  WatchlistCollapsedSections,
+  WatchlistFlagColor,
+  WatchlistSectionKey,
   WorkspaceBackupPayload,
   WorkspaceState,
 } from '../types/trading';
-import { sanitizeHoldingsList } from './portfolio';
+import { LOCAL_PORTFOLIO_KEY, sanitizeHoldingsList } from './portfolio';
 
 export const LOCAL_STORAGE_KEY = 'vinnieview_workspace_v1';
 export const LEGACY_LOCAL_STORAGE_KEY = 'kryptodesk_workspace_v1';
+export const LOCAL_MERGE_DISMISSED_KEY = 'vinnieview_merge_dismissed';
 export const MAX_WATCHLIST_ITEMS = 200;
 export const MAX_DRAWINGS_PER_SYMBOL = 500;
 export const MAX_NOTE_LENGTH = 200;
@@ -57,6 +62,49 @@ export const ALLOWED_OVERLAY_NAMES = new Set<PersistedDrawingToolId>([
 ]);
 
 export const DEFAULT_DRAWING_COLOR = '#2962ff';
+
+export const DEFAULT_EMA_COLORS = [
+  '#f59e0b', // Amber
+  '#2962ff', // Blue
+  '#a855f7', // Purple
+  '#06b6d4', // Cyan
+  '#ec4899', // Pink
+  '#84cc16', // Lime
+] as const;
+
+export const DEFAULT_SMA_COLORS = [
+  '#38bdf8', // Sky
+  '#ec4899', // Pink
+  '#84cc16', // Lime
+  '#f97316', // Orange
+  '#14b8a6', // Teal
+  '#e879f9', // Fuchsia
+] as const;
+
+const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
+
+export const WATCHLIST_FLAG_COLORS: readonly WatchlistFlagColor[] = [
+  'red',
+  'blue',
+  'green',
+  'amber',
+] as const;
+
+const WATCHLIST_FLAG_COLOR_SET = new Set<string>(WATCHLIST_FLAG_COLORS);
+
+export function nextWatchlistFlagColor(
+  current?: WatchlistFlagColor | null
+): WatchlistFlagColor | null {
+  if (!current) return 'red';
+  const idx = WATCHLIST_FLAG_COLORS.indexOf(current);
+  if (idx < 0 || idx === WATCHLIST_FLAG_COLORS.length - 1) return null;
+  return WATCHLIST_FLAG_COLORS[idx + 1];
+}
+
+export function getWatchlistSectionKey(symbol: string): WatchlistSectionKey {
+  if (isStockSymbol(symbol)) return 'stocks';
+  return 'crypto';
+}
 
 const LEGACY_INTERVAL_MAP: Record<string, TimeframeInterval> = {
   '1': '1m',
@@ -187,6 +235,36 @@ export function sanitizePeriods(periods: unknown, fallback: number[]): number[] 
   return unique.length > 0 ? unique : [...fallback];
 }
 
+export function sanitizeIndicatorColors(
+  colors: unknown,
+  maxLength = 6
+): string[] | undefined {
+  if (!Array.isArray(colors)) return undefined;
+  const limit = Math.max(1, Math.min(6, Math.trunc(maxLength)));
+  const cleaned: string[] = [];
+  for (const entry of colors) {
+    if (typeof entry === 'string' && HEX_COLOR_REGEX.test(entry)) {
+      cleaned.push(entry.toLowerCase());
+      if (cleaned.length >= limit) break;
+    }
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+export function resolveMovingAverageColors(
+  periods: readonly number[],
+  customColors: readonly string[] | undefined,
+  defaults: readonly string[]
+): string[] {
+  return periods.map((_, idx) => {
+    const candidate = customColors?.[idx];
+    if (typeof candidate === 'string' && HEX_COLOR_REGEX.test(candidate)) {
+      return candidate.toLowerCase();
+    }
+    return defaults[idx % defaults.length];
+  });
+}
+
 export function sanitizeEmojiExtendData(raw: unknown): EmojiMarkerExtendData | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -314,14 +392,21 @@ export function sanitizeIndicators(raw: unknown): IndicatorSettings {
   if (!raw || typeof raw !== 'object') return defaults;
   const obj = raw as Record<string, Record<string, unknown> | undefined>;
 
+  const emaPeriods = sanitizePeriods(obj.ema?.periods, defaults.ema.periods);
+  const emaColors = sanitizeIndicatorColors(obj.ema?.colors, emaPeriods.length);
+  const smaPeriods = sanitizePeriods(obj.sma?.periods, defaults.sma.periods);
+  const smaColors = sanitizeIndicatorColors(obj.sma?.colors, smaPeriods.length);
+
   return {
     ema: {
       enabled: typeof obj.ema?.enabled === 'boolean' ? obj.ema.enabled : defaults.ema.enabled,
-      periods: sanitizePeriods(obj.ema?.periods, defaults.ema.periods),
+      periods: emaPeriods,
+      ...(emaColors ? { colors: emaColors } : {}),
     },
     sma: {
       enabled: typeof obj.sma?.enabled === 'boolean' ? obj.sma.enabled : defaults.sma.enabled,
-      periods: sanitizePeriods(obj.sma?.periods, defaults.sma.periods),
+      periods: smaPeriods,
+      ...(smaColors ? { colors: smaColors } : {}),
     },
     boll: {
       enabled: typeof obj.boll?.enabled === 'boolean' ? obj.boll.enabled : defaults.boll.enabled,
@@ -389,7 +474,13 @@ export function sanitizeWatchlist(raw: unknown): string[] {
   const seen = new Set<string>();
   const cleaned: string[] = [];
   for (const item of raw) {
-    const migrated = migrateLegacySymbol(item);
+    const rawSym =
+      typeof item === 'string'
+        ? item
+        : item && typeof item === 'object' && 'symbol' in item
+          ? (item as { symbol?: unknown }).symbol
+          : null;
+    const migrated = migrateLegacySymbol(rawSym);
     if (!migrated) continue;
     if (seen.has(migrated)) continue;
     seen.add(migrated);
@@ -397,6 +488,44 @@ export function sanitizeWatchlist(raw: unknown): string[] {
     if (cleaned.length >= MAX_WATCHLIST_ITEMS) break;
   }
   return cleaned;
+}
+
+export function sanitizeWatchlistFlags(
+  raw: unknown,
+  allowedSymbols?: readonly string[]
+): Record<string, WatchlistFlagColor> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const allowedSet = allowedSymbols ? new Set(allowedSymbols) : null;
+  const cleaned: Record<string, WatchlistFlagColor> = {};
+  let count = 0;
+
+  for (const [rawSym, rawColor] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= MAX_WATCHLIST_ITEMS) break;
+    if (typeof rawColor !== 'string' || !WATCHLIST_FLAG_COLOR_SET.has(rawColor)) continue;
+    const sym = migrateLegacySymbol(rawSym);
+    if (!sym) continue;
+    if (allowedSet && !allowedSet.has(sym)) continue;
+    cleaned[sym] = rawColor as WatchlistFlagColor;
+    count++;
+  }
+
+  return count > 0 ? cleaned : undefined;
+}
+
+export function sanitizeCollapsedWatchlistSections(
+  raw: unknown
+): WatchlistCollapsedSections | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const cleaned: WatchlistCollapsedSections = {};
+  let hasAny = false;
+  for (const key of ['crypto', 'stocks'] as const) {
+    if (typeof obj[key] === 'boolean' && obj[key]) {
+      cleaned[key] = true;
+      hasAny = true;
+    }
+  }
+  return hasAny ? cleaned : undefined;
 }
 
 export function sanitizeWorkspace(raw: unknown): WorkspaceState {
@@ -410,6 +539,29 @@ export function sanitizeWorkspace(raw: unknown): WorkspaceState {
   const watchlist = Array.isArray(obj.watchlist)
     ? sanitizeWatchlist(obj.watchlist)
     : defaults.watchlist;
+
+  // Also absorb any inline flagColor fields if a backup carried object-shaped watchlist entries
+  const inlineFlags: Record<string, unknown> = {};
+  if (Array.isArray(obj.watchlist)) {
+    for (const item of obj.watchlist) {
+      if (item && typeof item === 'object' && 'symbol' in item && 'flagColor' in item) {
+        const entry = item as { symbol?: unknown; flagColor?: unknown };
+        if (typeof entry.symbol === 'string' && typeof entry.flagColor === 'string') {
+          inlineFlags[entry.symbol] = entry.flagColor;
+        }
+      }
+    }
+  }
+  const mergedRawFlags =
+    obj.watchlistFlags && typeof obj.watchlistFlags === 'object'
+      ? { ...inlineFlags, ...(obj.watchlistFlags as Record<string, unknown>) }
+      : Object.keys(inlineFlags).length > 0
+        ? inlineFlags
+        : undefined;
+  const watchlistFlags = sanitizeWatchlistFlags(mergedRawFlags, watchlist);
+  const collapsedWatchlistSections = sanitizeCollapsedWatchlistSections(
+    obj.collapsedWatchlistSections
+  );
 
   const drawingsBySymbol: Record<string, SerializedDrawing[]> = {};
   if (obj.drawingsBySymbol && typeof obj.drawingsBySymbol === 'object') {
@@ -436,6 +588,8 @@ export function sanitizeWorkspace(raw: unknown): WorkspaceState {
     activeSymbol,
     activeInterval,
     watchlist,
+    ...(watchlistFlags ? { watchlistFlags } : {}),
+    ...(collapsedWatchlistSections ? { collapsedWatchlistSections } : {}),
     indicators: sanitizeIndicators(obj.indicators),
     display: sanitizeDisplay(obj.display),
     drawingsBySymbol,
@@ -539,10 +693,25 @@ export function mergeWorkspaces(cloud: WorkspaceState, local: WorkspaceState): W
     }
   }
 
+  const mergedFlags = sanitizeWatchlistFlags(
+    {
+      ...(local.watchlistFlags ?? {}),
+      ...(cloud.watchlistFlags ?? {}),
+    },
+    mergedWatchlist
+  );
+  const mergedCollapsed = sanitizeCollapsedWatchlistSections(
+    cloud.updatedAt >= local.updatedAt
+      ? cloud.collapsedWatchlistSections
+      : local.collapsedWatchlistSections
+  );
+
   return {
     activeSymbol: cloud.activeSymbol || local.activeSymbol,
     activeInterval: cloud.activeInterval || local.activeInterval,
     watchlist: mergedWatchlist,
+    ...(mergedFlags ? { watchlistFlags: mergedFlags } : {}),
+    ...(mergedCollapsed ? { collapsedWatchlistSections: mergedCollapsed } : {}),
     indicators: cloud.updatedAt >= local.updatedAt ? cloud.indicators : local.indicators,
     display: cloud.updatedAt >= local.updatedAt ? cloud.display : local.display,
     drawingsBySymbol: mergedDrawings,
@@ -557,8 +726,96 @@ export function hasLocalCustomizations(local: WorkspaceState): boolean {
   );
   if (totalDrawings > 0) return true;
   if (local.display.priceScale !== 'normal') return true;
+  if (local.watchlistFlags && Object.keys(local.watchlistFlags).length > 0) return true;
   if (local.watchlist.length !== DEFAULT_WATCHLIST.length) return true;
   return local.watchlist.some((sym, i) => sym !== DEFAULT_WATCHLIST[i]);
+}
+
+function isDefaultWatchlistOnly(watchlist: readonly string[]): boolean {
+  if (watchlist.length !== DEFAULT_WATCHLIST.length) return false;
+  return watchlist.every((sym, i) => sym === DEFAULT_WATCHLIST[i]);
+}
+
+/**
+ * Returns true ONLY when local storage contains genuine user-created watchlist symbols,
+ * drawings, flags, or portfolio holdings that are NOT already present in the cloud workspace
+ * and NOT just the built-in default seed symbols.
+ */
+export function hasUnmergedLocalDifferences(
+  local: WorkspaceState,
+  cloud: WorkspaceState,
+  localPortfolio: PortfolioHolding[] = [],
+  cloudPortfolio: PortfolioHolding[] = []
+): boolean {
+  // 1. Check for local drawings missing from cloud
+  for (const [sym, localList] of Object.entries(local.drawingsBySymbol)) {
+    if (localList.length === 0) continue;
+    const cloudIds = new Set((cloud.drawingsBySymbol[sym] ?? []).map((d) => d.id));
+    if (localList.some((d) => !cloudIds.has(d.id))) {
+      return true;
+    }
+  }
+
+  // 2. Check for custom local watchlist symbols missing from cloud (suppress if local is just the default seed list)
+  if (!isDefaultWatchlistOnly(local.watchlist)) {
+    const cloudWatchlistSet = new Set(cloud.watchlist);
+    if (local.watchlist.some((sym) => !cloudWatchlistSet.has(sym))) {
+      return true;
+    }
+  }
+
+  // 3. Check for local watchlist flags not already set in cloud
+  if (local.watchlistFlags) {
+    const cloudFlags = cloud.watchlistFlags ?? {};
+    for (const [sym, color] of Object.entries(local.watchlistFlags)) {
+      if (color && !cloudFlags[sym]) {
+        return true;
+      }
+    }
+  }
+
+  // 4. Check for local portfolio holdings not already present in cloud
+  if (localPortfolio.length > 0) {
+    const cloudIds = new Set(cloudPortfolio.map((h) => h.id));
+    const cloudSigs = new Set(
+      cloudPortfolio.map((h) => `${h.symbol}|${h.assetType}|${h.quantity}|${h.avgBuyPrice}`)
+    );
+    const hasNewHolding = localPortfolio.some((h) => {
+      const sig = `${h.symbol}|${h.assetType}|${h.quantity}|${h.avgBuyPrice}`;
+      return !cloudIds.has(h.id) && !cloudSigs.has(sig);
+    });
+    if (hasNewHolding) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function isLocalMergeDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(LOCAL_MERGE_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markLocalMergeDismissed(): void {
+  try {
+    window.localStorage.setItem(LOCAL_MERGE_DISMISSED_KEY, '1');
+  } catch {
+    // Ignore storage errors cleanly
+  }
+}
+
+export function clearLocalMigrationKeys(): void {
+  try {
+    window.localStorage.removeItem(LOCAL_STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_LOCAL_STORAGE_KEY);
+    window.localStorage.removeItem(LOCAL_PORTFOLIO_KEY);
+  } catch {
+    // Ignore storage errors cleanly
+  }
 }
 
 export function loadLocalWorkspace(): WorkspaceState {

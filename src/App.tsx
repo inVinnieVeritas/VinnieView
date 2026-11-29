@@ -2,19 +2,27 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, signInWithGoogle, signOutUser } from './firebase';
 import {
+  createCloudAlert,
+  deleteCloudAlert,
+  loadCloudAlerts,
   loadCloudPortfolio,
+  loadCloudPushSubscription,
   loadCloudWorkspace,
   saveCloudPortfolioHoldings,
+  saveCloudPushSubscription,
   saveCloudSymbolDrawings,
   saveCloudWorkspaceMeta,
   saveFullCloudWorkspace,
+  subscribeToAlerts,
   subscribeToPortfolioHoldings,
   subscribeToSymbolDrawings,
   subscribeToWorkspaceMeta,
+  updateCloudAlert,
 } from './services/cloudSync';
 import { binanceWs } from './services/binanceWs';
 import { okxWs } from './services/okxWs';
 import type {
+  AlertDraft,
   AssetType,
   ChartDisplaySettings,
   DrawingToolId,
@@ -22,17 +30,40 @@ import type {
   IndicatorSettings,
   MagnetMode,
   MarketPair,
+  MobileTabId,
   OhlcBar,
   PortfolioHolding,
   PortfolioTransaction,
+  PriceAlert,
+  PriceAlertCondition,
+  PushSubscriptionRecord,
   SaveStatus,
   SerializedDrawing,
   StockSearchResult,
   TickerQuote,
   TimeframeInterval,
+  WatchlistFlagColor,
+  WatchlistSectionKey,
   WorkspaceState,
 } from './types/trading';
-import { inferPricePrecision, isDexSymbol, isStockSymbol } from './utils/market';
+import {
+  evaluatePriceAlertTrigger,
+  formatAlertConditionLabel,
+  generateAlertId,
+  loadLocalAlerts,
+  MAX_ALERTS,
+  mergeAlerts,
+  resolveAlertSource,
+  saveLocalAlerts,
+} from './utils/alerts';
+import {
+  formatPrice,
+  formatSymbolDisplay,
+  inferPricePrecision,
+  isDexSymbol,
+  isStockSymbol,
+} from './utils/market';
+import { showLocalPriceAlertNotification } from './utils/pwa';
 import {
   addTransactionToHolding,
   areHoldingsEqual,
@@ -51,17 +82,23 @@ import {
 } from './utils/portfolio';
 import {
   areDrawingsEqual,
-  hasLocalCustomizations,
+  clearLocalMigrationKeys,
+  hasUnmergedLocalDifferences,
+  isLocalMergeDismissed,
   loadLocalWorkspace,
+  markLocalMergeDismissed,
   MAX_WATCHLIST_ITEMS,
   mergeWorkspaces,
   saveLocalWorkspace,
 } from './utils/storage';
+import { AlertsPanel } from './components/AlertsPanel';
 import { ChartCanvas, type ChartCanvasHandle } from './components/ChartCanvas';
 import { DrawingToolbar } from './components/DrawingToolbar';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { IndicatorMenu } from './components/IndicatorMenu';
+import { MobileBottomNav } from './components/MobileBottomNav';
 import { PortfolioView } from './components/PortfolioView';
+import { OfflineIndicator } from './components/PWAInstallButton';
 import { SettingsModal } from './components/SettingsModal';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
 import type { ActiveBarsSummary } from './components/SymbolDetailsCard';
@@ -76,7 +113,22 @@ interface PendingMergePayload {
 function VinnieViewApp() {
   const [workspace, setWorkspace] = useState<WorkspaceState>(() => loadLocalWorkspace());
   const [portfolio, setPortfolio] = useState<PortfolioHolding[]>(() => loadLocalPortfolio());
+  const [alerts, setAlerts] = useState<PriceAlert[]>(() => loadLocalAlerts());
+  const [pushSubscription, setPushSubscription] = useState<PushSubscriptionRecord | null>(null);
+  const [alertDraft, setAlertDraft] = useState<AlertDraft | null>(null);
+  const [alertsOpen, setAlertsOpen] = useState(false);
+  const [hasUnreadAlertTrigger, setHasUnreadAlertTrigger] = useState(false);
+  const [triggeredToast, setTriggeredToast] = useState<{
+    id: string;
+    symbol: string;
+    message: string;
+  } | null>(null);
   const [drawingsRevision, setDrawingsRevision] = useState(0);
+
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  const [mobileTab, setMobileTab] = useState<MobileTabId>('chart');
 
   const [pairs, setPairs] = useState<MarketPair[]>([]);
   const [okxPairs, setOkxPairs] = useState<MarketPair[]>([]);
@@ -120,10 +172,24 @@ function VinnieViewApp() {
   workspaceRef.current = workspace;
   const portfolioRef = useRef(portfolio);
   portfolioRef.current = portfolio;
+  const alertsRef = useRef(alerts);
+  alertsRef.current = alerts;
+  const prevQuotePricesRef = useRef<Record<string, number>>({});
+  const toastTimerRef = useRef<number | null>(null);
   const metaSaveTimerRef = useRef<number | null>(null);
   const portfolioSaveTimerRef = useRef<number | null>(null);
   const userRef = useRef<User | null>(null);
   userRef.current = user;
+
+  // Responsive viewport listener (< 768px mobile layout vs >= 768px desktop layout)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const handleChange = () => setIsMobileViewport(mq.matches);
+    handleChange();
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
 
   // Fetch tradable Binance + OKX spot pairs (USDT, USDC, EUR) from backend
   useEffect(() => {
@@ -164,15 +230,18 @@ function VinnieViewApp() {
     };
   }, []);
 
-  // Aggregate all symbols needing live quotes: active chart + watchlist + portfolio holdings
+  // Aggregate all symbols needing live quotes: active chart + watchlist + portfolio holdings + active alerts
   const allTrackedSymbols = useMemo(() => {
     const set = new Set<string>(workspace.watchlist);
     set.add(workspace.activeSymbol);
     for (const h of portfolio) {
       set.add(h.symbol);
     }
+    for (const a of alerts) {
+      if (a.active) set.add(a.symbol);
+    }
     return Array.from(set);
-  }, [workspace.watchlist, workspace.activeSymbol, portfolio]);
+  }, [workspace.watchlist, workspace.activeSymbol, portfolio, alerts]);
 
   useEffect(() => {
     const offBinance = binanceWs.onTicker((incomingQuote) => {
@@ -274,7 +343,7 @@ function VinnieViewApp() {
     };
   }, [stockTickerKey]);
 
-  // Persist workspace & portfolio to localStorage continuously as offline/local cache
+  // Persist workspace, portfolio & alerts to localStorage continuously as offline/local cache
   useEffect(() => {
     saveLocalWorkspace(workspace);
   }, [workspace]);
@@ -282,6 +351,89 @@ function VinnieViewApp() {
   useEffect(() => {
     saveLocalPortfolio(portfolio);
   }, [portfolio]);
+
+  useEffect(() => {
+    saveLocalAlerts(alerts);
+  }, [alerts]);
+
+  // Evaluate armed price alerts against live streaming quotes
+  useEffect(() => {
+    const currentAlerts = alertsRef.current;
+    const triggeredIds: PriceAlert[] = [];
+
+    for (const alert of currentAlerts) {
+      if (!alert.active) continue;
+      const quote = quotes[alert.symbol];
+      if (!quote || !Number.isFinite(quote.price) || quote.price <= 0) continue;
+      const prevPrice = prevQuotePricesRef.current[alert.symbol] ?? null;
+      if (evaluatePriceAlertTrigger(alert, prevPrice, quote.price)) {
+        triggeredIds.push(alert);
+      }
+    }
+
+    // Update observed price cache for cross detection
+    for (const [sym, q] of Object.entries(quotes)) {
+      if (Number.isFinite(q.price) && q.price > 0) {
+        prevQuotePricesRef.current[sym] = q.price;
+      }
+    }
+
+    if (triggeredIds.length === 0) return;
+
+    const now = Date.now();
+    const triggeredSet = new Set(triggeredIds.map((a) => a.id));
+
+    setAlerts((prev) =>
+      prev.map((a) =>
+        triggeredSet.has(a.id)
+          ? { ...a, active: false, triggeredAt: now, updatedAt: now }
+          : a
+      )
+    );
+    setHasUnreadAlertTrigger(true);
+
+    const first = triggeredIds[0];
+    const displaySym = formatSymbolDisplay(first.symbol);
+    const bodyText = `${displaySym} ${formatAlertConditionLabel(first.condition).toLowerCase()} $${formatPrice(first.targetPrice)}${first.note ? ` · ${first.note}` : ''}`;
+
+    setTriggeredToast({
+      id: first.id,
+      symbol: first.symbol,
+      message: bodyText,
+    });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setTriggeredToast(null);
+    }, 8000);
+
+    for (const item of triggeredIds) {
+      const symLabel = formatSymbolDisplay(item.symbol);
+      const notifBody = `${symLabel} ${formatAlertConditionLabel(item.condition).toLowerCase()} $${formatPrice(item.targetPrice)}${item.note ? ` — ${item.note}` : ''}`;
+      void showLocalPriceAlertNotification(`VinnieView Alert: ${symLabel}`, notifBody, item.symbol);
+
+      const currentUser = userRef.current;
+      if (currentUser) {
+        void updateCloudAlert(currentUser.uid, {
+          ...item,
+          active: false,
+          triggeredAt: now,
+          updatedAt: now,
+        }).catch((err) => {
+          console.error('Failed to sync triggered alert:', err);
+        });
+      }
+    }
+  }, [quotes]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   // Firebase Auth listener & initial Cloud Sync bootstrap
   useEffect(() => {
@@ -293,18 +445,24 @@ function VinnieViewApp() {
       if (!nextUser) {
         setCloudReadyUid(null);
         setPendingLocalMerge(null);
+        setPushSubscription(null);
         setSaveStatus('local');
         return;
       }
 
       const localSnapshot = loadLocalWorkspace();
       const localPortfolioSnapshot = loadLocalPortfolio();
+      const localAlertsSnapshot = loadLocalAlerts();
       setSaveStatus('saving');
       try {
-        const [cloud, cloudPortfolio] = await Promise.all([
+        const [cloud, cloudPortfolio, cloudAlerts, cloudPushSub] = await Promise.all([
           loadCloudWorkspace(nextUser.uid),
           loadCloudPortfolio(nextUser.uid),
+          loadCloudAlerts(nextUser.uid),
+          loadCloudPushSubscription(nextUser.uid),
         ]);
+
+        setPushSubscription(cloudPushSub);
 
         if (cloud.exists) {
           setWorkspace(cloud.workspace);
@@ -323,11 +481,28 @@ function VinnieViewApp() {
             setPortfolio([]);
           }
 
+          if (cloudAlerts.length > 0) {
+            setAlerts(cloudAlerts);
+          } else if (localAlertsSnapshot.length > 0) {
+            const merged = mergeAlerts(localAlertsSnapshot, cloudAlerts);
+            setAlerts(merged);
+            await Promise.all(
+              merged.map((a) => createCloudAlert(nextUser.uid, a, cloud.workspace))
+            );
+          } else {
+            setAlerts([]);
+          }
+
           setSaveStatus('synced');
 
           const hasMergeableLocal =
-            hasLocalCustomizations(localSnapshot) ||
-            (cloudPortfolio.exists && localPortfolioSnapshot.length > 0);
+            !isLocalMergeDismissed() &&
+            hasUnmergedLocalDifferences(
+              localSnapshot,
+              cloud.workspace,
+              localPortfolioSnapshot,
+              cloudPortfolio.holdings
+            );
           if (hasMergeableLocal) {
             setPendingLocalMerge({
               workspace: localSnapshot,
@@ -337,11 +512,17 @@ function VinnieViewApp() {
             setPendingLocalMerge(null);
           }
         } else {
-          // Brand new cloud account: seed cloud from current local workspace + portfolio seamlessly
+          // Brand new cloud account: seed cloud from current local workspace + portfolio + alerts seamlessly
           await saveFullCloudWorkspace(nextUser.uid, localSnapshot);
           if (localPortfolioSnapshot.length > 0) {
             await saveCloudPortfolioHoldings(nextUser.uid, localPortfolioSnapshot, localSnapshot);
           }
+          if (localAlertsSnapshot.length > 0) {
+            await Promise.all(
+              localAlertsSnapshot.map((a) => createCloudAlert(nextUser.uid, a, localSnapshot))
+            );
+          }
+          markLocalMergeDismissed();
           setPendingLocalMerge(null);
           setSaveStatus('synced');
         }
@@ -366,27 +547,65 @@ function VinnieViewApp() {
         setWorkspace((prev) => {
           const watchlistChanged =
             JSON.stringify(prev.watchlist) !== JSON.stringify(remoteMeta.watchlist);
+          const flagsChanged =
+            JSON.stringify(prev.watchlistFlags ?? {}) !==
+            JSON.stringify(remoteMeta.watchlistFlags ?? {});
+          const collapsedChanged =
+            JSON.stringify(prev.collapsedWatchlistSections ?? {}) !==
+            JSON.stringify(remoteMeta.collapsedWatchlistSections ?? {});
           const indicatorsChanged =
             JSON.stringify(prev.indicators) !== JSON.stringify(remoteMeta.indicators);
           const displayChanged =
             JSON.stringify(prev.display) !== JSON.stringify(remoteMeta.display);
 
-          if (!watchlistChanged && !indicatorsChanged && !displayChanged) {
+          if (
+            !watchlistChanged &&
+            !flagsChanged &&
+            !collapsedChanged &&
+            !indicatorsChanged &&
+            !displayChanged
+          ) {
             return prev;
           }
 
           return {
             ...prev,
             watchlist: remoteMeta.watchlist,
+            watchlistFlags: remoteMeta.watchlistFlags,
+            collapsedWatchlistSections: remoteMeta.collapsedWatchlistSections,
             indicators: remoteMeta.indicators,
             display: remoteMeta.display,
             updatedAt: remoteMeta.updatedAt,
           };
         });
+        if (remoteMeta.pushSubscription !== undefined) {
+          setPushSubscription(remoteMeta.pushSubscription);
+        }
         setSaveStatus('synced');
       },
       (err) => {
         console.error('Live workspace listener error:', err);
+        setSaveStatus('error');
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [user, cloudReadyUid]);
+
+  // Live cross-device Firestore listener for /users/{uid}/alerts
+  useEffect(() => {
+    if (!user || cloudReadyUid !== user.uid) return;
+
+    const unsubscribe = subscribeToAlerts(
+      user.uid,
+      (remoteAlerts) => {
+        setAlerts(remoteAlerts);
+        setSaveStatus('synced');
+      },
+      (err) => {
+        console.error('Live alerts listener error:', err);
         setSaveStatus('error');
       }
     );
@@ -562,6 +781,7 @@ function VinnieViewApp() {
     (symbol: string, pair?: MarketPair, stockInfo?: StockSearchResult) => {
       registerAssetMeta(pair, stockInfo);
       setPortfolioOpen(false);
+      setMobileTab('chart');
       if (symbol === workspaceRef.current.activeSymbol) return;
       setActiveBarsSummary(null);
       updateWorkspaceMeta((prev) => ({ ...prev, activeSymbol: symbol }));
@@ -569,13 +789,166 @@ function VinnieViewApp() {
     [registerAssetMeta, updateWorkspaceMeta]
   );
 
+  // Open symbol when user clicks a browser / service worker push notification
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; symbol?: string } | null;
+      if (data?.type === 'VINNIEVIEW_OPEN_SYMBOL' && typeof data.symbol === 'string' && data.symbol) {
+        handleSelectSymbol(data.symbol);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+  }, [handleSelectSymbol]);
+
   const handleSelectInterval = useCallback(
     (interval: TimeframeInterval) => {
       setPortfolioOpen(false);
+      setMobileTab('chart');
       if (interval === workspaceRef.current.activeInterval) return;
       updateWorkspaceMeta((prev) => ({ ...prev, activeInterval: interval }));
     },
     [updateWorkspaceMeta]
+  );
+
+  // Price Alerts CRUD + Horizontal Line trigger + Web Push subscription sync
+  const handleCreateAlert = useCallback(
+    async (input: {
+      symbol: string;
+      condition: PriceAlertCondition;
+      targetPrice: number;
+      note?: string;
+    }) => {
+      const now = Date.now();
+      const newAlert: PriceAlert = {
+        id: generateAlertId(),
+        symbol: input.symbol,
+        source: resolveAlertSource(input.symbol),
+        condition: input.condition,
+        targetPrice: input.targetPrice,
+        ...(input.note ? { note: input.note.trim().slice(0, 200) } : {}),
+        active: true,
+        triggeredAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      setAlerts((prev) => [newAlert, ...prev].slice(0, MAX_ALERTS));
+
+      const currentUser = userRef.current;
+      if (currentUser) {
+        setSaveStatus('saving');
+        try {
+          await createCloudAlert(currentUser.uid, newAlert, workspaceRef.current);
+          setSaveStatus('synced');
+        } catch (err) {
+          console.error('Failed to save cloud alert:', err);
+          setSaveStatus('error');
+        }
+      }
+    },
+    []
+  );
+
+  const handleToggleAlert = useCallback((alertId: string) => {
+    const now = Date.now();
+    let updatedItem: PriceAlert | null = null;
+    setAlerts((prev) =>
+      prev.map((a) => {
+        if (a.id !== alertId) return a;
+        updatedItem = {
+          ...a,
+          active: !a.active,
+          updatedAt: now,
+        };
+        return updatedItem;
+      })
+    );
+
+    const currentUser = userRef.current;
+    if (currentUser && updatedItem) {
+      setSaveStatus('saving');
+      void updateCloudAlert(currentUser.uid, updatedItem)
+        .then(() => setSaveStatus('synced'))
+        .catch((err) => {
+          console.error('Failed to toggle cloud alert:', err);
+          setSaveStatus('error');
+        });
+    }
+  }, []);
+
+  const handleRearmAlert = useCallback((alertId: string) => {
+    const now = Date.now();
+    let updatedItem: PriceAlert | null = null;
+    setAlerts((prev) =>
+      prev.map((a) => {
+        if (a.id !== alertId) return a;
+        updatedItem = {
+          ...a,
+          active: true,
+          triggeredAt: null,
+          updatedAt: now,
+        };
+        return updatedItem;
+      })
+    );
+
+    const currentUser = userRef.current;
+    if (currentUser && updatedItem) {
+      setSaveStatus('saving');
+      void updateCloudAlert(currentUser.uid, updatedItem)
+        .then(() => setSaveStatus('synced'))
+        .catch((err) => {
+          console.error('Failed to re-arm cloud alert:', err);
+          setSaveStatus('error');
+        });
+    }
+  }, []);
+
+  const handleDeleteAlert = useCallback((alertId: string) => {
+    setAlerts((prev) => prev.filter((a) => a.id !== alertId));
+    const currentUser = userRef.current;
+    if (currentUser) {
+      setSaveStatus('saving');
+      void deleteCloudAlert(currentUser.uid, alertId)
+        .then(() => setSaveStatus('synced'))
+        .catch((err) => {
+          console.error('Failed to delete cloud alert:', err);
+          setSaveStatus('error');
+        });
+    }
+  }, []);
+
+  const handleCreateAlertAtPrice = useCallback(
+    (symbol: string, price: number, note?: string) => {
+      setAlertDraft({ symbol, targetPrice: price, note });
+      setHasUnreadAlertTrigger(false);
+      if (isMobileViewport) {
+        setMobileTab('alerts');
+      } else {
+        setAlertsOpen(true);
+      }
+    },
+    [isMobileViewport]
+  );
+
+  const handleUpdatePushSubscription = useCallback(
+    async (sub: PushSubscriptionRecord | null) => {
+      setPushSubscription(sub);
+      const currentUser = userRef.current;
+      if (currentUser) {
+        setSaveStatus('saving');
+        try {
+          await saveCloudPushSubscription(currentUser.uid, sub, workspaceRef.current);
+          setSaveStatus('synced');
+        } catch (err) {
+          console.error('Failed to save push subscription:', err);
+          setSaveStatus('error');
+        }
+      }
+    },
+    []
   );
 
   const handleIndicatorsChange = useCallback(
@@ -659,10 +1032,59 @@ function VinnieViewApp() {
 
   const handleRemoveWatchlistSymbol = useCallback(
     (symbol: string) => {
-      updateWorkspaceMeta((prev) => ({
-        ...prev,
-        watchlist: prev.watchlist.filter((s) => s !== symbol),
-      }));
+      updateWorkspaceMeta((prev) => {
+        const nextFlags = prev.watchlistFlags ? { ...prev.watchlistFlags } : undefined;
+        if (nextFlags && symbol in nextFlags) {
+          delete nextFlags[symbol];
+        }
+        return {
+          ...prev,
+          watchlist: prev.watchlist.filter((s) => s !== symbol),
+          watchlistFlags:
+            nextFlags && Object.keys(nextFlags).length > 0 ? nextFlags : undefined,
+        };
+      });
+    },
+    [updateWorkspaceMeta]
+  );
+
+  const handleSetWatchlistFlag = useCallback(
+    (symbol: string, color: WatchlistFlagColor | null) => {
+      updateWorkspaceMeta((prev) => {
+        const nextFlags: Record<string, WatchlistFlagColor> = {
+          ...(prev.watchlistFlags ?? {}),
+        };
+        if (color) {
+          nextFlags[symbol] = color;
+        } else {
+          delete nextFlags[symbol];
+        }
+        return {
+          ...prev,
+          watchlistFlags: Object.keys(nextFlags).length > 0 ? nextFlags : undefined,
+        };
+      });
+    },
+    [updateWorkspaceMeta]
+  );
+
+  const handleToggleWatchlistSection = useCallback(
+    (section: WatchlistSectionKey) => {
+      updateWorkspaceMeta((prev) => {
+        const nextCollapsed = {
+          ...(prev.collapsedWatchlistSections ?? {}),
+        };
+        if (nextCollapsed[section]) {
+          delete nextCollapsed[section];
+        } else {
+          nextCollapsed[section] = true;
+        }
+        return {
+          ...prev,
+          collapsedWatchlistSections:
+            Object.keys(nextCollapsed).length > 0 ? nextCollapsed : undefined,
+        };
+      });
     },
     [updateWorkspaceMeta]
   );
@@ -853,12 +1275,20 @@ function VinnieViewApp() {
     }
   }, []);
 
+  const handleDismissLocalMerge = useCallback(() => {
+    clearLocalMigrationKeys();
+    markLocalMergeDismissed();
+    setPendingLocalMerge(null);
+  }, []);
+
   const handleMergeLocalToCloud = useCallback(async () => {
     const currentUser = userRef.current;
     if (!currentUser || !pendingLocalMerge) return;
 
     const mergedWs = mergeWorkspaces(workspaceRef.current, pendingLocalMerge.workspace);
     const mergedPortfolio = mergeHoldings(portfolioRef.current, pendingLocalMerge.portfolio);
+    clearLocalMigrationKeys();
+    markLocalMergeDismissed();
     setWorkspace(mergedWs);
     setPortfolio(mergedPortfolio);
     setDrawingsRevision((r) => r + 1);
@@ -989,21 +1419,26 @@ function VinnieViewApp() {
     ].filter(Boolean).length;
   }, [workspace.indicators]);
 
-  const drawingsCountBySymbol = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const [sym, list] of Object.entries(workspace.drawingsBySymbol)) {
-      counts[sym] = list.length;
-    }
-    return counts;
-  }, [workspace.drawingsBySymbol]);
+  const activeAlertsCount = useMemo(
+    () => alerts.filter((a) => a.active).length,
+    [alerts]
+  );
 
   const activeSymbolDrawings = workspace.drawingsBySymbol[workspace.activeSymbol] ?? [];
   const allDrawingsLocked =
     activeSymbolDrawings.length > 0 && activeSymbolDrawings.every((d) => d.lock);
-  const anyModalOpen = symbolSearchOpen || indicatorsOpen || settingsOpen || portfolioOpen;
+  const anyModalOpen =
+    symbolSearchOpen || indicatorsOpen || settingsOpen || portfolioOpen || alertsOpen;
+
+  const showChartWorkspace = isMobileViewport
+    ? mobileTab === 'chart'
+    : !portfolioOpen;
+  const showPortfolioView = isMobileViewport
+    ? mobileTab === 'portfolio'
+    : portfolioOpen;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#131722] text-[#d1d4dc]">
+    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#131722] text-[#d1d4dc]">
       <TopBar
         activeSymbol={workspace.activeSymbol}
         activePairLogoUrl={activePair?.logoUrl}
@@ -1015,20 +1450,67 @@ function VinnieViewApp() {
         user={user}
         watchlistOpen={watchlistOpen}
         portfolioOpen={portfolioOpen}
+        alertsOpen={alertsOpen}
+        activeAlertsCount={activeAlertsCount}
+        hasUnreadAlertTrigger={hasUnreadAlertTrigger}
         holdingsCount={portfolio.length}
         hasLocalMergePending={pendingLocalMerge !== null}
         canUndo={historyState.canUndo}
         canRedo={historyState.canRedo}
+        onBrandClick={() => {
+          setPortfolioOpen(false);
+          setAlertsOpen(false);
+          setIndicatorsOpen(false);
+          setSettingsOpen(false);
+          setSymbolSearchOpen(false);
+          setMobileTab('chart');
+        }}
         onOpenSymbolSearch={() => setSymbolSearchOpen(true)}
         onSelectInterval={handleSelectInterval}
         onToggleIndicators={() => setIndicatorsOpen((o) => !o)}
-        onTogglePortfolio={() => setPortfolioOpen((o) => !o)}
+        onTogglePortfolio={() => {
+          setAlertsOpen(false);
+          setPortfolioOpen((o) => !o);
+        }}
+        onToggleAlerts={() => {
+          setHasUnreadAlertTrigger(false);
+          setAlertsOpen((o) => !o);
+        }}
         onUndo={() => chartHandleRef.current?.undo()}
         onRedo={() => chartHandleRef.current?.redo()}
         onOpenSettings={() => setSettingsOpen(true)}
         onToggleWatchlist={() => setWatchlistOpen((o) => !o)}
         onSignIn={handleSignIn}
       />
+
+      {/* Non-intrusive PWA offline banner (hidden while online) */}
+      <OfflineIndicator />
+
+      {/* In-App Triggered Price Alert Banner */}
+      {triggeredToast && (
+        <div
+          role="status"
+          className="z-40 flex items-center justify-between gap-3 border-b border-amber-500/40 bg-[#1e1b12] px-3 py-1.5 text-xs text-amber-200"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              handleSelectSymbol(triggeredToast.symbol);
+              setTriggeredToast(null);
+            }}
+            className="truncate text-left font-medium hover:text-white"
+          >
+            Price Alert Triggered: {triggeredToast.message}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTriggeredToast(null)}
+            className="shrink-0 rounded border border-amber-500/30 px-2 py-0.5 text-[11px] text-amber-200 hover:bg-amber-500/15"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* One-click local-to-cloud merge notification banner */}
       {user && pendingLocalMerge && (
@@ -1047,7 +1529,7 @@ function VinnieViewApp() {
             </button>
             <button
               type="button"
-              onClick={() => setPendingLocalMerge(null)}
+              onClick={handleDismissLocalMerge}
               className="rounded border border-[#2a2e39] px-2.5 py-1 text-xs text-[#868993] hover:text-white"
             >
               Dismiss
@@ -1056,13 +1538,13 @@ function VinnieViewApp() {
         </div>
       )}
 
-      {/* Main Workspace Area: Charting View (kept mounted for instant toggle) OR Portfolio View + Right Sidebar */}
+      {/* Main Workspace Area: Charting View (kept mounted for instant toggle) OR Portfolio / Mobile Watchlist / Mobile Alerts + Desktop Right Sidebar */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div
           className={
-            portfolioOpen
-              ? 'hidden'
-              : 'relative flex min-h-0 flex-1 overflow-hidden'
+            showChartWorkspace
+              ? 'relative flex min-h-0 flex-1 overflow-hidden'
+              : 'hidden'
           }
         >
           <DrawingToolbar
@@ -1124,13 +1606,15 @@ function VinnieViewApp() {
             onToggleIndicatorVisible={handleToggleIndicatorVisible}
             onRemoveIndicator={handleRemoveIndicator}
             onTogglePriceScale={handleTogglePriceScale}
+            onSelectInterval={handleSelectInterval}
             onLatestBar={handleLatestBar}
             onActiveBarsSummary={setActiveBarsSummary}
             onResolvedPrecision={handleResolvedPrecision}
+            onCreateAlertAtPrice={handleCreateAlertAtPrice}
           />
         </div>
 
-        {portfolioOpen && (
+        {showPortfolioView && (
           <PortfolioView
             holdings={portfolio}
             quotes={quotes}
@@ -1144,31 +1628,126 @@ function VinnieViewApp() {
             onUpdateHolding={handleUpdateHolding}
             onDeleteHolding={handleDeleteHolding}
             onOpenChart={(sym) => handleSelectSymbol(sym)}
-            onClose={() => setPortfolioOpen(false)}
+            onClose={() => {
+              setPortfolioOpen(false);
+              setMobileTab('chart');
+            }}
           />
         )}
 
-        <WatchlistSidebar
-          isOpen={watchlistOpen}
-          watchlist={workspace.watchlist}
-          holdings={portfolio}
-          activeSymbol={workspace.activeSymbol}
-          activePricePrecision={activePricePrecision}
-          activeBarsSummary={activeBarsSummary}
-          pairs={pairs}
-          okxPairs={okxPairs}
-          dexPairs={dexPairs}
-          stockMeta={stockMeta}
-          quotes={quotes}
-          drawingsCountBySymbol={drawingsCountBySymbol}
-          onSelectSymbol={handleSelectSymbol}
-          onAddSymbol={handleAddWatchlistSymbol}
-          onRemoveSymbol={handleRemoveWatchlistSymbol}
-          onReorderSymbols={handleReorderWatchlist}
-          onOpenFullPortfolio={() => setPortfolioOpen(true)}
-          onClose={() => setWatchlistOpen(false)}
-        />
+        {/* Mobile Full-Screen Watchlist Tab */}
+        {isMobileViewport && mobileTab === 'watchlist' && (
+          <WatchlistSidebar
+            isOpen
+            mobileFullScreen
+            watchlist={workspace.watchlist}
+            watchlistFlags={workspace.watchlistFlags}
+            collapsedSections={workspace.collapsedWatchlistSections}
+            holdings={portfolio}
+            activeSymbol={workspace.activeSymbol}
+            activePricePrecision={activePricePrecision}
+            activeBarsSummary={activeBarsSummary}
+            pairs={pairs}
+            okxPairs={okxPairs}
+            dexPairs={dexPairs}
+            stockMeta={stockMeta}
+            quotes={quotes}
+            onSelectSymbol={handleSelectSymbol}
+            onAddSymbol={handleAddWatchlistSymbol}
+            onRemoveSymbol={handleRemoveWatchlistSymbol}
+            onReorderSymbols={handleReorderWatchlist}
+            onSetSymbolFlag={handleSetWatchlistFlag}
+            onToggleSectionCollapsed={handleToggleWatchlistSection}
+            onOpenFullPortfolio={() => setMobileTab('portfolio')}
+            onClose={() => setMobileTab('chart')}
+          />
+        )}
+
+        {/* Mobile Full-Screen Alerts Tab */}
+        {isMobileViewport && mobileTab === 'alerts' && (
+          <AlertsPanel
+            mode="mobile-tab"
+            open
+            alerts={alerts}
+            activeSymbol={workspace.activeSymbol}
+            watchlist={workspace.watchlist}
+            quotes={quotes}
+            draft={alertDraft}
+            onClearDraft={() => setAlertDraft(null)}
+            onCreateAlert={handleCreateAlert}
+            onToggleAlert={handleToggleAlert}
+            onRearmAlert={handleRearmAlert}
+            onDeleteAlert={handleDeleteAlert}
+            onSelectSymbol={handleSelectSymbol}
+            isSignedIn={Boolean(user)}
+            pushSubscription={pushSubscription}
+            onUpdatePushSubscription={handleUpdatePushSubscription}
+            onOpenSignIn={handleSignIn}
+          />
+        )}
+
+        {/* Desktop Single-Column Right Watchlist Sidebar (preserved >= 768px) */}
+        {!isMobileViewport && (
+          <WatchlistSidebar
+            isOpen={watchlistOpen}
+            watchlist={workspace.watchlist}
+            watchlistFlags={workspace.watchlistFlags}
+            collapsedSections={workspace.collapsedWatchlistSections}
+            holdings={portfolio}
+            activeSymbol={workspace.activeSymbol}
+            activePricePrecision={activePricePrecision}
+            activeBarsSummary={activeBarsSummary}
+            pairs={pairs}
+            okxPairs={okxPairs}
+            dexPairs={dexPairs}
+            stockMeta={stockMeta}
+            quotes={quotes}
+            onSelectSymbol={handleSelectSymbol}
+            onAddSymbol={handleAddWatchlistSymbol}
+            onRemoveSymbol={handleRemoveWatchlistSymbol}
+            onReorderSymbols={handleReorderWatchlist}
+            onSetSymbolFlag={handleSetWatchlistFlag}
+            onToggleSectionCollapsed={handleToggleWatchlistSection}
+            onOpenFullPortfolio={() => setPortfolioOpen(true)}
+            onClose={() => setWatchlistOpen(false)}
+          />
+        )}
       </div>
+
+      {/* Mobile Slim Bottom Tab Bar (< 768px) */}
+      <MobileBottomNav
+        activeTab={mobileTab}
+        onSelectTab={(tab) => {
+          if (tab === 'alerts') setHasUnreadAlertTrigger(false);
+          setMobileTab(tab);
+        }}
+        activeAlertsCount={activeAlertsCount}
+        hasUnreadTrigger={hasUnreadAlertTrigger}
+      />
+
+      {/* Desktop Right-Side Price Alerts Drawer (>= 768px) */}
+      {!isMobileViewport && (
+        <AlertsPanel
+          mode="drawer"
+          open={alertsOpen}
+          onClose={() => setAlertsOpen(false)}
+          alerts={alerts}
+          activeSymbol={workspace.activeSymbol}
+          watchlist={workspace.watchlist}
+          quotes={quotes}
+          draft={alertDraft}
+          onClearDraft={() => setAlertDraft(null)}
+          onCreateAlert={handleCreateAlert}
+          onToggleAlert={handleToggleAlert}
+          onRearmAlert={handleRearmAlert}
+          onDeleteAlert={handleDeleteAlert}
+          onSelectSymbol={handleSelectSymbol}
+          isSignedIn={Boolean(user)}
+          pushSubscription={pushSubscription}
+          onUpdatePushSubscription={handleUpdatePushSubscription}
+          onOpenSignIn={handleSignIn}
+        />
+      )}
 
       {/* Modals */}
       <SymbolSearchModal
@@ -1201,7 +1780,7 @@ function VinnieViewApp() {
         onSignIn={handleSignIn}
         onSignOut={handleSignOut}
         onMergeLocalToCloud={handleMergeLocalToCloud}
-        onDismissLocalMerge={() => setPendingLocalMerge(null)}
+        onDismissLocalMerge={handleDismissLocalMerge}
         onImportWorkspace={handleImportWorkspace}
         onUpdateDisplay={handleDisplayChange}
         onClose={() => setSettingsOpen(false)}

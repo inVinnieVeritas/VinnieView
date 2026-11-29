@@ -10,7 +10,110 @@ if (typeof globalThis.window === 'undefined') {
   });
 }
 
-const { calculateBollingerBands, calculateVwap } = await import('./customIndicators');
+const {
+  calculateBollingerBands,
+  calculateSimpleMovingAverages,
+  calculateVwap,
+  calculateWilderRsi,
+  SMA_LINE_COLORS,
+} = await import('./customIndicators');
+
+test('calculateSimpleMovingAverages computes true arithmetic mean across all periods with distinct colors', () => {
+  const closes = [10, 20, 30, 40, 50, 60];
+  const bars = closes.map((close, idx) => ({
+    timestamp: 1_700_000_000_000 + idx * 3_600_000,
+    open: close,
+    high: close,
+    low: close,
+    close,
+    volume: 100,
+  }));
+
+  const result = calculateSimpleMovingAverages(bars, [3, 5]);
+  assert.equal(result.length, 6);
+
+  // Period 3 (sma0)
+  assert.equal(result[0].sma0, undefined);
+  assert.equal(result[1].sma0, undefined);
+  assert.equal(result[2].sma0, 20); // (10+20+30)/3
+  assert.equal(result[3].sma0, 30); // (20+30+40)/3
+  assert.equal(result[4].sma0, 40); // (30+40+50)/3
+  assert.equal(result[5].sma0, 50); // (40+50+60)/3
+
+  // Period 5 (sma1)
+  assert.equal(result[3].sma1, undefined);
+  assert.equal(result[4].sma1, 30); // (10+20+30+40+50)/5
+  assert.equal(result[5].sma1, 40); // (20+30+40+50+60)/5
+
+  // Distinct line colors per period
+  assert.equal(new Set(SMA_LINE_COLORS).size, SMA_LINE_COLORS.length);
+  assert.ok(SMA_LINE_COLORS.length >= 6);
+});
+
+test('calculateWilderRsi matches TradingView Wilder RMA smoothing and handles boundaries', () => {
+  // Classic Wilder's RSI(14) test series (first 16 closes)
+  const closes = [
+    44.34, 44.09, 44.15, 43.61, 44.33, 44.83, 45.10, 45.42,
+    45.84, 46.08, 45.89, 46.03, 45.61, 46.28, 46.28, 46.00,
+  ];
+  const bars = closes.map((close, idx) => ({
+    timestamp: 1_700_000_000_000 + idx * 86_400_000,
+    open: close,
+    high: close,
+    low: close,
+    close,
+    volume: 100,
+  }));
+
+  const rsi = calculateWilderRsi(bars, 14);
+  assert.equal(rsi.length, closes.length);
+  for (let i = 0; i < 14; i++) {
+    assert.equal(rsi[i].rsi, undefined);
+  }
+  // Bar 14: initial Wilder RSI = 70.4641... -> ~70.46
+  assert.ok(Math.abs((rsi[14].rsi ?? 0) - 70.4641) < 0.01);
+  // Bar 15: Wilder RMA smoothed RSI = 66.2496... -> ~66.25
+  assert.ok(Math.abs((rsi[15].rsi ?? 0) - 66.2496) < 0.01);
+
+  // Boundary: strictly increasing -> 100
+  const upBars = [1, 2, 3, 4, 5].map((close, idx) => ({
+    timestamp: 1_700_000_000_000 + idx * 3_600_000,
+    open: close,
+    high: close,
+    low: close,
+    close,
+    volume: 10,
+  }));
+  const upRsi = calculateWilderRsi(upBars, 3);
+  assert.equal(upRsi[3].rsi, 100);
+  assert.equal(upRsi[4].rsi, 100);
+
+  // Boundary: strictly decreasing -> 0
+  const downBars = [5, 4, 3, 2, 1].map((close, idx) => ({
+    timestamp: 1_700_000_000_000 + idx * 3_600_000,
+    open: close,
+    high: close,
+    low: close,
+    close,
+    volume: 10,
+  }));
+  const downRsi = calculateWilderRsi(downBars, 3);
+  assert.equal(downRsi[3].rsi, 0);
+  assert.equal(downRsi[4].rsi, 0);
+
+  // Boundary: completely flat -> 50
+  const flatBars = [10, 10, 10, 10].map((close, idx) => ({
+    timestamp: 1_700_000_000_000 + idx * 3_600_000,
+    open: close,
+    high: close,
+    low: close,
+    close,
+    volume: 10,
+  }));
+  const flatRsi = calculateWilderRsi(flatBars, 2);
+  assert.equal(flatRsi[2].rsi, 50);
+  assert.equal(flatRsi[3].rsi, 50);
+});
 
 test('calculateBollingerBands computes accurate SMA mid and stdDev bands', () => {
   const closes = [10, 12, 14, 16, 18];

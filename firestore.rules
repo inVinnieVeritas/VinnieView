@@ -64,13 +64,46 @@ service cloud.firestore {
         (list.size() == 0 || isValidSymbolString(list[0]));
     }
 
+    function isValidWatchlistFlags(flags) {
+      return flags is map &&
+        flags.size() <= 200 &&
+        flags.values().hasOnly(['red', 'blue', 'green', 'amber']) &&
+        (flags.size() == 0 || isValidSymbolString(flags.keys()[0]));
+    }
+
+    function isValidCollapsedWatchlistSections(sections) {
+      return sections is map &&
+        sections.keys().hasOnly(['crypto', 'dex', 'stocks']) &&
+        (!('crypto' in sections) || sections.crypto is bool) &&
+        (!('dex' in sections) || sections.dex is bool) &&
+        (!('stocks' in sections) || sections.stocks is bool);
+    }
+
+    function isValidHexColor(val) {
+      return val is string &&
+        val.size() == 7 &&
+        val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidColorList(list) {
+      return list is list &&
+        list.size() >= 1 &&
+        list.size() <= 6 &&
+        isValidHexColor(list[0]) &&
+        (list.size() < 2 || isValidHexColor(list[1])) &&
+        (list.size() < 3 || isValidHexColor(list[2])) &&
+        (list.size() < 4 || isValidHexColor(list[3])) &&
+        (list.size() < 5 || isValidHexColor(list[4])) &&
+        (list.size() < 6 || isValidHexColor(list[5]));
+    }
+
     function isValidIndicatorConfig(ind) {
       return ind is map &&
         ind.keys().hasAll(['ema', 'sma', 'boll', 'vol', 'rsi', 'macd']) &&
         ind.keys().hasOnly(['ema', 'sma', 'boll', 'vwap', 'vol', 'rsi', 'macd']) &&
         ind.ema is map &&
         ind.ema.keys().hasAll(['enabled', 'periods']) &&
-        ind.ema.keys().hasOnly(['enabled', 'periods']) &&
+        ind.ema.keys().hasOnly(['enabled', 'periods', 'colors']) &&
         ind.ema.enabled is bool &&
         ind.ema.periods is list &&
         ind.ema.periods.size() >= 1 &&
@@ -78,9 +111,10 @@ service cloud.firestore {
         ind.ema.periods[0] is int &&
         ind.ema.periods[0] >= 2 &&
         ind.ema.periods[0] <= 500 &&
+        (!('colors' in ind.ema) || isValidColorList(ind.ema.colors)) &&
         ind.sma is map &&
         ind.sma.keys().hasAll(['enabled', 'periods']) &&
-        ind.sma.keys().hasOnly(['enabled', 'periods']) &&
+        ind.sma.keys().hasOnly(['enabled', 'periods', 'colors']) &&
         ind.sma.enabled is bool &&
         ind.sma.periods is list &&
         ind.sma.periods.size() >= 1 &&
@@ -88,6 +122,7 @@ service cloud.firestore {
         ind.sma.periods[0] is int &&
         ind.sma.periods[0] >= 2 &&
         ind.sma.periods[0] <= 500 &&
+        (!('colors' in ind.sma) || isValidColorList(ind.sma.colors)) &&
         ind.boll is map &&
         ind.boll.keys().hasAll(['enabled', 'period', 'stdDev']) &&
         ind.boll.keys().hasOnly(['enabled', 'period', 'stdDev']) &&
@@ -147,6 +182,23 @@ service cloud.firestore {
         (!('showWatermark' in disp) || disp.showWatermark is bool);
     }
 
+    function isValidPushSubscription(sub) {
+      return sub == null || (
+        sub is map &&
+        sub.keys().hasAll(['endpoint', 'updatedAt']) &&
+        sub.keys().hasOnly(['endpoint', 'p256dh', 'auth', 'updatedAt']) &&
+        sub.endpoint is string &&
+        sub.endpoint.size() >= 10 &&
+        sub.endpoint.size() <= 1024 &&
+        sub.endpoint.matches('^https://.*$') &&
+        (!('p256dh' in sub) || (sub.p256dh is string && sub.p256dh.size() >= 1 && sub.p256dh.size() <= 256)) &&
+        (!('auth' in sub) || (sub.auth is string && sub.auth.size() >= 1 && sub.auth.size() <= 128)) &&
+        sub.updatedAt is int &&
+        sub.updatedAt >= 0 &&
+        sub.updatedAt <= 9999999999999
+      );
+    }
+
     function isValidUserWorkspace(data, userId) {
       return data.keys().hasAll([
           'ownerId',
@@ -163,8 +215,11 @@ service cloud.firestore {
           'activeSymbol',
           'activeInterval',
           'watchlist',
+          'watchlistFlags',
+          'collapsedWatchlistSections',
           'indicators',
           'display',
+          'pushSubscription',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -174,8 +229,11 @@ service cloud.firestore {
         isValidSymbolString(data.activeSymbol) &&
         isValidInterval(data.activeInterval) &&
         isValidWatchlist(data.watchlist) &&
+        (!('watchlistFlags' in data) || isValidWatchlistFlags(data.watchlistFlags)) &&
+        (!('collapsedWatchlistSections' in data) || isValidCollapsedWatchlistSections(data.collapsedWatchlistSections)) &&
         isValidIndicatorConfig(data.indicators) &&
         isValidDisplaySettings(data.display) &&
+        (!('pushSubscription' in data) || isValidPushSubscription(data.pushSubscription)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -337,6 +395,50 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidPriceAlert(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'symbol',
+          'source',
+          'condition',
+          'targetPrice',
+          'active',
+          'triggeredAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'symbol',
+          'source',
+          'condition',
+          'targetPrice',
+          'note',
+          'active',
+          'triggeredAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        isValidSymbolString(data.symbol) &&
+        data.source is string &&
+        data.source.size() <= 10 &&
+        data.source in ['binance', 'okx', 'dex', 'yahoo'] &&
+        data.condition is string &&
+        data.condition.size() <= 10 &&
+        data.condition in ['above', 'below', 'cross'] &&
+        data.targetPrice is number &&
+        data.targetPrice > 0 &&
+        data.targetPrice <= 1000000000000 &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
+        data.active is bool &&
+        (data.triggeredAt == null || (data.triggeredAt is int && data.triggeredAt >= 0 && data.triggeredAt <= 9999999999999)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     function parentWorkspaceExists(userId) {
       return exists(/databases/$(database)/documents/users/$(userId)) &&
         get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
@@ -368,8 +470,11 @@ service cloud.firestore {
           'activeSymbol',
           'activeInterval',
           'watchlist',
+          'watchlistFlags',
+          'collapsedWatchlistSections',
           'indicators',
           'display',
+          'pushSubscription',
           'updatedAt'
         ]);
 
@@ -441,6 +546,50 @@ service cloud.firestore {
         allow delete: if isOwner(userId) &&
           isValidId(userId) &&
           docId == 'holdings' &&
+          parentWorkspaceExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/alerts/{alertId}
+      match /alerts/{alertId} {
+        allow get: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(alertId) &&
+          parentWorkspaceExists(userId);
+
+        allow list: if isOwner(userId) &&
+          isValidId(userId) &&
+          resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(alertId) &&
+          isValidPriceAlert(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentWorkspaceExistsAfter(userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(alertId) &&
+          isValidPriceAlert(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().symbol == existing().symbol &&
+          incoming().source == existing().source &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'condition',
+            'targetPrice',
+            'note',
+            'active',
+            'triggeredAt',
+            'updatedAt'
+          ]) &&
+          parentWorkspaceExistsAfter(userId);
+
+        allow delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(alertId) &&
           parentWorkspaceExists(userId);
       }
     }

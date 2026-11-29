@@ -308,7 +308,7 @@ export function DrawingToolbar({
       ref={railRef}
       aria-label="Drawing tools"
       data-testid="drawing-toolbar"
-      className="relative z-20 flex w-[42px] shrink-0 flex-col items-center border-r border-[#2a2e39] bg-[#131722] py-1.5 select-none"
+      className="relative z-20 hidden w-[42px] shrink-0 flex-col items-center border-r border-[#2a2e39] bg-[#131722] py-1.5 select-none md:flex"
     >
       {/* Top Primary Drawing Groups */}
       <div className="flex flex-col items-center gap-1">
@@ -577,6 +577,7 @@ export function DrawingToolbar({
                   title={trashLabel}
                   aria-label={trashLabel}
                   disabled={!canRemoveAnything}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
                     setOpenFlyout(null);
                     setEmojiPickerOpen(false);

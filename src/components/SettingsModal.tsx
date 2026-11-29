@@ -8,6 +8,7 @@ import type {
   WorkspaceState,
 } from '../types/trading';
 import { buildWorkspaceBackup, validateWorkspaceBackup } from '../utils/storage';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -372,6 +373,23 @@ export function SettingsModal({
               </p>
             )}
           </section>
+
+          {/* App Installation (PWA) */}
+          <section className="py-3">
+            <PWAInstallButton variant="settings" />
+          </section>
+        </div>
+
+        <div className="flex items-center justify-between border-t border-[#2a2e39] px-4 py-2 text-[11px] text-[#787b86]">
+          <span>VinnieView Terminal</span>
+          <a
+            href="https://elbstream.com/logos"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[#868993] transition-colors hover:text-[#d1d4dc] hover:underline"
+          >
+            Logos by Elbstream
+          </a>
         </div>
       </div>
     </div>

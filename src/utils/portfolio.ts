@@ -6,7 +6,14 @@ import type {
   PortfolioTransactionType,
   TickerQuote,
 } from '../types/trading';
-import { formatSymbolDisplay, getAssetType, getDefaultCurrencyForSymbol, getSymbolSourceLabel } from './market';
+import {
+  extractBaseTicker,
+  formatCurrencyAmount,
+  formatSymbolDisplay,
+  getAssetType,
+  getDefaultCurrencyForSymbol,
+  getSymbolSourceLabel,
+} from './market';
 import { migrateLegacySymbol } from './storage';
 
 export const LOCAL_PORTFOLIO_KEY = 'vinnieview_portfolio_v1';
@@ -787,6 +794,159 @@ export function formatQuantity(qty: number): string {
     return qty.toLocaleString('en-US', { maximumFractionDigits: 4 });
   }
   return qty.toLocaleString('en-US', { maximumFractionDigits: 6 });
+}
+
+/**
+ * Compact tabular badge formatter for owned Watchlist rows:
+ * - Exact integer for whole shares/coins (e.g. `1`, `25`, `1,500`)
+ * - Compact decimals for fractional tokens (e.g. `35.95`, `985.5`, `0.25`)
+ * - K/M shorthand only for very large meme/token balances (>= 100,000)
+ */
+export function formatCompactHoldingQuantity(qty: number): string {
+  if (!Number.isFinite(qty) || qty <= 0) return '';
+  const abs = Math.abs(qty);
+  if (abs >= 1_000_000_000) {
+    return `${Number((qty / 1_000_000_000).toFixed(2))}B`;
+  }
+  if (abs >= 1_000_000) {
+    return `${Number((qty / 1_000_000).toFixed(2))}M`;
+  }
+  if (abs >= 100_000) {
+    return `${Number((qty / 1_000).toFixed(1))}K`;
+  }
+  if (Math.abs(qty - Math.round(qty)) < 1e-8) {
+    return Math.round(qty).toLocaleString('en-US');
+  }
+  if (abs >= 1000) {
+    return qty.toLocaleString('en-US', { maximumFractionDigits: 1 });
+  }
+  if (abs >= 1) {
+    return qty.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  }
+  if (abs >= 0.01) {
+    return qty.toLocaleString('en-US', { maximumFractionDigits: 4 });
+  }
+  return qty.toLocaleString('en-US', { maximumFractionDigits: 6 });
+}
+
+/**
+ * Normalizes any Watchlist or Portfolio symbol (Binance, OKX, DEX pool, or Stock/ETF)
+ * to a canonical asset-type-scoped base key so cross-venue pairs match cleanly:
+ * - `BTCUSDT` / `BTC-USDT` / `BTCEUR` -> `crypto:BTC`
+ * - `OKX:LIT-USDT` / `LIT/USD` -> `crypto:LIT`
+ * - `DEX:solana:GRASS:<pool>` / `GRASS/USD` -> `crypto:GRASS`
+ * - `NVDA` -> `stock:NVDA`, `IWDA.AS` -> `stock:IWDA`
+ */
+const CRYPTO_PAIR_DELIM_REGEX = /^[A-Z0-9]{1,20}[/-](USDT|USDC|USD|EUR|BTC|ETH|BNB)$/;
+
+export function normalizePortfolioMatchKey(symbol: string, assetType?: AssetType): string {
+  const trimmed = (symbol || '').trim();
+  if (!trimmed) return '';
+  const upper = trimmed.toUpperCase();
+  const resolvedType: AssetType =
+    assetType ?? (CRYPTO_PAIR_DELIM_REGEX.test(upper) ? 'crypto' : getAssetType(trimmed));
+  const base = extractBaseTicker(trimmed, resolvedType).toUpperCase();
+  return `${resolvedType}:${base}`;
+}
+
+export interface WatchlistHoldingAggregate {
+  quantity: number;
+  usdValue: number | null;
+  baseTicker: string;
+}
+
+export interface WatchlistHoldingsLookup {
+  byExactSymbol: Map<string, WatchlistHoldingAggregate>;
+  byNormalizedKey: Map<string, WatchlistHoldingAggregate>;
+}
+
+export interface WatchlistHoldingBadgeInfo {
+  quantity: number;
+  usdValue: number | null;
+  baseTicker: string;
+  formattedQty: string;
+  tooltip: string;
+}
+
+export function buildWatchlistHoldingsLookup(
+  holdings: PortfolioHolding[],
+  quotes: Record<string, TickerQuote>,
+  fxRatesToUsd?: Record<string, number>
+): WatchlistHoldingsLookup {
+  const byExactSymbol = new Map<string, WatchlistHoldingAggregate>();
+  const byNormalizedKey = new Map<string, WatchlistHoldingAggregate>();
+
+  const accumulate = (
+    map: Map<string, WatchlistHoldingAggregate>,
+    key: string,
+    qty: number,
+    usdVal: number | null,
+    baseTicker: string
+  ) => {
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, { quantity: qty, usdValue: usdVal, baseTicker });
+      return;
+    }
+    existing.quantity += qty;
+    if (usdVal !== null) {
+      existing.usdValue = (existing.usdValue ?? 0) + usdVal;
+    }
+  };
+
+  for (const h of holdings) {
+    if (!Number.isFinite(h.quantity) || h.quantity <= ZERO_QTY_EPSILON) continue;
+    const baseTicker = extractBaseTicker(h.symbol, h.assetType).toUpperCase();
+    const val = computeHoldingValuation(h, quotes[h.symbol], fxRatesToUsd);
+    const usdVal = val.marketValueUsd ?? (val.costBasisUsd > 0 ? val.costBasisUsd : null);
+
+    accumulate(byExactSymbol, h.symbol.toUpperCase(), h.quantity, usdVal, baseTicker);
+    const normKey = normalizePortfolioMatchKey(h.symbol, h.assetType);
+    if (normKey) {
+      accumulate(byNormalizedKey, normKey, h.quantity, usdVal, baseTicker);
+    }
+  }
+
+  return { byExactSymbol, byNormalizedKey };
+}
+
+export function resolveWatchlistHoldingBadge(
+  symbol: string,
+  lookup: WatchlistHoldingsLookup,
+  livePriceUsd?: number
+): WatchlistHoldingBadgeInfo | null {
+  const assetType = getAssetType(symbol);
+  const exact = lookup.byExactSymbol.get(symbol.toUpperCase());
+  const normKey = normalizePortfolioMatchKey(symbol, assetType);
+  const normalized = normKey ? lookup.byNormalizedKey.get(normKey) : undefined;
+
+  // For crypto (Binance/OKX/DEX), prefer the unified base-symbol aggregate so BTCUSDT/BTCEUR or LIT-USDT/LIT/USD reflect the full owned position.
+  // For stocks/ETFs, prefer exact listing match first (e.g. IWDA.AS) and fall back to base match.
+  const agg = assetType === 'crypto' ? normalized ?? exact : exact ?? normalized;
+  if (!agg || agg.quantity <= ZERO_QTY_EPSILON) return null;
+
+  const formattedQty = formatCompactHoldingQuantity(agg.quantity);
+  if (!formattedQty) return null;
+
+  const resolvedUsdValue =
+    agg.usdValue !== null
+      ? agg.usdValue
+      : livePriceUsd !== undefined && Number.isFinite(livePriceUsd) && livePriceUsd > 0
+        ? agg.quantity * livePriceUsd
+        : null;
+
+  const valueText =
+    resolvedUsdValue !== null
+      ? ` (${formatCurrencyAmount(resolvedUsdValue, 'USD', 2)})`
+      : '';
+
+  return {
+    quantity: agg.quantity,
+    usdValue: resolvedUsdValue,
+    baseTicker: agg.baseTicker,
+    formattedQty,
+    tooltip: `In Portfolio: ${formatQuantity(agg.quantity)} ${agg.baseTicker}${valueText}`,
+  };
 }
 
 /**

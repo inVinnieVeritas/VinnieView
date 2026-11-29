@@ -4,6 +4,9 @@ import { MAX_NOTE_LENGTH } from '../utils/storage';
 interface TextNotePopoverProps {
   initialText: string;
   isNew: boolean;
+  title?: string;
+  placeholder?: string;
+  allowEmpty?: boolean;
   x: number;
   y: number;
   containerWidth: number;
@@ -18,6 +21,9 @@ const POPOVER_HEIGHT = 86;
 export function TextNotePopover({
   initialText,
   isNew,
+  title,
+  placeholder = 'Type chart note...',
+  allowEmpty = false,
   x,
   y,
   containerWidth,
@@ -74,17 +80,23 @@ export function TextNotePopover({
     e?.preventDefault();
     const trimmed = value.trim();
     if (!trimmed) {
+      if (allowEmpty) {
+        onSave('');
+        return;
+      }
       onCancel();
       return;
     }
     onSave(trimmed.slice(0, MAX_NOTE_LENGTH));
   };
 
+  const labelTitle = title ?? (isNew ? 'Text Note' : 'Edit Text Note');
+
   return (
     <div
       ref={containerRef}
       role="dialog"
-      aria-label={isNew ? 'Add text note' : 'Edit text note'}
+      aria-label={labelTitle}
       data-testid="text-note-popover"
       style={{ left: `${clampedLeft}px`, top: `${clampedTop}px`, width: `${POPOVER_WIDTH}px` }}
       className="absolute z-40 rounded border border-[#2a2e39] bg-[#0b0e11] p-2.5 shadow-2xl"
@@ -95,7 +107,7 @@ export function TextNotePopover({
             htmlFor="inline-text-note-input"
             className="text-[11px] font-medium tracking-wide text-[#868993]"
           >
-            {isNew ? 'Text Note' : 'Edit Text Note'}
+            {labelTitle}
           </label>
           <span className="font-mono text-[10px] text-[#5d606b]">
             {value.length}/{MAX_NOTE_LENGTH}
@@ -117,7 +129,7 @@ export function TextNotePopover({
               onCancel();
             }
           }}
-          placeholder="Type chart note..."
+          placeholder={placeholder}
           className="h-7 w-full rounded border border-[#2a2e39] bg-[#131722] px-2 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
         />
 

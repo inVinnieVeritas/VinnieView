@@ -28,13 +28,25 @@
           "type": "array",
           "description": "Ordered list of crypto (Binance/OKX/DEX) and stock/ETF symbols in the user's watchlist (up to 200 items)."
         },
+        "watchlistFlags": {
+          "type": "object",
+          "description": "Optional map of watchlist symbol keys (up to 200 entries) to flag color enum values ('red' | 'blue' | 'green' | 'amber')."
+        },
+        "collapsedWatchlistSections": {
+          "type": "object",
+          "description": "Optional map of collapsible watchlist category flags ({ crypto?: boolean, dex?: boolean, stocks?: boolean })."
+        },
         "indicators": {
           "type": "object",
-          "description": "Active indicator toggles and periods (EMA, SMA, BOLL, VWAP, VOL, RSI, MACD)."
+          "description": "Active indicator toggles, periods, and optional per-period #rrggbb hex colors arrays (1-6 entries) for EMA and SMA (EMA, SMA, BOLL, VWAP, VOL, RSI, MACD)."
         },
         "display": {
           "type": "object",
           "description": "Chart visual display settings (showGrid, candleType, priceScale, showWatermark)."
+        },
+        "pushSubscription": {
+          "type": "object",
+          "description": "Optional browser Web Push subscription metadata ({ endpoint, p256dh?, auth?, updatedAt }) or null when disabled."
         },
         "createdAt": {
           "type": "string",
@@ -133,6 +145,74 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PriceAlert": {
+      "title": "PriceAlert",
+      "description": "Per-user multi-device price alert targeting a Binance, OKX, GeckoTerminal DEX, or Yahoo Finance symbol with condition (above, below, cross), target price, optional note, and active/triggered state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the alert owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Canonical symbol for Binance, OKX, GeckoTerminal DEX, or Yahoo Finance stock/ETF.",
+          "minLength": 1,
+          "maxLength": 110,
+          "pattern": "^([A-Z0-9]{1,16}(USDT|USDC|EUR)|OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)|DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}|[A-Z0-9^][A-Z0-9.\\-^]{0,19})$"
+        },
+        "source": {
+          "type": "string",
+          "description": "Market feed source for the alert symbol.",
+          "enum": ["binance", "okx", "dex", "yahoo"]
+        },
+        "condition": {
+          "type": "string",
+          "description": "Trigger condition when live price compares to targetPrice.",
+          "enum": ["above", "below", "cross"]
+        },
+        "targetPrice": {
+          "type": "number",
+          "description": "Positive target trigger price."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional short note (up to 200 characters)."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the alert is actively armed."
+        },
+        "triggeredAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when last triggered, or null if not yet triggered."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the alert was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the alert was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "source",
+        "condition",
+        "targetPrice",
+        "active",
+        "triggeredAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -147,6 +227,10 @@
     "/users/{userId}/portfolio/{docId}": {
       "schema": { "$ref": "#/entities/PortfolioHoldings" },
       "description": "Owner-isolated singleton portfolio holdings document at /users/{userId}/portfolio/holdings."
+    },
+    "/users/{userId}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/PriceAlert" },
+      "description": "Owner-isolated multi-device price alerts synced in real time."
     }
   }
 }

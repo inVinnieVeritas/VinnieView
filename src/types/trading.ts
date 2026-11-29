@@ -198,10 +198,12 @@ export interface IndicatorSettings {
   ema: {
     enabled: boolean;
     periods: number[];
+    colors?: string[];
   };
   sma: {
     enabled: boolean;
     periods: number[];
+    colors?: string[];
   };
   boll: {
     enabled: boolean;
@@ -237,10 +239,23 @@ export interface ChartDisplaySettings {
   showWatermark: boolean;
 }
 
+export type WatchlistFlagColor = 'red' | 'blue' | 'green' | 'amber';
+
+export type WatchlistSectionKey = 'crypto' | 'stocks';
+
+export type WatchlistCollapsedSections = Partial<Record<WatchlistSectionKey, boolean>>;
+
+export interface WatchlistItem {
+  symbol: string;
+  flagColor?: WatchlistFlagColor | null;
+}
+
 export interface WorkspaceState {
   activeSymbol: string;
   activeInterval: TimeframeInterval;
   watchlist: string[];
+  watchlistFlags?: Record<string, WatchlistFlagColor>;
+  collapsedWatchlistSections?: WatchlistCollapsedSections;
   indicators: IndicatorSettings;
   display: ChartDisplaySettings;
   drawingsBySymbol: Record<string, SerializedDrawing[]>;
@@ -256,3 +271,37 @@ export interface WorkspaceBackupPayload {
 }
 
 export type SaveStatus = 'local' | 'saving' | 'synced' | 'error';
+
+export type PriceAlertCondition = 'above' | 'below' | 'cross';
+
+export type PriceAlertSource = 'binance' | 'okx' | 'dex' | 'yahoo';
+
+export interface PriceAlert {
+  id: string;
+  symbol: string;
+  source: PriceAlertSource;
+  condition: PriceAlertCondition;
+  targetPrice: number;
+  note?: string;
+  active: boolean;
+  triggeredAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AlertDraft {
+  symbol: string;
+  targetPrice: number;
+  condition?: PriceAlertCondition;
+  note?: string;
+}
+
+export interface PushSubscriptionRecord {
+  endpoint: string;
+  p256dh?: string;
+  auth?: string;
+  updatedAt: number;
+}
+
+export type MobileTabId = 'chart' | 'watchlist' | 'portfolio' | 'alerts';
+

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { Plus } from 'lucide-react';
 import {
   dispose,
   init,
@@ -43,6 +44,15 @@ import {
   type DrawingHistoryState,
 } from '../utils/drawingHistory';
 import {
+  computeCandleCloseCountdown,
+  computeQuickRangeBarSpace,
+  formatLiveClock,
+  formatMajorYAxisTickText,
+  QUICK_RANGE_OPTIONS,
+  type QuickRangeId,
+  type QuickRangeOption,
+} from '../utils/chartChrome';
+import {
   computeAutoFitBarSpace,
   dedupeOlderBars,
   formatPrice,
@@ -61,8 +71,11 @@ import {
 import {
   areDrawingsEqual,
   DEFAULT_DRAWING_COLOR,
+  DEFAULT_EMA_COLORS,
   DEFAULT_EMOJI_COLOR,
   DEFAULT_EMOJI_FONT_SIZE,
+  DEFAULT_SMA_COLORS,
+  resolveMovingAverageColors,
   sanitizeDrawing,
   sanitizeEmojiExtendData,
 } from '../utils/storage';
@@ -137,9 +150,11 @@ interface ChartCanvasProps {
   onToggleIndicatorVisible: (key: IndicatorKey) => void;
   onRemoveIndicator: (key: IndicatorKey) => void;
   onTogglePriceScale: () => void;
+  onSelectInterval: (interval: TimeframeInterval) => void;
   onLatestBar?: (bar: OhlcBar) => void;
   onActiveBarsSummary?: (summary: ActiveBarsSummary | null) => void;
   onResolvedPrecision?: (symbol: string, pricePrecision: number, volumePrecision: number) => void;
+  onCreateAlertAtPrice?: (symbol: string, price: number, note?: string) => void;
 }
 
 interface PendingCtrlDragClone {
@@ -150,10 +165,17 @@ interface PendingCtrlDragClone {
 
 interface TextNoteEditorState {
   overlayId: string;
+  overlayName: string;
   isNew: boolean;
   initialText: string;
   x: number;
   y: number;
+}
+
+interface PriceAxisHoverState {
+  y: number;
+  left: number;
+  price: number;
 }
 
 function toKLineOverlayStyles(s: SerializedDrawingStyles): DeepPartial<OverlayStyle> {
@@ -340,6 +362,23 @@ function buildChartStyles(
             weight: '500',
             borderRadius: 2,
           },
+          extendTexts: [
+            {
+              show: true,
+              position: 'below_price',
+              updateInterval: 1000,
+              size: 10,
+              paddingLeft: 5,
+              paddingRight: 5,
+              paddingTop: 1,
+              paddingBottom: 3,
+              color: '#ffffff',
+              family: 'JetBrains Mono, monospace',
+              weight: '500',
+              borderRadius: 2,
+              backgroundColor: null,
+            },
+          ],
         },
       },
       tooltip: {
@@ -368,7 +407,7 @@ function buildChartStyles(
           color: '#d1d4dc',
           marginLeft: 0,
           marginTop: 2,
-          marginRight: 10,
+          marginRight: 8,
           marginBottom: 4,
           template: ({ current }) => {
             if (!current) return [];
@@ -569,9 +608,11 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       onToggleIndicatorVisible,
       onRemoveIndicator,
       onTogglePriceScale,
+      onSelectInterval,
       onLatestBar,
       onActiveBarsSummary,
       onResolvedPrecision,
+      onCreateAlertAtPrice,
     },
     ref
   ) {
@@ -586,10 +627,17 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const [barCount, setBarCount] = useState(0);
     const [measureActive, setMeasureActive] = useState(false);
     const [rearmVersion, setRearmVersion] = useState(0);
+    const [percentageScale, setPercentageScale] = useState(false);
+    const [activeRangeId, setActiveRangeId] = useState<QuickRangeId | null>(null);
+    const [clockText, setClockText] = useState(() => formatLiveClock(new Date()));
+    const [priceAxisHover, setPriceAxisHover] = useState<PriceAxisHoverState | null>(null);
 
     // Refs to prevent stale closures inside klinecharts callbacks
     const symbolRef = useRef(symbol);
+    const intervalRef = useRef(interval);
     const displayRef = useRef(display);
+    const percentageScaleRef = useRef(percentageScale);
+    const pendingRangeZoomRef = useRef<QuickRangeOption | null>(null);
     const activeToolRef = useRef(activeTool);
     const magnetModeRef = useRef(magnetMode);
     const stayInDrawingModeRef = useRef(stayInDrawingMode);
@@ -627,7 +675,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const clipboardRef = useRef<SerializedDrawing | null>(null);
 
     symbolRef.current = symbol;
+    intervalRef.current = interval;
     displayRef.current = display;
+    percentageScaleRef.current = percentageScale;
     activeToolRef.current = activeTool;
     magnetModeRef.current = magnetMode;
     stayInDrawingModeRef.current = stayInDrawingMode;
@@ -643,6 +693,14 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     onResolvedPrecisionRef.current = onResolvedPrecision;
     selectedDrawingRef.current = selectedDrawing;
     textNoteEditorRef.current = textNoteEditor;
+
+    // Live footer clock updated every second
+    useEffect(() => {
+      const timer = window.setInterval(() => {
+        setClockText(formatLiveClock(new Date()));
+      }, 1000);
+      return () => window.clearInterval(timer);
+    }, []);
 
     const notifyHistoryState = useCallback(() => {
       onHistoryStateChangeRef.current?.({
@@ -743,14 +801,17 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         if (typeof px?.y === 'number' && Number.isFinite(px.y)) y = px.y;
       }
 
-      setSelectedDrawing(null);
-      setTextNoteEditor({
+      const nextEditor: TextNoteEditorState = {
         overlayId: overlay.id,
+        overlayName: overlay.name,
         isNew,
         initialText: typeof overlay.extendData === 'string' ? overlay.extendData : '',
         x,
         y,
-      });
+      };
+      textNoteEditorRef.current = nextEditor;
+      setSelectedDrawing(null);
+      setTextNoteEditor(nextEditor);
     }, []);
 
     const dismissTextNoteEditor = useCallback((resetToolToCursor = false) => {
@@ -927,17 +988,25 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         },
         onSelected: (event: OverlayEvent<unknown>) => {
           if (event.overlay.id === pendingOverlayIdRef.current) return;
+          if (textNoteEditorRef.current?.overlayId === event.overlay.id) return;
           const serialized = serializeOverlay(event.overlay);
           if (serialized) setSelectedDrawing(serialized);
         },
         onClick: (event: OverlayEvent<unknown>) => {
           if (event.overlay.id === pendingOverlayIdRef.current) return;
+          if (textNoteEditorRef.current?.overlayId === event.overlay.id) return;
           const serialized = serializeOverlay(event.overlay);
           if (serialized) setSelectedDrawing(serialized);
         },
         onDoubleClick: (event: OverlayEvent<unknown>) => {
           if (event.overlay.id === pendingOverlayIdRef.current) return;
-          if (event.overlay.name !== 'simpleAnnotation') return;
+          if (
+            event.overlay.name !== 'simpleAnnotation' &&
+            event.overlay.name !== 'horizontalStraightLine' &&
+            event.overlay.name !== 'horizontalRayLine'
+          ) {
+            return;
+          }
           if (event.overlay.lock) return;
           openTextNoteEditor(event.overlay, false);
         },
@@ -1137,6 +1206,20 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       commitCurrentOverlays();
     }, [readCurrentSerializedOverlays, commitCurrentOverlays]);
 
+    const applyCandleYAxis = useCallback((chart: Chart, scaleOverride?: string) => {
+      const effectiveName =
+        scaleOverride ?? (percentageScaleRef.current ? 'percentage' : displayRef.current.priceScale);
+      chart.overrideYAxis({
+        paneId: 'candle_pane',
+        name: effectiveName,
+        createTicks: ({ defaultTicks }) =>
+          defaultTicks.map((tick) => ({
+            ...tick,
+            text: formatMajorYAxisTickText(tick.text, tick.value),
+          })),
+      });
+    }, []);
+
     const applyAutoFit = useCallback((loadedBarCount: number, scrollDurationMs = 0) => {
       const chart = chartRef.current;
       if (!chart || loadedBarCount <= 0) return;
@@ -1153,20 +1236,68 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       chart.scrollToRealTime(scrollDurationMs);
     }, []);
 
+    const applyRangeWindowZoom = useCallback(
+      (bars: readonly { timestamp: number }[], range: QuickRangeOption, scrollDurationMs = 0) => {
+        const chart = chartRef.current;
+        if (!chart || bars.length === 0) return;
+
+        const mainSize = chart.getSize('candle_pane', 'main');
+        const paneWidth =
+          mainSize && mainSize.width > 0
+            ? mainSize.width
+            : containerRef.current?.clientWidth || 800;
+
+        const barSpace = computeQuickRangeBarSpace(bars, range, paneWidth);
+        chart.setBarSpace(barSpace);
+        chart.setOffsetRightDistance(60);
+        chart.scrollToRealTime(scrollDurationMs);
+      },
+      []
+    );
+
+    const handleSelectQuickRange = useCallback(
+      (range: QuickRangeOption) => {
+        setActiveRangeId(range.id);
+        if (range.interval === intervalRef.current) {
+          pendingRangeZoomRef.current = null;
+          const bars = chartRef.current?.getDataList() ?? [];
+          applyRangeWindowZoom(bars, range, 180);
+        } else {
+          pendingRangeZoomRef.current = range;
+          onSelectInterval(range.interval);
+        }
+      },
+      [applyRangeWindowZoom, onSelectInterval]
+    );
+
+    const handleTogglePercentScale = useCallback(() => {
+      setPercentageScale((prev) => !prev);
+    }, []);
+
+    const handleToggleLogScale = useCallback(() => {
+      if (percentageScaleRef.current) {
+        setPercentageScale(false);
+        if (displayRef.current.priceScale !== 'logarithm') {
+          onTogglePriceScale();
+        }
+        return;
+      }
+      onTogglePriceScale();
+    }, [onTogglePriceScale]);
+
     const resetChartView = useCallback(() => {
       const chart = chartRef.current;
       if (!chart) return;
-      chart.overrideYAxis({
-        paneId: 'candle_pane',
-        name: displayRef.current.priceScale,
-      });
+      pendingRangeZoomRef.current = null;
+      setActiveRangeId(null);
+      applyCandleYAxis(chart);
       const currentCount = chart.getDataList().length;
       if (currentCount > 0) {
         applyAutoFit(currentCount, 200);
       } else {
         chart.scrollToRealTime(200);
       }
-    }, [applyAutoFit]);
+    }, [applyAutoFit, applyCandleYAxis]);
 
     const handleCanvasDoubleClick = useCallback(
       (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1191,6 +1322,109 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         }
       },
       [resetChartView]
+    );
+
+    const handleCanvasMouseMove = useCallback(
+      (e: React.MouseEvent<HTMLDivElement>) => {
+        const chart = chartRef.current;
+        const el = containerRef.current;
+        if (!chart || !el || e.buttons !== 0 || textNoteEditorRef.current) {
+          setPriceAxisHover(null);
+          return;
+        }
+
+        const rect = el.getBoundingClientRect();
+        const localX = e.clientX - rect.left;
+        const localY = e.clientY - rect.top;
+        const mainSize = chart.getSize('candle_pane', 'main');
+        const rightAxisStartX =
+          mainSize && mainSize.width > 0
+            ? mainSize.left + mainSize.width
+            : Math.max(0, rect.width - 72);
+        const paneTop = mainSize ? mainSize.top : 0;
+        const paneBottom =
+          mainSize && mainSize.height > 0 ? mainSize.top + mainSize.height : rect.height;
+
+        const nearRightAxis =
+          localX >= rightAxisStartX - 26 &&
+          localX <= rect.width &&
+          localY >= paneTop + 12 &&
+          localY <= paneBottom - 12;
+
+        if (!nearRightAxis) {
+          setPriceAxisHover((prev) => (prev ? null : prev));
+          return;
+        }
+
+        const bars = chart.getDataList();
+        if (bars.length === 0) {
+          setPriceAxisHover(null);
+          return;
+        }
+
+        const converted = chart.convertFromPixel([{ y: localY }], {
+          paneId: 'candle_pane',
+          absolute: true,
+        });
+        const pt = Array.isArray(converted) ? converted[0] : converted;
+        const price = pt?.value;
+        if (typeof price !== 'number' || !Number.isFinite(price)) {
+          setPriceAxisHover(null);
+          return;
+        }
+
+        const clampedLeft = Math.max(4, Math.round(rightAxisStartX - 22));
+        setPriceAxisHover({
+          y: Math.round(localY),
+          left: clampedLeft,
+          price,
+        });
+      },
+      []
+    );
+
+    const handleQuickAddHorizontalLine = useCallback(
+      (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const chart = chartRef.current;
+        if (!chart || !priceAxisHover) return;
+
+        const bars = chart.getDataList();
+        if (bars.length === 0) return;
+
+        const anchorTimestamp = bars[bars.length - 1].timestamp;
+        const newId = generateDrawingId();
+        const callbacks = buildOverlayCallbacks();
+
+        if (pendingOverlayIdRef.current) {
+          cancelPendingOverlay();
+        }
+        if (activeToolRef.current !== 'cursor') {
+          onActiveToolChangeRef.current('cursor');
+        }
+
+        chart.createOverlay({
+          id: newId,
+          name: 'horizontalStraightLine',
+          groupId: USER_DRAWINGS_GROUP,
+          mode: magnetModeRef.current,
+          lock: false,
+          visible: !drawingsHiddenRef.current,
+          points: [{ timestamp: anchorTimestamp, value: priceAxisHover.price }],
+          styles: toKLineOverlayStyles(lastStyleRef.current),
+          ...callbacks,
+        });
+
+        const created = chart.getOverlays({ id: newId })[0];
+        const serialized = created ? serializeOverlay(created) : null;
+        if (serialized) {
+          setSelectedDrawing(serialized);
+        }
+        commitCurrentOverlays();
+        setPriceAxisHover(null);
+      },
+      [priceAxisHover, buildOverlayCallbacks, cancelPendingOverlay, commitCurrentOverlays]
     );
 
     useImperativeHandle(
@@ -1230,6 +1464,17 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       const chart = init(el, {
         locale: 'en-US',
         styles: buildChartStyles(display, pricePrecision, symbol),
+        formatter: {
+          formatExtendText: ({ type, data }) => {
+            if (type !== 'last_price') return '';
+            return computeCandleCloseCountdown(
+              data?.timestamp,
+              intervalRef.current,
+              Date.now(),
+              isStockSymbol(symbolRef.current)
+            );
+          },
+        },
       });
       if (!chart) return;
       chartRef.current = chart;
@@ -1240,7 +1485,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         volumePrecision,
       });
       chart.setPeriod(intervalToPeriod(interval));
-      chart.overrideYAxis({ paneId: 'candle_pane', name: display.priceScale });
+      applyCandleYAxis(chart, display.priceScale);
 
       const stopDexPoll = () => {
         if (dexPollTimerRef.current !== null) {
@@ -1314,13 +1559,16 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               });
               setLoadingBars(false);
 
-              // Auto-fit zoom/spacing for newly loaded symbol or timeframe & restore drawings
+              // Auto-fit zoom/spacing (or pending quick-range zoom) & restore drawings
               window.requestAnimationFrame(() => {
-                chart.overrideYAxis({
-                  paneId: 'candle_pane',
-                  name: displayRef.current.priceScale,
-                });
-                applyAutoFit(bars.length, 0);
+                applyCandleYAxis(chart);
+                const pendingRange = pendingRangeZoomRef.current;
+                if (pendingRange && pendingRange.interval === reqInterval) {
+                  pendingRangeZoomRef.current = null;
+                  applyRangeWindowZoom(bars, pendingRange, 0);
+                } else {
+                  applyAutoFit(bars.length, 0);
+                }
                 renderOverlaysFromSnapshot(savedDrawingsRef.current);
               });
             } catch (err) {
@@ -1519,6 +1767,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         cancelPendingOverlay();
         clearTemporaryMeasure();
         ctrlDragCloneRef.current = null;
+        pendingRangeZoomRef.current = null;
+        setActiveRangeId(null);
         setSelectedDrawing(null);
         historyRef.current = createDrawingHistory(savedDrawingsRef.current);
         notifyHistoryState();
@@ -1538,6 +1788,10 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         dismissTextNoteEditor(false);
         cancelPendingOverlay();
         clearTemporaryMeasure();
+        if (pendingRangeZoomRef.current?.interval !== interval) {
+          pendingRangeZoomRef.current = null;
+          setActiveRangeId(null);
+        }
         chart.setPeriod(intervalToPeriod(interval));
       }
     }, [
@@ -1567,13 +1821,12 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       chartRef.current?.setStyles(buildChartStyles(display, pricePrecision, symbol));
     }, [display, pricePrecision, symbol]);
 
-    // Update price-axis scale (Normal vs Logarithmic)
+    // Update price-axis scale (Normal, Logarithmic, or Percentage) & clean tick formatter
     useEffect(() => {
-      chartRef.current?.overrideYAxis({
-        paneId: 'candle_pane',
-        name: display.priceScale,
-      });
-    }, [display.priceScale]);
+      const chart = chartRef.current;
+      if (!chart) return;
+      applyCandleYAxis(chart, percentageScale ? 'percentage' : display.priceScale);
+    }, [display.priceScale, percentageScale, applyCandleYAxis]);
 
     // Sync indicators declaratively
     useEffect(() => {
@@ -1588,10 +1841,45 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         name: string,
         enabled: boolean,
         calcParams: number[],
-        shortName?: string
+        shortName?: string,
+        lineColors?: string[]
       ) => {
-        chart.removeIndicator({ id });
-        if (enabled) {
+        const existing = chart.getIndicators({ id, paneId: 'candle_pane' })[0];
+        if (!enabled) {
+          if (existing) {
+            chart.removeIndicator({ id, paneId: 'candle_pane' });
+          }
+          return;
+        }
+
+        const styles = {
+          tooltip: {
+            showRule: 'none' as const,
+          },
+          ...(lineColors && lineColors.length > 0
+            ? {
+                lines: lineColors.map((color) => ({
+                  style: 'solid' as const,
+                  smooth: false,
+                  size: 1.5,
+                  dashedValue: [2, 2],
+                  color,
+                })),
+              }
+            : {}),
+        };
+
+        if (existing) {
+          chart.overrideIndicator({
+            id,
+            name,
+            paneId: 'candle_pane',
+            shortName: shortName ?? name,
+            calcParams,
+            visible: !hidden[key],
+            styles,
+          });
+        } else {
           chart.createIndicator(
             {
               id,
@@ -1600,11 +1888,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               paneId: 'candle_pane',
               calcParams,
               visible: !hidden[key],
-              styles: {
-                tooltip: {
-                  showRule: 'none',
-                },
-              },
+              styles,
             },
             true
           );
@@ -1620,8 +1904,23 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         calcParams: number[],
         height: number
       ) => {
-        chart.removeIndicator({ id });
-        if (enabled) {
+        const existing = chart.getIndicators({ id, paneId })[0];
+        if (!enabled) {
+          if (existing) {
+            chart.removeIndicator({ id, paneId });
+          }
+          return;
+        }
+
+        if (existing) {
+          chart.overrideIndicator({
+            id,
+            name,
+            paneId,
+            calcParams,
+            visible: !hidden[key],
+          });
+        } else {
           chart.createIndicator(
             {
               id,
@@ -1636,21 +1935,34 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         }
       };
 
+      const emaLineColors = resolveMovingAverageColors(
+        indicators.ema.periods,
+        indicators.ema.colors,
+        DEFAULT_EMA_COLORS
+      );
+      const smaLineColors = resolveMovingAverageColors(
+        indicators.sma.periods,
+        indicators.sma.colors,
+        DEFAULT_SMA_COLORS
+      );
+
       syncOverlayIndicator(
         'ema',
         'ind_ema',
         'EMA',
         indicators.ema.enabled,
         indicators.ema.periods,
-        'EMA'
+        'EMA',
+        emaLineColors
       );
       syncOverlayIndicator(
         'sma',
         'ind_sma',
-        'MA',
+        'SMA',
         indicators.sma.enabled,
         indicators.sma.periods,
-        'SMA'
+        'SMA',
+        smaLineColors
       );
       syncOverlayIndicator(
         'boll',
@@ -1697,7 +2009,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       if (!chart) return;
       const map: Array<[IndicatorKey, string, string]> = [
         ['ema', 'ind_ema', 'EMA'],
-        ['sma', 'ind_sma', 'MA'],
+        ['sma', 'ind_sma', 'SMA'],
         ['boll', 'ind_boll', 'BOLL'],
         ['vwap', 'ind_vwap', 'VWAP'],
         ['vol', 'ind_vol', 'VOL'],
@@ -1960,10 +2272,13 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       [selectedDrawing, commitCurrentOverlays]
     );
 
-    const isLogScale = display.priceScale === 'logarithm';
+    const isLogScale = !percentageScale && display.priceScale === 'logarithm';
     const timeframeLabel =
       TIMEFRAMES.find((tf) => tf.interval === interval)?.label ?? interval.toUpperCase();
     const venueLabel = getSymbolVenueLabel(symbol).toUpperCase();
+    const isEditingLineLabel =
+      textNoteEditor?.overlayName === 'horizontalStraightLine' ||
+      textNoteEditor?.overlayName === 'horizontalRayLine';
 
     return (
       <main
@@ -1974,7 +2289,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         data-bar-count={barCount}
         data-drawing-count={savedDrawings.length}
         data-measure-active={measureActive ? 'true' : 'false'}
-        data-price-scale={display.priceScale}
+        data-price-scale={percentageScale ? 'percentage' : display.priceScale}
       >
         <div className="relative min-h-0 flex-1 bg-[#131722]">
           {/* Centered Non-Interactive Chart Background Watermark */}
@@ -2008,15 +2323,32 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               onUpdate={handleUpdateSelected}
               onClone={handleCloneSelected}
               onDelete={deleteSelectedDrawing}
+              onCreateAlertAtLevel={
+                onCreateAlertAtPrice
+                  ? (price, note) => onCreateAlertAtPrice(symbol, price, note)
+                  : undefined
+              }
               onClose={() => setSelectedDrawing(null)}
             />
           )}
 
-          {/* Inline Text Note Input Popover */}
+          {/* Inline Text Note / Horizontal Line Label Input Popover */}
           {textNoteEditor && (
             <TextNotePopover
+              key={textNoteEditor.overlayId}
               initialText={textNoteEditor.initialText}
               isNew={textNoteEditor.isNew}
+              title={
+                isEditingLineLabel
+                  ? 'Line Label'
+                  : textNoteEditor.isNew
+                    ? 'Text Note'
+                    : 'Edit Text Note'
+              }
+              placeholder={
+                isEditingLineLabel ? 'e.g. Target 1, Support...' : 'Type chart note...'
+              }
+              allowEmpty={isEditingLineLabel}
               x={textNoteEditor.x}
               y={textNoteEditor.y}
               containerWidth={containerRef.current?.clientWidth ?? 800}
@@ -2071,47 +2403,130 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
           {/* klinecharts Canvas Mount (transparent so watermark shines behind candles) */}
           <div
-            ref={containerRef}
-            data-testid="klinechart-canvas"
-            onDoubleClick={handleCanvasDoubleClick}
-            className={`relative z-[1] h-full w-full touch-none bg-transparent ${
-              activeTool === 'simpleAnnotation' ? 'cursor-text' : ''
-            }`}
-          />
-
-          {/* Bottom-Right Auto / Reset View & Log / Normal Price-Axis Scale Controls */}
-          <div className="absolute right-1.5 bottom-1 z-20 flex items-center gap-1 select-none">
-            <button
-              type="button"
-              data-testid="reset-view-btn"
-              aria-label="Reset View and Auto-Fit chart (Alt+R)"
-              title="Reset View / Auto-Fit (Alt+R)"
-              onClick={resetChartView}
-              className="flex h-5 items-center justify-center rounded border border-[#2a2e39] bg-[#1e222d]/95 px-1.5 font-mono text-[10px] font-semibold tracking-tight text-[#d1d4dc] transition-colors hover:border-[#3b4150] hover:text-white"
-            >
-              Auto
-            </button>
-            <button
-              type="button"
-              data-testid="price-scale-toggle"
-              aria-label={
-                isLogScale
-                  ? 'Price axis scale: Logarithmic. Click to switch to Normal scale'
-                  : 'Price axis scale: Normal. Click to switch to Logarithmic scale'
-              }
-              aria-pressed={isLogScale}
-              title={isLogScale ? 'Switch to Normal linear scale' : 'Switch to Logarithmic scale'}
-              onClick={onTogglePriceScale}
-              className={`flex h-5 min-w-[46px] items-center justify-center rounded border px-1.5 font-mono text-[10px] font-semibold tracking-tight transition-colors ${
-                isLogScale
-                  ? 'border-[#2962ff] bg-[#2962ff]/25 text-[#5b8cff] hover:bg-[#2962ff]/35'
-                  : 'border-[#2a2e39] bg-[#1e222d]/95 text-[#d1d4dc] hover:border-[#3b4150] hover:text-white'
+            className="relative z-[1] h-full w-full"
+            onMouseMove={handleCanvasMouseMove}
+            onMouseLeave={() => setPriceAxisHover(null)}
+          >
+            <div
+              ref={containerRef}
+              data-testid="klinechart-canvas"
+              onDoubleClick={handleCanvasDoubleClick}
+              className={`h-full w-full touch-none bg-transparent ${
+                activeTool === 'simpleAnnotation' ? 'cursor-text' : ''
               }`}
-            >
-              {isLogScale ? 'Log' : 'Normal'}
-            </button>
+            />
+
+            {/* Hovering Price-Axis '+' Quick-Draw Button for Horizontal Line */}
+            {priceAxisHover && !loadingBars && !textNoteEditor && (
+              <button
+                type="button"
+                data-testid="price-axis-quick-add-btn"
+                title={`Add Horizontal Line at ${formatPrice(priceAxisHover.price, pricePrecision)}`}
+                aria-label={`Add Horizontal Line at ${formatPrice(priceAxisHover.price, pricePrecision)}`}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={handleQuickAddHorizontalLine}
+                style={{
+                  left: `${priceAxisHover.left}px`,
+                  top: `${priceAxisHover.y}px`,
+                }}
+                className="absolute z-20 hidden h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full border border-[#3b4150] bg-[#1e222d] text-[#d1d4dc] shadow-lg transition-colors hover:border-[#2962ff] hover:bg-[#2962ff] hover:text-white md:flex"
+              >
+                <Plus className="h-3 w-3 stroke-[2.5]" />
+              </button>
+            )}
           </div>
         </div>
+
+        {/* Slim TradingView-Style Bottom Quick-Range, Live Clock & Scale Footer Bar */}
+        <footer
+          data-testid="chart-bottom-bar"
+          className="flex h-[26px] shrink-0 items-center justify-between gap-2 border-t border-[#2a2e39] bg-[#131722] px-2 select-none"
+        >
+          {/* Left: Quick Date-Range Buttons */}
+          <div
+            className="flex min-w-0 items-center gap-0.5 overflow-x-auto"
+            role="group"
+            aria-label="Quick date range"
+          >
+            {QUICK_RANGE_OPTIONS.map((range) => {
+              const active = activeRangeId === range.id;
+              return (
+                <button
+                  key={range.id}
+                  type="button"
+                  data-testid={`quick-range-${range.id}`}
+                  aria-pressed={active}
+                  title={`Zoom to ${range.label} (${range.interval})`}
+                  onClick={() => handleSelectQuickRange(range)}
+                  className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] font-medium transition-colors ${
+                    active
+                      ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                      : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+                  }`}
+                >
+                  {range.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Right: Live Local/UTC Clock + %, log, auto Scale Toggles */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span
+              data-testid="chart-live-clock"
+              className="hidden font-mono text-[11px] text-[#868993] tabular-nums sm:inline"
+            >
+              {clockText}
+            </span>
+            <div className="hidden h-3 w-px bg-[#2a2e39] sm:block" aria-hidden="true" />
+            <div className="flex items-center gap-0.5" role="group" aria-label="Price scale mode">
+              <button
+                type="button"
+                data-testid="price-scale-pct"
+                aria-label="Toggle percentage price scale"
+                aria-pressed={percentageScale}
+                title="Percentage scale (%)"
+                onClick={handleTogglePercentScale}
+                className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-medium transition-colors ${
+                  percentageScale
+                    ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                    : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+                }`}
+              >
+                %
+              </button>
+              <button
+                type="button"
+                data-testid="price-scale-toggle"
+                aria-label={
+                  isLogScale
+                    ? 'Price axis scale: Logarithmic. Click to switch to Normal scale'
+                    : 'Price axis scale: Normal. Click to switch to Logarithmic scale'
+                }
+                aria-pressed={isLogScale}
+                title={isLogScale ? 'Switch to Normal linear scale' : 'Switch to Logarithmic scale'}
+                onClick={handleToggleLogScale}
+                className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-medium transition-colors ${
+                  isLogScale
+                    ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                    : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+                }`}
+              >
+                log
+              </button>
+              <button
+                type="button"
+                data-testid="reset-view-btn"
+                aria-label="Reset View and Auto-Fit chart (Alt+R)"
+                title="Reset View / Auto-Fit (Alt+R)"
+                onClick={resetChartView}
+                className="rounded px-1.5 py-0.5 font-mono text-[11px] font-medium text-[#868993] transition-colors hover:bg-[#1e222d] hover:text-white"
+              >
+                auto
+              </button>
+            </div>
+          </div>
+        </footer>
       </main>
     );
   }

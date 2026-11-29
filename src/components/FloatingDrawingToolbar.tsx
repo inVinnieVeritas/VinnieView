@@ -1,5 +1,5 @@
 import React from 'react';
-import { Copy, Lock, Trash2, Unlock, X } from 'lucide-react';
+import { Bell, Copy, Lock, Trash2, Unlock, X } from 'lucide-react';
 import type {
   EmojiMarkerExtendData,
   LineStyleType,
@@ -37,6 +37,7 @@ interface FloatingDrawingToolbarProps {
   ) => void;
   onClone: () => void;
   onDelete: () => void;
+  onCreateAlertAtLevel?: (price: number, note?: string) => void;
   onClose: () => void;
 }
 
@@ -45,9 +46,21 @@ export function FloatingDrawingToolbar({
   onUpdate,
   onClone,
   onDelete,
+  onCreateAlertAtLevel,
   onClose,
 }: FloatingDrawingToolbarProps) {
   const isEmoji = drawing.name === 'emojiMarker';
+  const isHorizontalLevel =
+    drawing.name === 'horizontalStraightLine' ||
+    drawing.name === 'horizontalRayLine' ||
+    drawing.name === 'priceLine';
+  const levelPrice =
+    isHorizontalLevel &&
+    typeof drawing.points[0]?.value === 'number' &&
+    Number.isFinite(drawing.points[0].value) &&
+    drawing.points[0].value > 0
+      ? drawing.points[0].value
+      : null;
   const emojiData: EmojiMarkerExtendData = isEmoji
     ? sanitizeEmojiExtendData(drawing.extendData) ?? {
         symbol: '🚀',
@@ -61,7 +74,8 @@ export function FloatingDrawingToolbar({
       role="toolbar"
       aria-label="Selected drawing properties"
       data-testid="floating-drawing-toolbar"
-      className="absolute top-12 left-1/2 z-30 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded border border-[#2a2e39] bg-[#131722]/95 px-2.5 py-1.5 shadow-2xl backdrop-blur-sm"
+      onMouseDown={(e) => e.stopPropagation()}
+      className="absolute top-14 left-1/2 z-30 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded border border-[#2a2e39] bg-[#131722]/95 px-2.5 py-1.5 shadow-2xl backdrop-blur-sm"
     >
       {isEmoji ? (
         <>
@@ -209,12 +223,14 @@ export function FloatingDrawingToolbar({
             })}
           </div>
 
-          {/* Note Text Editor for simpleAnnotation */}
-          {drawing.name === 'simpleAnnotation' && (
+          {/* Note / Label Text Editor for simpleAnnotation & horizontal lines */}
+          {(drawing.name === 'simpleAnnotation' ||
+            drawing.name === 'horizontalStraightLine' ||
+            drawing.name === 'horizontalRayLine') && (
             <>
               <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
               <label className="sr-only" htmlFor="drawing-note-input">
-                Annotation text
+                {drawing.name === 'simpleAnnotation' ? 'Annotation text' : 'Horizontal line label'}
               </label>
               <input
                 id="drawing-note-input"
@@ -222,7 +238,9 @@ export function FloatingDrawingToolbar({
                 maxLength={MAX_NOTE_LENGTH}
                 value={typeof drawing.extendData === 'string' ? drawing.extendData : ''}
                 onChange={(e) => onUpdate({ extendData: e.target.value })}
-                placeholder="Note text..."
+                placeholder={
+                  drawing.name === 'simpleAnnotation' ? 'Note text...' : 'Line label (e.g. Target 1)'
+                }
                 className="h-6 w-36 rounded border border-[#2a2e39] bg-[#0b0e11] px-2 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
               />
             </>
@@ -231,6 +249,28 @@ export function FloatingDrawingToolbar({
       )}
 
       <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
+
+      {/* Create Price Alert at Horizontal Level */}
+      {levelPrice !== null && onCreateAlertAtLevel && (
+        <button
+          type="button"
+          data-testid="create-alert-from-line-btn"
+          title="Create Price Alert at this level"
+          aria-label="Create Price Alert at this horizontal level"
+          onClick={() =>
+            onCreateAlertAtLevel(
+              levelPrice,
+              typeof drawing.extendData === 'string' && drawing.extendData.trim()
+                ? drawing.extendData.trim()
+                : undefined
+            )
+          }
+          className="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium text-[#7aa7ff] hover:bg-[#2962ff]/20 hover:text-white transition-colors"
+        >
+          <Bell className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Alert</span>
+        </button>
+      )}
 
       {/* Clone */}
       <button

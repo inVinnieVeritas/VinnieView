@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  Bell,
   Briefcase,
   Check,
   Cloud,
@@ -27,6 +28,8 @@ import {
 } from '../utils/market';
 
 import { AssetIcon } from './AssetIcon';
+import { PWAInstallButton } from './PWAInstallButton';
+import { VinnieViewLogo } from './VinnieViewLogo';
 
 interface TopBarProps {
   activeSymbol: string;
@@ -39,14 +42,19 @@ interface TopBarProps {
   user: User | null;
   watchlistOpen: boolean;
   portfolioOpen: boolean;
+  alertsOpen: boolean;
+  activeAlertsCount: number;
+  hasUnreadAlertTrigger?: boolean;
   holdingsCount: number;
   hasLocalMergePending: boolean;
   canUndo: boolean;
   canRedo: boolean;
+  onBrandClick?: () => void;
   onOpenSymbolSearch: () => void;
   onSelectInterval: (interval: TimeframeInterval) => void;
   onToggleIndicators: () => void;
   onTogglePortfolio: () => void;
+  onToggleAlerts: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onOpenSettings: () => void;
@@ -65,20 +73,26 @@ export function TopBar({
   user,
   watchlistOpen,
   portfolioOpen,
+  alertsOpen,
+  activeAlertsCount,
+  hasUnreadAlertTrigger = false,
   holdingsCount,
   hasLocalMergePending,
   canUndo,
   canRedo,
+  onBrandClick,
   onOpenSymbolSearch,
   onSelectInterval,
   onToggleIndicators,
   onTogglePortfolio,
+  onToggleAlerts,
   onUndo,
   onRedo,
   onOpenSettings,
   onToggleWatchlist,
   onSignIn,
 }: TopBarProps) {
+
   const isUp = (liveQuote?.changePct ?? 0) >= 0;
   const displaySymbol = formatSymbolDisplay(activeSymbol);
   const chainBadge = getSymbolChainBadge(activeSymbol);
@@ -90,12 +104,20 @@ export function TopBar({
     <header className="z-40 flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[#2a2e39] bg-[#131722] px-2.5 select-none">
       {/* Left: Brand, Symbol Search & Timeframes */}
       <div className="flex min-w-0 items-center gap-1.5">
-        <span
+        <button
+          type="button"
           data-testid="brand-title"
-          className="pr-1.5 text-xs font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          onClick={onBrandClick}
+          title="VinnieView — Return to Chart View"
+          aria-label="VinnieView — Focus main chart view"
+          className="group flex h-8 items-center gap-2 rounded px-1 pr-1.5 transition-colors hover:bg-[#1e222d] whitespace-nowrap shrink-0"
         >
-          VinnieView
-        </span>
+          <VinnieViewLogo size={26} />
+          <span className="hidden text-base font-bold leading-none tracking-tight sm:inline md:text-lg">
+            <span className="text-[#f8fafc]">Vinnie</span>
+            <span className="text-[#2962ff]">View</span>
+          </span>
+        </button>
 
         <div className="h-4 w-px bg-[#2a2e39] shrink-0" aria-hidden="true" />
 
@@ -189,22 +211,22 @@ export function TopBar({
           )}
         </button>
 
-        <div className="mx-0.5 h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
+        <div className="mx-0.5 hidden h-4 w-px bg-[#2a2e39] md:block" aria-hidden="true" />
 
-        {/* Portfolio Toggle */}
+        {/* Portfolio Toggle (Desktop — mobile uses bottom tab bar) */}
         <button
           type="button"
           data-testid="portfolio-toggle-btn"
           aria-pressed={portfolioOpen}
           onClick={onTogglePortfolio}
-          className={`flex h-7 items-center gap-1.5 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+          className={`hidden h-7 items-center gap-1.5 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 md:flex ${
             portfolioOpen
               ? 'bg-[#2962ff]/20 text-[#5b8cff]'
               : 'text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white'
           }`}
         >
           <Briefcase className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">Portfolio</span>
+          <span>Portfolio</span>
           {holdingsCount > 0 && (
             <span className="font-mono text-[11px] text-[#5b8cff] tabular-nums">
               ({holdingsCount})
@@ -212,11 +234,44 @@ export function TopBar({
           )}
         </button>
 
-        <div className="mx-0.5 hidden h-4 w-px bg-[#2a2e39] sm:block" aria-hidden="true" />
+        {/* Price Alerts Drawer Toggle (Desktop — mobile uses bottom tab bar) */}
+        <button
+          type="button"
+          data-testid="alerts-toggle-btn"
+          title="Price Alerts"
+          aria-label={`Price Alerts (${activeAlertsCount} active)`}
+          aria-pressed={alertsOpen}
+          onClick={onToggleAlerts}
+          className={`relative hidden h-7 items-center gap-1 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 md:flex ${
+            alertsOpen
+              ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+              : 'text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white'
+          }`}
+        >
+          <Bell className="h-3.5 w-3.5" />
+          <span className="hidden xl:inline">Alerts</span>
+          {activeAlertsCount > 0 && (
+            <span
+              className={`font-mono text-[11px] tabular-nums ${
+                hasUnreadAlertTrigger ? 'text-amber-400' : 'text-[#5b8cff]'
+              }`}
+            >
+              ({activeAlertsCount})
+            </span>
+          )}
+          {hasUnreadAlertTrigger && (
+            <span
+              className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-amber-400"
+              aria-hidden="true"
+            />
+          )}
+        </button>
 
-        {/* Subtle Undo / Redo Drawing Controls */}
+        <div className="mx-0.5 hidden h-4 w-px bg-[#2a2e39] md:block" aria-hidden="true" />
+
+        {/* Subtle Undo / Redo Drawing Controls (Desktop) */}
         <div
-          className="hidden items-center gap-0.5 shrink-0 sm:flex"
+          className="hidden items-center gap-0.5 shrink-0 md:flex"
           role="group"
           aria-label="Drawing history"
         >
@@ -322,6 +377,9 @@ export function TopBar({
           </button>
         )}
 
+        {/* Install PWA button (auto-hidden when standalone or unsupported) */}
+        <PWAInstallButton variant="topbar" />
+
         {/* Settings */}
         <button
           type="button"
@@ -333,14 +391,14 @@ export function TopBar({
           <Settings className="h-4 w-4" />
         </button>
 
-        {/* Watchlist / Right Panel Toggle */}
+        {/* Watchlist / Right Panel Toggle (Desktop — mobile uses bottom tab bar) */}
         <button
           type="button"
           onClick={onToggleWatchlist}
           title={watchlistOpen ? 'Hide Sidebar' : 'Show Sidebar'}
           aria-label={watchlistOpen ? 'Hide Sidebar' : 'Show Sidebar'}
           aria-pressed={watchlistOpen}
-          className={`flex h-7 w-7 items-center justify-center rounded transition-colors shrink-0 ${
+          className={`hidden h-7 w-7 items-center justify-center rounded transition-colors shrink-0 md:flex ${
             watchlistOpen
               ? 'bg-[#2962ff]/20 text-[#5b8cff]'
               : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'

@@ -17,9 +17,11 @@ test('firestore.rules secures every collection defined in firebase-blueprint.jso
   assert.ok(blueprint.firestore['/users/{userId}']);
   assert.ok(blueprint.firestore['/users/{userId}/symbolDrawings/{symbolKey}']);
   assert.ok(blueprint.firestore['/users/{userId}/portfolio/{docId}']);
+  assert.ok(blueprint.firestore['/users/{userId}/alerts/{alertId}']);
   assert.match(rulesContent, /match\s+\/users\/\{userId\}/);
   assert.match(rulesContent, /match\s+\/symbolDrawings\/\{symbolKey\}/);
   assert.match(rulesContent, /match\s+\/portfolio\/\{docId\}/);
+  assert.match(rulesContent, /match\s+\/alerts\/\{alertId\}/);
 });
 
 test('firestore.rules validates Binance, OKX, DEX, and stock/ETF symbols, portfolio holdings, and blocks bypasses', () => {
@@ -60,6 +62,22 @@ test('firestore.rules validates Binance, OKX, DEX, and stock/ETF symbols, portfo
   assert.match(rulesContent, /'transactions'/);
   assert.match(rulesContent, /\['buy', 'sell'\]/);
   assert.match(rulesContent, /docId\s*==\s*'holdings'/);
-  assert.match(rulesContent, /\['crypto', 'stock'\]/);
+  assert.match(rulesContent, /'crypto', 'stock'/);
+  assert.match(rulesContent, /isValidHexColor/);
+  assert.match(rulesContent, /isValidColorList/);
+  assert.match(rulesContent, /hasOnly\(\['enabled', 'periods', 'colors'\]\)/);
+  assert.match(rulesContent, /!\('colors' in ind\.ema\) \|\| isValidColorList\(ind\.ema\.colors\)/);
+  assert.match(rulesContent, /!\('colors' in ind\.sma\) \|\| isValidColorList\(ind\.sma\.colors\)/);
+  assert.match(rulesContent, /isValidWatchlistFlags/);
+  assert.match(rulesContent, /isValidCollapsedWatchlistSections/);
+  assert.match(rulesContent, /\['red', 'blue', 'green', 'amber'\]/);
+  assert.match(rulesContent, /\['crypto', 'dex', 'stocks'\]/);
+  assert.match(rulesContent, /'watchlistFlags'/);
+  assert.match(rulesContent, /'collapsedWatchlistSections'/);
+  assert.match(rulesContent, /'pushSubscription'/);
+  assert.match(rulesContent, /isValidPushSubscription/);
+  assert.match(rulesContent, /isValidPriceAlert/);
+  assert.match(rulesContent, /\['binance', 'okx', 'dex', 'yahoo'\]/);
+  assert.match(rulesContent, /\['above', 'below', 'cross'\]/);
   assert.doesNotMatch(rulesContent, /'measureTool'/);
 });

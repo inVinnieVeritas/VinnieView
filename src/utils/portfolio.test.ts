@@ -8,14 +8,18 @@ import {
   areHoldingsEqual,
   buildAssetsCsv,
   buildTransactionsCsv,
+  buildWatchlistHoldingsLookup,
   computeHoldingValuation,
   computePortfolioDashboardSummary,
   computePortfolioSummary,
   deleteTransactionFromHolding,
   escapeCsvCell,
+  formatCompactHoldingQuantity,
   getEffectiveTransactionsForHolding,
   mergeHoldings,
+  normalizePortfolioMatchKey,
   recalculateFromTransactions,
+  resolveWatchlistHoldingBadge,
   sanitizeHolding,
   sanitizeHoldingsList,
   updateTransactionInHolding,
@@ -393,5 +397,98 @@ describe('Portfolio & Holdings utilities', () => {
     assert.ok(txCsv.includes('Initial Position'));
     assert.ok(txCsv.includes('BUY'));
   });
+
+  it('matches Watchlist stocks, spot crypto, OKX, and DEX tokens against Portfolio holdings by normalized base symbol', () => {
+    assert.equal(formatCompactHoldingQuantity(1), '1');
+    assert.equal(formatCompactHoldingQuantity(35.95), '35.95');
+    assert.equal(formatCompactHoldingQuantity(985.5), '985.5');
+    assert.equal(formatCompactHoldingQuantity(0.025), '0.025');
+    assert.equal(formatCompactHoldingQuantity(1_250_000), '1.25M');
+
+    assert.equal(normalizePortfolioMatchKey('NVDA'), 'stock:NVDA');
+    assert.equal(normalizePortfolioMatchKey('BRK-B'), 'stock:BRK-B');
+    assert.equal(normalizePortfolioMatchKey('BTCUSDT'), 'crypto:BTC');
+    assert.equal(normalizePortfolioMatchKey('BTC-USDT'), 'crypto:BTC');
+    assert.equal(normalizePortfolioMatchKey('OKX:LIT-USDT'), 'crypto:LIT');
+    assert.equal(normalizePortfolioMatchKey('LIT/USD'), 'crypto:LIT');
+    assert.equal(
+      normalizePortfolioMatchKey('DEX:solana:GRASS:GTJ2S27UL7yZ3TdTwpKjfNcxeEZRkRPHjpj5Fubwb8Mk'),
+      'crypto:GRASS'
+    );
+    assert.equal(normalizePortfolioMatchKey('GRASS/USD'), 'crypto:GRASS');
+
+    const grassDex = 'DEX:solana:GRASS:GTJ2S27UL7yZ3TdTwpKjfNcxeEZRkRPHjpj5Fubwb8Mk';
+    const holdings: PortfolioHolding[] = [
+      {
+        id: 'h_nvda',
+        symbol: 'NVDA',
+        assetType: 'stock',
+        quantity: 1,
+        avgBuyPrice: 120,
+        currency: 'USD',
+      },
+      {
+        id: 'h_btc',
+        symbol: 'BTCUSDT',
+        assetType: 'crypto',
+        quantity: 0.5,
+        avgBuyPrice: 60000,
+        currency: 'USD',
+      },
+      {
+        id: 'h_lit',
+        symbol: 'OKX:LIT-USDT',
+        assetType: 'crypto',
+        quantity: 35.95,
+        avgBuyPrice: 1.5,
+        currency: 'USD',
+      },
+      {
+        id: 'h_grass',
+        symbol: grassDex,
+        assetType: 'crypto',
+        quantity: 985.5,
+        avgBuyPrice: 0.4,
+        currency: 'USD',
+      },
+    ];
+
+    const quotes: Record<string, TickerQuote> = {
+      NVDA: { symbol: 'NVDA', price: 140, changePct: 2, updatedAt: Date.now() },
+      BTCUSDT: { symbol: 'BTCUSDT', price: 90000, changePct: 1, updatedAt: Date.now() },
+      'OKX:LIT-USDT': { symbol: 'OKX:LIT-USDT', price: 2, changePct: 4, updatedAt: Date.now() },
+      [grassDex]: { symbol: grassDex, price: 0.5, changePct: 8, updatedAt: Date.now() },
+    };
+
+    const lookup = buildWatchlistHoldingsLookup(holdings, quotes);
+
+    // Exact stock match
+    const nvdaBadge = resolveWatchlistHoldingBadge('NVDA', lookup);
+    assert.ok(nvdaBadge);
+    assert.equal(nvdaBadge.formattedQty, '1');
+    assert.equal(nvdaBadge.tooltip, 'In Portfolio: 1 NVDA ($140.00)');
+
+    // Cross-quote crypto match: BTCEUR in Watchlist recognizes BTCUSDT in Portfolio
+    const btcEurBadge = resolveWatchlistHoldingBadge('BTCEUR', lookup);
+    assert.ok(btcEurBadge);
+    assert.equal(btcEurBadge.formattedQty, '0.5');
+    assert.equal(btcEurBadge.tooltip, 'In Portfolio: 0.5 BTC ($45,000.00)');
+
+    // OKX match & cross-venue DEX/spot match for LIT
+    const litBadge = resolveWatchlistHoldingBadge('OKX:LIT-USDT', lookup);
+    assert.ok(litBadge);
+    assert.equal(litBadge.formattedQty, '35.95');
+    assert.equal(litBadge.tooltip, 'In Portfolio: 35.95 LIT ($71.90)');
+
+    // DEX pool match for GRASS
+    const grassBadge = resolveWatchlistHoldingBadge(grassDex, lookup);
+    assert.ok(grassBadge);
+    assert.equal(grassBadge.formattedQty, '985.5');
+    assert.equal(grassBadge.tooltip, 'In Portfolio: 985.5 GRASS ($492.75)');
+
+    // Unowned symbol returns null
+    assert.equal(resolveWatchlistHoldingBadge('SOLUSDT', lookup), null);
+  });
 });
+
 

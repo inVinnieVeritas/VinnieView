@@ -1,7 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { RotateCcw, X } from 'lucide-react';
 import type { IndicatorSettings } from '../types/trading';
-import { sanitizePeriods } from '../utils/storage';
+import {
+  DEFAULT_EMA_COLORS,
+  DEFAULT_SMA_COLORS,
+  resolveMovingAverageColors,
+  sanitizePeriods,
+} from '../utils/storage';
 
 interface IndicatorMenuProps {
   isOpen: boolean;
@@ -82,6 +87,45 @@ export function IndicatorMenu({
 
   if (!isOpen) return null;
 
+  const emaResolvedColors = resolveMovingAverageColors(
+    indicators.ema.periods,
+    indicators.ema.colors,
+    DEFAULT_EMA_COLORS
+  );
+  const smaResolvedColors = resolveMovingAverageColors(
+    indicators.sma.periods,
+    indicators.sma.colors,
+    DEFAULT_SMA_COLORS
+  );
+
+  const emaHasCustomColors = emaResolvedColors.some(
+    (c, idx) => c.toLowerCase() !== DEFAULT_EMA_COLORS[idx % DEFAULT_EMA_COLORS.length]
+  );
+  const smaHasCustomColors = smaResolvedColors.some(
+    (c, idx) => c.toLowerCase() !== DEFAULT_SMA_COLORS[idx % DEFAULT_SMA_COLORS.length]
+  );
+
+  const remapColorsForPeriods = (
+    prevPeriods: readonly number[],
+    prevResolvedColors: readonly string[],
+    nextPeriods: readonly number[],
+    defaults: readonly string[],
+    hadCustomColors: boolean
+  ): string[] | undefined => {
+    if (!hadCustomColors) return undefined;
+    const prevByPeriod = new Map<number, string>();
+    prevPeriods.forEach((p, idx) => {
+      prevByPeriod.set(p, prevResolvedColors[idx] ?? defaults[idx % defaults.length]);
+    });
+    const nextColors = nextPeriods.map(
+      (p, idx) => prevByPeriod.get(p) ?? defaults[idx % defaults.length]
+    );
+    const matchesDefaults = nextColors.every(
+      (c, idx) => c.toLowerCase() === defaults[idx % defaults.length]
+    );
+    return matchesDefaults ? undefined : nextColors;
+  };
+
   const commitEmaPeriods = () => {
     const parsed = emaInput
       .split(/[,\s]+/)
@@ -89,9 +133,42 @@ export function IndicatorMenu({
       .filter((n) => Number.isFinite(n));
     const nextPeriods = sanitizePeriods(parsed, [20, 50, 200]);
     setEmaInput(nextPeriods.join(', '));
+    const nextColors = remapColorsForPeriods(
+      indicators.ema.periods,
+      emaResolvedColors,
+      nextPeriods,
+      DEFAULT_EMA_COLORS,
+      emaHasCustomColors
+    );
     onChange({
       ...indicators,
-      ema: { ...indicators.ema, periods: nextPeriods },
+      ema: {
+        enabled: indicators.ema.enabled,
+        periods: nextPeriods,
+        ...(nextColors ? { colors: nextColors } : {}),
+      },
+    });
+  };
+
+  const handleEmaColorChange = (idx: number, hex: string) => {
+    const nextColors = [...emaResolvedColors];
+    nextColors[idx] = hex.toLowerCase();
+    onChange({
+      ...indicators,
+      ema: {
+        ...indicators.ema,
+        colors: nextColors,
+      },
+    });
+  };
+
+  const handleResetEmaColors = () => {
+    onChange({
+      ...indicators,
+      ema: {
+        enabled: indicators.ema.enabled,
+        periods: indicators.ema.periods,
+      },
     });
   };
 
@@ -102,9 +179,42 @@ export function IndicatorMenu({
       .filter((n) => Number.isFinite(n));
     const nextPeriods = sanitizePeriods(parsed, [20, 50]);
     setSmaInput(nextPeriods.join(', '));
+    const nextColors = remapColorsForPeriods(
+      indicators.sma.periods,
+      smaResolvedColors,
+      nextPeriods,
+      DEFAULT_SMA_COLORS,
+      smaHasCustomColors
+    );
     onChange({
       ...indicators,
-      sma: { ...indicators.sma, periods: nextPeriods },
+      sma: {
+        enabled: indicators.sma.enabled,
+        periods: nextPeriods,
+        ...(nextColors ? { colors: nextColors } : {}),
+      },
+    });
+  };
+
+  const handleSmaColorChange = (idx: number, hex: string) => {
+    const nextColors = [...smaResolvedColors];
+    nextColors[idx] = hex.toLowerCase();
+    onChange({
+      ...indicators,
+      sma: {
+        ...indicators.sma,
+        colors: nextColors,
+      },
+    });
+  };
+
+  const handleResetSmaColors = () => {
+    onChange({
+      ...indicators,
+      sma: {
+        enabled: indicators.sma.enabled,
+        periods: indicators.sma.periods,
+      },
     });
   };
 
@@ -253,7 +363,11 @@ export function IndicatorMenu({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <span className="h-2 w-2 rounded-full bg-[#f59e0b]" aria-hidden="true" />
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: emaResolvedColors[0] ?? DEFAULT_EMA_COLORS[0] }}
+                      aria-hidden="true"
+                    />
                     <span>EMA</span>
                   </div>
                   <div className="text-[11px] text-[#787b86]">
@@ -296,6 +410,52 @@ export function IndicatorMenu({
                   Apply
                 </button>
               </div>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <span className="mr-0.5 text-[11px] text-[#868993]">Colors</span>
+                {indicators.ema.periods.map((period, idx) => {
+                  const hex =
+                    emaResolvedColors[idx] ?? DEFAULT_EMA_COLORS[idx % DEFAULT_EMA_COLORS.length];
+                  return (
+                    <label
+                      key={period}
+                      title={`EMA ${period} line color (${hex})`}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-[#2a2e39] bg-[#0b0e11] px-1.5 py-0.5 transition-colors hover:border-[#3b4150]"
+                    >
+                      <span
+                        className="relative h-3.5 w-3.5 shrink-0 overflow-hidden rounded-[3px] border border-white/20"
+                        style={{ backgroundColor: hex }}
+                      >
+                        <input
+                          type="color"
+                          data-testid={`ema-color-${period}`}
+                          aria-label={`EMA ${period} color`}
+                          value={hex}
+                          onChange={(e) => handleEmaColorChange(idx, e.target.value)}
+                          className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                        />
+                      </span>
+                      <span className="font-mono text-[11px] text-[#d1d4dc] tabular-nums">
+                        {period}
+                      </span>
+                    </label>
+                  );
+                })}
+                <button
+                  type="button"
+                  data-testid="reset-ema-colors"
+                  disabled={!emaHasCustomColors}
+                  onClick={handleResetEmaColors}
+                  title="Reset EMA colors to defaults"
+                  className={`ml-auto inline-flex h-6 items-center gap-1 rounded border px-2 text-[11px] font-medium transition-colors ${
+                    emaHasCustomColors
+                      ? 'border-[#2a2e39] bg-[#1e222d] text-[#d1d4dc] hover:border-[#3b4150] hover:text-white'
+                      : 'cursor-not-allowed border-[#1e222d] bg-transparent text-[#434651]'
+                  }`}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Reset</span>
+                </button>
+              </div>
             </div>
 
             {/* SMA */}
@@ -303,7 +463,11 @@ export function IndicatorMenu({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <span className="h-2 w-2 rounded-full bg-[#2962ff]" aria-hidden="true" />
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: smaResolvedColors[0] ?? DEFAULT_SMA_COLORS[0] }}
+                      aria-hidden="true"
+                    />
                     <span>SMA</span>
                   </div>
                   <div className="text-[11px] text-[#787b86]">
@@ -344,6 +508,52 @@ export function IndicatorMenu({
                   className="h-7 rounded border border-[#2a2e39] bg-[#1e222d] px-2.5 text-xs font-medium text-[#d1d4dc] hover:text-white"
                 >
                   Apply
+                </button>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <span className="mr-0.5 text-[11px] text-[#868993]">Colors</span>
+                {indicators.sma.periods.map((period, idx) => {
+                  const hex =
+                    smaResolvedColors[idx] ?? DEFAULT_SMA_COLORS[idx % DEFAULT_SMA_COLORS.length];
+                  return (
+                    <label
+                      key={period}
+                      title={`SMA ${period} line color (${hex})`}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-[#2a2e39] bg-[#0b0e11] px-1.5 py-0.5 transition-colors hover:border-[#3b4150]"
+                    >
+                      <span
+                        className="relative h-3.5 w-3.5 shrink-0 overflow-hidden rounded-[3px] border border-white/20"
+                        style={{ backgroundColor: hex }}
+                      >
+                        <input
+                          type="color"
+                          data-testid={`sma-color-${period}`}
+                          aria-label={`SMA ${period} color`}
+                          value={hex}
+                          onChange={(e) => handleSmaColorChange(idx, e.target.value)}
+                          className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                        />
+                      </span>
+                      <span className="font-mono text-[11px] text-[#d1d4dc] tabular-nums">
+                        {period}
+                      </span>
+                    </label>
+                  );
+                })}
+                <button
+                  type="button"
+                  data-testid="reset-sma-colors"
+                  disabled={!smaHasCustomColors}
+                  onClick={handleResetSmaColors}
+                  title="Reset SMA colors to defaults"
+                  className={`ml-auto inline-flex h-6 items-center gap-1 rounded border px-2 text-[11px] font-medium transition-colors ${
+                    smaHasCustomColors
+                      ? 'border-[#2a2e39] bg-[#1e222d] text-[#d1d4dc] hover:border-[#3b4150] hover:text-white'
+                      : 'cursor-not-allowed border-[#1e222d] bg-transparent text-[#434651]'
+                  }`}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Reset</span>
                 </button>
               </div>
             </div>
@@ -410,7 +620,7 @@ export function IndicatorMenu({
                     <span>RSI</span>
                   </div>
                   <div className="text-[11px] text-[#787b86]">
-                    Relative Strength Index ({indicators.rsi.period})
+                    Wilder&apos;s RSI ({indicators.rsi.period}) · 70/30 bands
                   </div>
                 </div>
                 <ToggleSwitch

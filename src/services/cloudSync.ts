@@ -18,20 +18,31 @@ import type {
   ChartDisplaySettings,
   IndicatorSettings,
   PortfolioHolding,
+  PriceAlert,
+  PushSubscriptionRecord,
   SerializedDrawing,
   TimeframeInterval,
+  WatchlistCollapsedSections,
+  WatchlistFlagColor,
   WorkspaceState,
 } from '../types/trading';
+import {
+  MAX_ALERTS,
+  resolveAlertSource,
+  sanitizePriceAlert,
+} from '../utils/alerts';
 import { sanitizeHoldingsList } from '../utils/portfolio';
 import {
   createDefaultWorkspace,
   MAX_DRAWINGS_PER_SYMBOL,
   migrateLegacyInterval,
   migrateLegacySymbol,
+  sanitizeCollapsedWatchlistSections,
   sanitizeDisplay,
   sanitizeDrawing,
   sanitizeIndicators,
   sanitizeWatchlist,
+  sanitizeWatchlistFlags,
   sanitizeWorkspace,
   symbolToDocKey,
 } from '../utils/storage';
@@ -45,8 +56,11 @@ export interface RemoteWorkspaceMeta {
   activeSymbol: string;
   activeInterval: TimeframeInterval;
   watchlist: string[];
+  watchlistFlags?: Record<string, WatchlistFlagColor>;
+  collapsedWatchlistSections?: WatchlistCollapsedSections;
   indicators: IndicatorSettings;
   display: ChartDisplaySettings;
+  pushSubscription?: PushSubscriptionRecord | null;
   updatedAt: number;
 }
 
@@ -57,6 +71,11 @@ function buildWorkspaceCreatePayload(uid: string, workspace: WorkspaceState) {
     activeSymbol: clean.activeSymbol,
     activeInterval: clean.activeInterval,
     watchlist: clean.watchlist,
+    watchlistFlags: clean.watchlistFlags ?? {},
+    collapsedWatchlistSections: {
+      crypto: Boolean(clean.collapsedWatchlistSections?.crypto),
+      stocks: Boolean(clean.collapsedWatchlistSections?.stocks),
+    },
     indicators: clean.indicators,
     display: clean.display,
     createdAt: serverTimestamp(),
@@ -70,6 +89,11 @@ function buildWorkspaceUpdatePayload(workspace: WorkspaceState) {
     activeSymbol: clean.activeSymbol,
     activeInterval: clean.activeInterval,
     watchlist: clean.watchlist,
+    watchlistFlags: clean.watchlistFlags ?? {},
+    collapsedWatchlistSections: {
+      crypto: Boolean(clean.collapsedWatchlistSections?.crypto),
+      stocks: Boolean(clean.collapsedWatchlistSections?.stocks),
+    },
     indicators: clean.indicators,
     display: clean.display,
     updatedAt: serverTimestamp(),
@@ -138,6 +162,8 @@ export async function loadCloudWorkspace(uid: string): Promise<CloudWorkspaceLoa
     activeSymbol: userData.activeSymbol,
     activeInterval: userData.activeInterval,
     watchlist: userData.watchlist,
+    watchlistFlags: userData.watchlistFlags,
+    collapsedWatchlistSections: userData.collapsedWatchlistSections,
     indicators: userData.indicators,
     display: userData.display,
     drawingsBySymbol,
@@ -151,7 +177,7 @@ export async function loadCloudWorkspace(uid: string): Promise<CloudWorkspaceLoa
 }
 
 /**
- * Live cross-device listener for workspace metadata (watchlist, indicators, display/scale, active symbol/interval).
+ * Live cross-device listener for workspace metadata (watchlist, flags, collapsed sections, indicators, display/scale, active symbol/interval).
  * Ignores snapshots triggered by local pending writes to prevent echo re-renders.
  */
 export function subscribeToWorkspaceMeta(
@@ -168,14 +194,24 @@ export function subscribeToWorkspaceMeta(
 
       const data = snapshot.data();
       const defaults = createDefaultWorkspace();
+      const watchlist = Array.isArray(data.watchlist)
+        ? sanitizeWatchlist(data.watchlist)
+        : defaults.watchlist;
+      const watchlistFlags = sanitizeWatchlistFlags(data.watchlistFlags, watchlist);
+      const collapsedWatchlistSections = sanitizeCollapsedWatchlistSections(
+        data.collapsedWatchlistSections
+      );
       const meta: RemoteWorkspaceMeta = {
         activeSymbol: migrateLegacySymbol(data.activeSymbol) ?? defaults.activeSymbol,
         activeInterval: migrateLegacyInterval(data.activeInterval),
-        watchlist: Array.isArray(data.watchlist)
-          ? sanitizeWatchlist(data.watchlist)
-          : defaults.watchlist,
+        watchlist,
+        ...(watchlistFlags ? { watchlistFlags } : {}),
+        ...(collapsedWatchlistSections ? { collapsedWatchlistSections } : {}),
         indicators: sanitizeIndicators(data.indicators),
         display: sanitizeDisplay(data.display),
+        ...(data.pushSubscription !== undefined
+          ? { pushSubscription: parsePushSubscriptionRecord(data.pushSubscription) }
+          : {}),
         updatedAt:
           data.updatedAt && typeof data.updatedAt.toMillis === 'function'
             ? data.updatedAt.toMillis()
@@ -511,6 +547,242 @@ export async function saveCloudPortfolioHoldings(
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, portfolioPath);
+    }
+  }
+}
+
+function parsePushSubscriptionRecord(raw: unknown): PushSubscriptionRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const endpoint = typeof obj.endpoint === 'string' ? obj.endpoint.trim() : '';
+  if (!endpoint || !endpoint.startsWith('https://') || endpoint.length > 1024) return null;
+
+  const p256dh =
+    typeof obj.p256dh === 'string' && obj.p256dh.trim().length > 0 && obj.p256dh.trim().length <= 256
+      ? obj.p256dh.trim()
+      : undefined;
+  const auth =
+    typeof obj.auth === 'string' && obj.auth.trim().length > 0 && obj.auth.trim().length <= 128
+      ? obj.auth.trim()
+      : undefined;
+  const updatedAt =
+    typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
+      ? Math.trunc(obj.updatedAt)
+      : Date.now();
+
+  return {
+    endpoint,
+    ...(p256dh ? { p256dh } : {}),
+    ...(auth ? { auth } : {}),
+    updatedAt,
+  };
+}
+
+function parseFirestoreAlertDoc(docId: string, data: Record<string, unknown>): PriceAlert | null {
+  const createdAt =
+    data.createdAt && typeof (data.createdAt as { toMillis?: () => number }).toMillis === 'function'
+      ? (data.createdAt as { toMillis: () => number }).toMillis()
+      : Date.now();
+  const updatedAt =
+    data.updatedAt && typeof (data.updatedAt as { toMillis?: () => number }).toMillis === 'function'
+      ? (data.updatedAt as { toMillis: () => number }).toMillis()
+      : createdAt;
+
+  return sanitizePriceAlert({
+    id: docId,
+    symbol: data.symbol,
+    source: data.source,
+    condition: data.condition,
+    targetPrice: data.targetPrice,
+    note: data.note,
+    active: data.active,
+    triggeredAt: data.triggeredAt ?? null,
+    createdAt,
+    updatedAt,
+  });
+}
+
+export async function loadCloudAlerts(uid: string): Promise<PriceAlert[]> {
+  const alertsPath = `users/${uid}/alerts`;
+  const alertsQuery = query(
+    collection(db, 'users', uid, 'alerts'),
+    where('ownerId', '==', uid)
+  );
+
+  let snap;
+  try {
+    snap = await getDocs(alertsQuery);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, alertsPath);
+  }
+
+  const list: PriceAlert[] = [];
+  snap.forEach((docSnap) => {
+    const parsed = parseFirestoreAlertDoc(docSnap.id, docSnap.data());
+    if (parsed) list.push(parsed);
+  });
+
+  return list.sort((a, b) => b.createdAt - a.createdAt).slice(0, MAX_ALERTS);
+}
+
+/**
+ * Live cross-device listener for /users/{uid}/alerts.
+ * Includes where('ownerId', '==', uid) to satisfy Firestore Pillar 8 allow list rule.
+ */
+export function subscribeToAlerts(
+  uid: string,
+  onRemoteAlerts: (alerts: PriceAlert[]) => void,
+  onError?: (error: unknown) => void
+): Unsubscribe {
+  const alertsQuery = query(
+    collection(db, 'users', uid, 'alerts'),
+    where('ownerId', '==', uid)
+  );
+  return onSnapshot(
+    alertsQuery,
+    (snapshot) => {
+      if (snapshot.metadata.hasPendingWrites) return;
+      const list: PriceAlert[] = [];
+      snapshot.forEach((docSnap) => {
+        const parsed = parseFirestoreAlertDoc(docSnap.id, docSnap.data());
+        if (parsed) list.push(parsed);
+      });
+      onRemoteAlerts(list.sort((a, b) => b.createdAt - a.createdAt).slice(0, MAX_ALERTS));
+    },
+    (error) => {
+      onError?.(error);
+    }
+  );
+}
+
+export async function createCloudAlert(
+  uid: string,
+  alert: PriceAlert,
+  workspaceFallback: WorkspaceState
+): Promise<void> {
+  const clean = sanitizePriceAlert(alert);
+  if (!clean) return;
+
+  const userRef = doc(db, 'users', uid);
+  const alertPath = `users/${uid}/alerts/${clean.id}`;
+  const alertRef = doc(db, 'users', uid, 'alerts', clean.id);
+
+  const payload = {
+    ownerId: uid,
+    symbol: clean.symbol,
+    source: resolveAlertSource(clean.symbol),
+    condition: clean.condition,
+    targetPrice: clean.targetPrice,
+    ...(clean.note ? { note: clean.note } : {}),
+    active: clean.active,
+    triggeredAt: clean.triggeredAt,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  let userSnap;
+  try {
+    userSnap = await getDoc(userRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+  }
+
+  if (!userSnap.exists()) {
+    const batch = writeBatch(db);
+    batch.set(userRef, buildWorkspaceCreatePayload(uid, workspaceFallback));
+    batch.set(alertRef, payload);
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, alertPath);
+    }
+    return;
+  }
+
+  try {
+    await setDoc(alertRef, payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, alertPath);
+  }
+}
+
+export async function updateCloudAlert(uid: string, alert: PriceAlert): Promise<void> {
+  const clean = sanitizePriceAlert(alert);
+  if (!clean) return;
+
+  const alertPath = `users/${uid}/alerts/${clean.id}`;
+  const alertRef = doc(db, 'users', uid, 'alerts', clean.id);
+
+  try {
+    await updateDoc(alertRef, {
+      condition: clean.condition,
+      targetPrice: clean.targetPrice,
+      note: clean.note ?? '',
+      active: clean.active,
+      triggeredAt: clean.triggeredAt,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, alertPath);
+  }
+}
+
+export async function deleteCloudAlert(uid: string, alertId: string): Promise<void> {
+  const alertPath = `users/${uid}/alerts/${alertId}`;
+  const alertRef = doc(db, 'users', uid, 'alerts', alertId);
+  try {
+    await deleteDoc(alertRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, alertPath);
+  }
+}
+
+export async function loadCloudPushSubscription(
+  uid: string
+): Promise<PushSubscriptionRecord | null> {
+  const userRef = doc(db, 'users', uid);
+  try {
+    const snap = await getDoc(userRef);
+    if (!snap.exists()) return null;
+    return parsePushSubscriptionRecord(snap.data().pushSubscription);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCloudPushSubscription(
+  uid: string,
+  subscription: PushSubscriptionRecord | null,
+  workspaceFallback: WorkspaceState
+): Promise<void> {
+  const userDocPath = `users/${uid}`;
+  const userRef = doc(db, 'users', uid);
+  const cleanSub = subscription ? parsePushSubscriptionRecord(subscription) : null;
+
+  let existingSnap;
+  try {
+    existingSnap = await getDoc(userRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, userDocPath);
+  }
+
+  if (existingSnap.exists()) {
+    try {
+      await updateDoc(userRef, {
+        pushSubscription: cleanSub,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, userDocPath);
+    }
+  } else {
+    try {
+      await setDoc(userRef, {
+        ...buildWorkspaceCreatePayload(uid, workspaceFallback),
+        pushSubscription: cleanSub,
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, userDocPath);
     }
   }
 }
