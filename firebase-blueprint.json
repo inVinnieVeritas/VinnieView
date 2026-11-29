@@ -38,7 +38,7 @@
         },
         "indicators": {
           "type": "object",
-          "description": "Active indicator toggles, periods, and optional per-period #rrggbb hex colors arrays (1-6 entries) for EMA and SMA (EMA, SMA, BOLL, VWAP, VOL, RSI, MACD)."
+          "description": "Active indicator toggles, periods, optional per-period #rrggbb hex colors, lineWidths (1-4), lineStyles ('solid' | 'dashed' | 'dotted'), and enabledLines booleans (1-6 entries) for EMA and SMA, plus optional legendTypography ({ fontSize: 10-14, fontWeight: 'normal' | 'bold', fontFamily: 'sans' | 'mono' | 'inter' }) across EMA, SMA, BOLL, VWAP, VOL, RSI, MACD."
         },
         "display": {
           "type": "object",

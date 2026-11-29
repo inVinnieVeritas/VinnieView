@@ -13,8 +13,12 @@ import type {
   CandleStyleType,
   ChartDisplaySettings,
   EmojiMarkerExtendData,
+  IndicatorFontFamily,
+  IndicatorFontWeight,
+  IndicatorLegendTypography,
   IndicatorSettings,
   LineStyleType,
+  MovingAverageIndicatorConfig,
   PersistedDrawingToolId,
   PortfolioHolding,
   PriceScaleMode,
@@ -80,6 +84,43 @@ export const DEFAULT_SMA_COLORS = [
   '#14b8a6', // Teal
   '#e879f9', // Fuchsia
 ] as const;
+
+export const TRADINGVIEW_MA_SWATCHES = [
+  '#f59e0b',
+  '#2962ff',
+  '#a855f7',
+  '#38bdf8',
+  '#ec4899',
+  '#089981',
+  '#f23645',
+  '#84cc16',
+  '#f97316',
+  '#ffffff',
+] as const;
+
+export const DEFAULT_MA_LINE_WIDTH = 2;
+
+export const DEFAULT_MA_LINE_STYLE: LineStyleType = 'solid';
+
+export const INDICATOR_FONT_SIZES = [10, 11, 12, 13, 14] as const;
+
+export const DEFAULT_INDICATOR_LEGEND_TYPOGRAPHY: IndicatorLegendTypography = {
+  fontSize: 11,
+  fontWeight: 'normal',
+  fontFamily: 'mono',
+};
+
+export function getIndicatorFontFamilyCss(family: IndicatorFontFamily): string {
+  switch (family) {
+    case 'sans':
+      return 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    case 'inter':
+      return '"Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    case 'mono':
+    default:
+      return '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+  }
+}
 
 const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
 
@@ -265,6 +306,116 @@ export function resolveMovingAverageColors(
   });
 }
 
+export function sanitizeIndicatorLineWidths(
+  widths: unknown,
+  maxLength = 6
+): number[] | undefined {
+  if (!Array.isArray(widths)) return undefined;
+  const limit = Math.max(1, Math.min(6, Math.trunc(maxLength)));
+  const cleaned: number[] = [];
+  for (const entry of widths) {
+    const num = typeof entry === 'number' ? Math.round(entry) : Number.NaN;
+    if (Number.isFinite(num) && num >= 1 && num <= 4) {
+      cleaned.push(num);
+      if (cleaned.length >= limit) break;
+    }
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+export function sanitizeIndicatorLineStyles(
+  styles: unknown,
+  maxLength = 6
+): LineStyleType[] | undefined {
+  if (!Array.isArray(styles)) return undefined;
+  const limit = Math.max(1, Math.min(6, Math.trunc(maxLength)));
+  const cleaned: LineStyleType[] = [];
+  for (const entry of styles) {
+    if (entry === 'solid' || entry === 'dashed' || entry === 'dotted') {
+      cleaned.push(entry);
+      if (cleaned.length >= limit) break;
+    }
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+export function sanitizeIndicatorEnabledLines(
+  flags: unknown,
+  maxLength = 6
+): boolean[] | undefined {
+  if (!Array.isArray(flags)) return undefined;
+  const limit = Math.max(1, Math.min(6, Math.trunc(maxLength)));
+  const cleaned: boolean[] = [];
+  for (const entry of flags) {
+    if (typeof entry === 'boolean') {
+      cleaned.push(entry);
+      if (cleaned.length >= limit) break;
+    }
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+export function sanitizeIndicatorLegendTypography(
+  raw: unknown
+): IndicatorLegendTypography | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const rawSize = typeof obj.fontSize === 'number' ? Math.round(obj.fontSize) : Number.NaN;
+  const fontSize =
+    Number.isFinite(rawSize) && rawSize >= 10 && rawSize <= 14
+      ? rawSize
+      : DEFAULT_INDICATOR_LEGEND_TYPOGRAPHY.fontSize;
+  const fontWeight: IndicatorFontWeight =
+    obj.fontWeight === 'bold' || obj.fontWeight === 'normal'
+      ? obj.fontWeight
+      : DEFAULT_INDICATOR_LEGEND_TYPOGRAPHY.fontWeight;
+  const fontFamily: IndicatorFontFamily =
+    obj.fontFamily === 'sans' || obj.fontFamily === 'mono' || obj.fontFamily === 'inter'
+      ? obj.fontFamily
+      : DEFAULT_INDICATOR_LEGEND_TYPOGRAPHY.fontFamily;
+  return { fontSize, fontWeight, fontFamily };
+}
+
+export function resolveIndicatorLegendTypography(
+  raw?: IndicatorLegendTypography
+): IndicatorLegendTypography {
+  return sanitizeIndicatorLegendTypography(raw) ?? { ...DEFAULT_INDICATOR_LEGEND_TYPOGRAPHY };
+}
+
+export interface ResolvedMovingAverageLine {
+  period: number;
+  color: string;
+  lineWidth: number;
+  lineStyle: LineStyleType;
+  enabled: boolean;
+}
+
+export function resolveMovingAverageLines(
+  config: MovingAverageIndicatorConfig,
+  defaultColors: readonly string[]
+): ResolvedMovingAverageLine[] {
+  const colors = resolveMovingAverageColors(config.periods, config.colors, defaultColors);
+  return config.periods.map((period, idx) => {
+    const rawWidth = config.lineWidths?.[idx];
+    const lineWidth =
+      typeof rawWidth === 'number' && Number.isFinite(rawWidth)
+        ? Math.max(1, Math.min(4, Math.round(rawWidth)))
+        : DEFAULT_MA_LINE_WIDTH;
+    const rawStyle = config.lineStyles?.[idx];
+    const lineStyle: LineStyleType =
+      rawStyle === 'dashed' || rawStyle === 'dotted' ? rawStyle : DEFAULT_MA_LINE_STYLE;
+    const rawEnabled = config.enabledLines?.[idx];
+    const enabled = typeof rawEnabled === 'boolean' ? rawEnabled : true;
+    return {
+      period,
+      color: colors[idx] ?? defaultColors[idx % defaultColors.length],
+      lineWidth,
+      lineStyle,
+      enabled,
+    };
+  });
+}
+
 export function sanitizeEmojiExtendData(raw: unknown): EmojiMarkerExtendData | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -394,19 +545,34 @@ export function sanitizeIndicators(raw: unknown): IndicatorSettings {
 
   const emaPeriods = sanitizePeriods(obj.ema?.periods, defaults.ema.periods);
   const emaColors = sanitizeIndicatorColors(obj.ema?.colors, emaPeriods.length);
+  const emaLineWidths = sanitizeIndicatorLineWidths(obj.ema?.lineWidths, emaPeriods.length);
+  const emaLineStyles = sanitizeIndicatorLineStyles(obj.ema?.lineStyles, emaPeriods.length);
+  const emaEnabledLines = sanitizeIndicatorEnabledLines(obj.ema?.enabledLines, emaPeriods.length);
+
   const smaPeriods = sanitizePeriods(obj.sma?.periods, defaults.sma.periods);
   const smaColors = sanitizeIndicatorColors(obj.sma?.colors, smaPeriods.length);
+  const smaLineWidths = sanitizeIndicatorLineWidths(obj.sma?.lineWidths, smaPeriods.length);
+  const smaLineStyles = sanitizeIndicatorLineStyles(obj.sma?.lineStyles, smaPeriods.length);
+  const smaEnabledLines = sanitizeIndicatorEnabledLines(obj.sma?.enabledLines, smaPeriods.length);
+
+  const legendTypography = sanitizeIndicatorLegendTypography(obj.legendTypography);
 
   return {
     ema: {
       enabled: typeof obj.ema?.enabled === 'boolean' ? obj.ema.enabled : defaults.ema.enabled,
       periods: emaPeriods,
       ...(emaColors ? { colors: emaColors } : {}),
+      ...(emaLineWidths ? { lineWidths: emaLineWidths } : {}),
+      ...(emaLineStyles ? { lineStyles: emaLineStyles } : {}),
+      ...(emaEnabledLines ? { enabledLines: emaEnabledLines } : {}),
     },
     sma: {
       enabled: typeof obj.sma?.enabled === 'boolean' ? obj.sma.enabled : defaults.sma.enabled,
       periods: smaPeriods,
       ...(smaColors ? { colors: smaColors } : {}),
+      ...(smaLineWidths ? { lineWidths: smaLineWidths } : {}),
+      ...(smaLineStyles ? { lineStyles: smaLineStyles } : {}),
+      ...(smaEnabledLines ? { enabledLines: smaEnabledLines } : {}),
     },
     boll: {
       enabled: typeof obj.boll?.enabled === 'boolean' ? obj.boll.enabled : defaults.boll.enabled,
@@ -447,6 +613,7 @@ export function sanitizeIndicators(raw: unknown): IndicatorSettings {
           ? Math.trunc(obj.macd.signal)
           : defaults.macd.signal,
     },
+    ...(legendTypography ? { legendTypography } : {}),
   };
 }
 

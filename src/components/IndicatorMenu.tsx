@@ -1,10 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { RotateCcw, X } from 'lucide-react';
+import { RotateCcw, Settings, X } from 'lucide-react';
 import type { IndicatorSettings } from '../types/trading';
 import {
   DEFAULT_EMA_COLORS,
+  DEFAULT_MA_LINE_STYLE,
+  DEFAULT_MA_LINE_WIDTH,
   DEFAULT_SMA_COLORS,
   resolveMovingAverageColors,
+  resolveMovingAverageLines,
   sanitizePeriods,
 } from '../utils/storage';
 
@@ -12,6 +15,7 @@ interface IndicatorMenuProps {
   isOpen: boolean;
   indicators: IndicatorSettings;
   onChange: (next: IndicatorSettings) => void;
+  onOpenSettings?: (key: 'ema' | 'sma') => void;
   onClose: () => void;
 }
 
@@ -51,6 +55,7 @@ export function IndicatorMenu({
   isOpen,
   indicators,
   onChange,
+  onOpenSettings,
   onClose,
 }: IndicatorMenuProps) {
   const [emaInput, setEmaInput] = useState(indicators.ema.periods.join(', '));
@@ -105,25 +110,41 @@ export function IndicatorMenu({
     (c, idx) => c.toLowerCase() !== DEFAULT_SMA_COLORS[idx % DEFAULT_SMA_COLORS.length]
   );
 
-  const remapColorsForPeriods = (
-    prevPeriods: readonly number[],
-    prevResolvedColors: readonly string[],
-    nextPeriods: readonly number[],
-    defaults: readonly string[],
-    hadCustomColors: boolean
-  ): string[] | undefined => {
-    if (!hadCustomColors) return undefined;
-    const prevByPeriod = new Map<number, string>();
-    prevPeriods.forEach((p, idx) => {
-      prevByPeriod.set(p, prevResolvedColors[idx] ?? defaults[idx % defaults.length]);
-    });
+  const remapMaForPeriods = (
+    target: 'ema' | 'sma',
+    nextPeriods: number[],
+    defaults: readonly string[]
+  ) => {
+    const prevConfig = indicators[target];
+    const prevLines = resolveMovingAverageLines(prevConfig, defaults);
+    const prevByPeriod = new Map(prevLines.map((l) => [l.period, l]));
+
     const nextColors = nextPeriods.map(
-      (p, idx) => prevByPeriod.get(p) ?? defaults[idx % defaults.length]
+      (p, idx) => prevByPeriod.get(p)?.color ?? defaults[idx % defaults.length]
     );
-    const matchesDefaults = nextColors.every(
-      (c, idx) => c.toLowerCase() === defaults[idx % defaults.length]
+    const nextWidths = nextPeriods.map(
+      (p) => prevByPeriod.get(p)?.lineWidth ?? DEFAULT_MA_LINE_WIDTH
     );
-    return matchesDefaults ? undefined : nextColors;
+    const nextStyles = nextPeriods.map(
+      (p) => prevByPeriod.get(p)?.lineStyle ?? DEFAULT_MA_LINE_STYLE
+    );
+    const nextEnabled = nextPeriods.map((p) => prevByPeriod.get(p)?.enabled ?? true);
+
+    const hasCustomColors = nextColors.some(
+      (c, idx) => c.toLowerCase() !== defaults[idx % defaults.length]
+    );
+    const hasCustomWidths = nextWidths.some((w) => w !== DEFAULT_MA_LINE_WIDTH);
+    const hasCustomStyles = nextStyles.some((s) => s !== DEFAULT_MA_LINE_STYLE);
+    const hasCustomEnabled = nextEnabled.some((e) => !e);
+
+    return {
+      enabled: prevConfig.enabled,
+      periods: nextPeriods,
+      ...(hasCustomColors ? { colors: nextColors } : {}),
+      ...(hasCustomWidths ? { lineWidths: nextWidths } : {}),
+      ...(hasCustomStyles ? { lineStyles: nextStyles } : {}),
+      ...(hasCustomEnabled ? { enabledLines: nextEnabled } : {}),
+    };
   };
 
   const commitEmaPeriods = () => {
@@ -133,20 +154,9 @@ export function IndicatorMenu({
       .filter((n) => Number.isFinite(n));
     const nextPeriods = sanitizePeriods(parsed, [20, 50, 200]);
     setEmaInput(nextPeriods.join(', '));
-    const nextColors = remapColorsForPeriods(
-      indicators.ema.periods,
-      emaResolvedColors,
-      nextPeriods,
-      DEFAULT_EMA_COLORS,
-      emaHasCustomColors
-    );
     onChange({
       ...indicators,
-      ema: {
-        enabled: indicators.ema.enabled,
-        periods: nextPeriods,
-        ...(nextColors ? { colors: nextColors } : {}),
-      },
+      ema: remapMaForPeriods('ema', nextPeriods, DEFAULT_EMA_COLORS),
     });
   };
 
@@ -163,12 +173,11 @@ export function IndicatorMenu({
   };
 
   const handleResetEmaColors = () => {
+    const nextEma = { ...indicators.ema };
+    delete nextEma.colors;
     onChange({
       ...indicators,
-      ema: {
-        enabled: indicators.ema.enabled,
-        periods: indicators.ema.periods,
-      },
+      ema: nextEma,
     });
   };
 
@@ -179,20 +188,9 @@ export function IndicatorMenu({
       .filter((n) => Number.isFinite(n));
     const nextPeriods = sanitizePeriods(parsed, [20, 50]);
     setSmaInput(nextPeriods.join(', '));
-    const nextColors = remapColorsForPeriods(
-      indicators.sma.periods,
-      smaResolvedColors,
-      nextPeriods,
-      DEFAULT_SMA_COLORS,
-      smaHasCustomColors
-    );
     onChange({
       ...indicators,
-      sma: {
-        enabled: indicators.sma.enabled,
-        periods: nextPeriods,
-        ...(nextColors ? { colors: nextColors } : {}),
-      },
+      sma: remapMaForPeriods('sma', nextPeriods, DEFAULT_SMA_COLORS),
     });
   };
 
@@ -209,12 +207,11 @@ export function IndicatorMenu({
   };
 
   const handleResetSmaColors = () => {
+    const nextSma = { ...indicators.sma };
+    delete nextSma.colors;
     onChange({
       ...indicators,
-      sma: {
-        enabled: indicators.sma.enabled,
-        periods: indicators.sma.periods,
-      },
+      sma: nextSma,
     });
   };
 
@@ -374,17 +371,30 @@ export function IndicatorMenu({
                     Exponential Moving Average (multi-period)
                   </div>
                 </div>
-                <ToggleSwitch
-                  testId="toggle-ema"
-                  label="Toggle EMA indicator"
-                  checked={indicators.ema.enabled}
-                  onToggle={() =>
-                    onChange({
-                      ...indicators,
-                      ema: { ...indicators.ema, enabled: !indicators.ema.enabled },
-                    })
-                  }
-                />
+                <div className="flex items-center gap-1.5">
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSettings('ema')}
+                      title="EMA Style &amp; Typography Settings"
+                      aria-label="Open EMA Settings"
+                      className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <ToggleSwitch
+                    testId="toggle-ema"
+                    label="Toggle EMA indicator"
+                    checked={indicators.ema.enabled}
+                    onToggle={() =>
+                      onChange({
+                        ...indicators,
+                        ema: { ...indicators.ema, enabled: !indicators.ema.enabled },
+                      })
+                    }
+                  />
+                </div>
               </div>
               <div className="mt-2 flex items-center gap-2">
                 <label htmlFor="ema-periods-input" className="text-[11px] text-[#868993]">
@@ -474,17 +484,30 @@ export function IndicatorMenu({
                     Simple Moving Average (multi-period)
                   </div>
                 </div>
-                <ToggleSwitch
-                  testId="toggle-sma"
-                  label="Toggle SMA indicator"
-                  checked={indicators.sma.enabled}
-                  onToggle={() =>
-                    onChange({
-                      ...indicators,
-                      sma: { ...indicators.sma, enabled: !indicators.sma.enabled },
-                    })
-                  }
-                />
+                <div className="flex items-center gap-1.5">
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSettings('sma')}
+                      title="MA (SMA) Style &amp; Typography Settings"
+                      aria-label="Open MA Settings"
+                      className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <ToggleSwitch
+                    testId="toggle-sma"
+                    label="Toggle SMA indicator"
+                    checked={indicators.sma.enabled}
+                    onToggle={() =>
+                      onChange({
+                        ...indicators,
+                        sma: { ...indicators.sma, enabled: !indicators.sma.enabled },
+                      })
+                    }
+                  />
+                </div>
               </div>
               <div className="mt-2 flex items-center gap-2">
                 <label htmlFor="sma-periods-input" className="text-[11px] text-[#868993]">

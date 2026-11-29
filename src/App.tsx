@@ -96,6 +96,7 @@ import { ChartCanvas, type ChartCanvasHandle } from './components/ChartCanvas';
 import { DrawingToolbar } from './components/DrawingToolbar';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { IndicatorMenu } from './components/IndicatorMenu';
+import { IndicatorSettingsModal } from './components/IndicatorSettingsModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { PortfolioView } from './components/PortfolioView';
 import { OfflineIndicator } from './components/PWAInstallButton';
@@ -154,6 +155,9 @@ function VinnieViewApp() {
 
   const [symbolSearchOpen, setSymbolSearchOpen] = useState(false);
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
+  const [indicatorSettingsTarget, setIndicatorSettingsTarget] = useState<'ema' | 'sma' | null>(
+    null
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [portfolioOpen, setPortfolioOpen] = useState(false);
   const [watchlistOpen, setWatchlistOpen] = useState(() =>
@@ -996,6 +1000,9 @@ function VinnieViewApp() {
         vol: { ...prev.indicators.vol, enabled: false },
         rsi: { ...prev.indicators.rsi, enabled: false },
         macd: { ...prev.indicators.macd, enabled: false },
+        ...(prev.indicators.legendTypography
+          ? { legendTypography: prev.indicators.legendTypography }
+          : {}),
       },
     }));
   }, [updateWorkspaceMeta]);
@@ -1428,7 +1435,12 @@ function VinnieViewApp() {
   const allDrawingsLocked =
     activeSymbolDrawings.length > 0 && activeSymbolDrawings.every((d) => d.lock);
   const anyModalOpen =
-    symbolSearchOpen || indicatorsOpen || settingsOpen || portfolioOpen || alertsOpen;
+    symbolSearchOpen ||
+    indicatorsOpen ||
+    Boolean(indicatorSettingsTarget) ||
+    settingsOpen ||
+    portfolioOpen ||
+    alertsOpen;
 
   const showChartWorkspace = isMobileViewport
     ? mobileTab === 'chart'
@@ -1605,6 +1617,7 @@ function VinnieViewApp() {
             onHistoryStateChange={setHistoryState}
             onToggleIndicatorVisible={handleToggleIndicatorVisible}
             onRemoveIndicator={handleRemoveIndicator}
+            onOpenIndicatorSettings={setIndicatorSettingsTarget}
             onTogglePriceScale={handleTogglePriceScale}
             onSelectInterval={handleSelectInterval}
             onLatestBar={handleLatestBar}
@@ -1767,7 +1780,18 @@ function VinnieViewApp() {
         isOpen={indicatorsOpen}
         indicators={workspace.indicators}
         onChange={handleIndicatorsChange}
+        onOpenSettings={(target) => {
+          setIndicatorsOpen(false);
+          setIndicatorSettingsTarget(target);
+        }}
         onClose={() => setIndicatorsOpen(false)}
+      />
+
+      <IndicatorSettingsModal
+        target={indicatorSettingsTarget}
+        indicators={workspace.indicators}
+        onChange={handleIndicatorsChange}
+        onClose={() => setIndicatorSettingsTarget(null)}
       />
 
       <SettingsModal

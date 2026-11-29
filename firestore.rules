@@ -97,13 +97,74 @@ service cloud.firestore {
         (list.size() < 6 || isValidHexColor(list[5]));
     }
 
+    function isValidLineWidth(val) {
+      return val is int && val >= 1 && val <= 4;
+    }
+
+    function isValidLineWidthList(list) {
+      return list is list &&
+        list.size() >= 1 &&
+        list.size() <= 6 &&
+        isValidLineWidth(list[0]) &&
+        (list.size() < 2 || isValidLineWidth(list[1])) &&
+        (list.size() < 3 || isValidLineWidth(list[2])) &&
+        (list.size() < 4 || isValidLineWidth(list[3])) &&
+        (list.size() < 5 || isValidLineWidth(list[4])) &&
+        (list.size() < 6 || isValidLineWidth(list[5]));
+    }
+
+    function isValidLineStyle(val) {
+      return val is string &&
+        val.size() <= 10 &&
+        val in ['solid', 'dashed', 'dotted'];
+    }
+
+    function isValidLineStyleList(list) {
+      return list is list &&
+        list.size() >= 1 &&
+        list.size() <= 6 &&
+        isValidLineStyle(list[0]) &&
+        (list.size() < 2 || isValidLineStyle(list[1])) &&
+        (list.size() < 3 || isValidLineStyle(list[2])) &&
+        (list.size() < 4 || isValidLineStyle(list[3])) &&
+        (list.size() < 5 || isValidLineStyle(list[4])) &&
+        (list.size() < 6 || isValidLineStyle(list[5]));
+    }
+
+    function isValidBoolList(list) {
+      return list is list &&
+        list.size() >= 1 &&
+        list.size() <= 6 &&
+        list[0] is bool &&
+        (list.size() < 2 || list[1] is bool) &&
+        (list.size() < 3 || list[2] is bool) &&
+        (list.size() < 4 || list[3] is bool) &&
+        (list.size() < 5 || list[4] is bool) &&
+        (list.size() < 6 || list[5] is bool);
+    }
+
+    function isValidLegendTypography(typo) {
+      return typo is map &&
+        typo.keys().hasAll(['fontSize', 'fontWeight', 'fontFamily']) &&
+        typo.keys().hasOnly(['fontSize', 'fontWeight', 'fontFamily']) &&
+        typo.fontSize is int &&
+        typo.fontSize >= 10 &&
+        typo.fontSize <= 14 &&
+        typo.fontWeight is string &&
+        typo.fontWeight.size() <= 10 &&
+        typo.fontWeight in ['normal', 'bold'] &&
+        typo.fontFamily is string &&
+        typo.fontFamily.size() <= 10 &&
+        typo.fontFamily in ['sans', 'mono', 'inter'];
+    }
+
     function isValidIndicatorConfig(ind) {
       return ind is map &&
         ind.keys().hasAll(['ema', 'sma', 'boll', 'vol', 'rsi', 'macd']) &&
-        ind.keys().hasOnly(['ema', 'sma', 'boll', 'vwap', 'vol', 'rsi', 'macd']) &&
+        ind.keys().hasOnly(['ema', 'sma', 'boll', 'vwap', 'vol', 'rsi', 'macd', 'legendTypography']) &&
         ind.ema is map &&
         ind.ema.keys().hasAll(['enabled', 'periods']) &&
-        ind.ema.keys().hasOnly(['enabled', 'periods', 'colors']) &&
+        ind.ema.keys().hasOnly(['enabled', 'periods', 'colors', 'lineWidths', 'lineStyles', 'enabledLines']) &&
         ind.ema.enabled is bool &&
         ind.ema.periods is list &&
         ind.ema.periods.size() >= 1 &&
@@ -112,9 +173,12 @@ service cloud.firestore {
         ind.ema.periods[0] >= 2 &&
         ind.ema.periods[0] <= 500 &&
         (!('colors' in ind.ema) || isValidColorList(ind.ema.colors)) &&
+        (!('lineWidths' in ind.ema) || isValidLineWidthList(ind.ema.lineWidths)) &&
+        (!('lineStyles' in ind.ema) || isValidLineStyleList(ind.ema.lineStyles)) &&
+        (!('enabledLines' in ind.ema) || isValidBoolList(ind.ema.enabledLines)) &&
         ind.sma is map &&
         ind.sma.keys().hasAll(['enabled', 'periods']) &&
-        ind.sma.keys().hasOnly(['enabled', 'periods', 'colors']) &&
+        ind.sma.keys().hasOnly(['enabled', 'periods', 'colors', 'lineWidths', 'lineStyles', 'enabledLines']) &&
         ind.sma.enabled is bool &&
         ind.sma.periods is list &&
         ind.sma.periods.size() >= 1 &&
@@ -123,6 +187,9 @@ service cloud.firestore {
         ind.sma.periods[0] >= 2 &&
         ind.sma.periods[0] <= 500 &&
         (!('colors' in ind.sma) || isValidColorList(ind.sma.colors)) &&
+        (!('lineWidths' in ind.sma) || isValidLineWidthList(ind.sma.lineWidths)) &&
+        (!('lineStyles' in ind.sma) || isValidLineStyleList(ind.sma.lineStyles)) &&
+        (!('enabledLines' in ind.sma) || isValidBoolList(ind.sma.enabledLines)) &&
         ind.boll is map &&
         ind.boll.keys().hasAll(['enabled', 'period', 'stdDev']) &&
         ind.boll.keys().hasOnly(['enabled', 'period', 'stdDev']) &&
@@ -165,7 +232,8 @@ service cloud.firestore {
         ind.macd.slow <= 200 &&
         ind.macd.signal is int &&
         ind.macd.signal >= 2 &&
-        ind.macd.signal <= 100;
+        ind.macd.signal <= 100 &&
+        (!('legendTypography' in ind) || isValidLegendTypography(ind.legendTypography));
     }
 
     function isValidDisplaySettings(disp) {

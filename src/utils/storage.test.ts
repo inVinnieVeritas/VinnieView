@@ -13,7 +13,9 @@ import {
   migrateLegacyInterval,
   migrateLegacySymbol,
   nextWatchlistFlagColor,
+  resolveIndicatorLegendTypography,
   resolveMovingAverageColors,
+  resolveMovingAverageLines,
   sanitizeCollapsedWatchlistSections,
   sanitizeDrawing,
   sanitizeIndicatorColors,
@@ -324,17 +326,60 @@ describe('Workspace migration, sanitization, and backup validation', () => {
     // All-invalid colors array collapses to undefined so no empty array is sent to Firestore
     assert.equal(sanitizeIndicatorColors(['bad', '#123', 123]), undefined);
 
-    // Backup round-trip preserves custom EMA/SMA colors
+    // Backup round-trip preserves custom EMA/SMA colors, line widths, styles, enabledLines, and legendTypography
     const ws = createDefaultWorkspace();
     ws.indicators.ema.colors = ['#ff5500', '#00cc88', '#ffffff'];
+    ws.indicators.ema.lineWidths = [1, 3, 4];
+    ws.indicators.ema.lineStyles = ['solid', 'dashed', 'dotted'];
+    ws.indicators.ema.enabledLines = [true, false, true];
     ws.indicators.sma.colors = ['#eab308', '#f43f5e'];
+    ws.indicators.sma.lineWidths = [2, 4];
+    ws.indicators.sma.lineStyles = ['dotted', 'dashed'];
+    ws.indicators.sma.enabledLines = [false, true];
+    ws.indicators.legendTypography = {
+      fontSize: 13,
+      fontWeight: 'bold',
+      fontFamily: 'inter',
+    };
     const backup = buildWorkspaceBackup(ws);
     const parsed = validateWorkspaceBackup(JSON.stringify(backup));
     assert.equal(parsed.ok, true);
     if (parsed.ok) {
       assert.deepEqual(parsed.workspace.indicators.ema.colors, ['#ff5500', '#00cc88', '#ffffff']);
+      assert.deepEqual(parsed.workspace.indicators.ema.lineWidths, [1, 3, 4]);
+      assert.deepEqual(parsed.workspace.indicators.ema.lineStyles, ['solid', 'dashed', 'dotted']);
+      assert.deepEqual(parsed.workspace.indicators.ema.enabledLines, [true, false, true]);
       assert.deepEqual(parsed.workspace.indicators.sma.colors, ['#eab308', '#f43f5e']);
+      assert.deepEqual(parsed.workspace.indicators.sma.lineWidths, [2, 4]);
+      assert.deepEqual(parsed.workspace.indicators.sma.lineStyles, ['dotted', 'dashed']);
+      assert.deepEqual(parsed.workspace.indicators.sma.enabledLines, [false, true]);
+      assert.deepEqual(parsed.workspace.indicators.legendTypography, {
+        fontSize: 13,
+        fontWeight: 'bold',
+        fontFamily: 'inter',
+      });
+
+      const resolvedEma = resolveMovingAverageLines(parsed.workspace.indicators.ema, DEFAULT_EMA_COLORS);
+      assert.equal(resolvedEma.length, 3);
+      assert.deepEqual(resolvedEma[1], {
+        period: 50,
+        color: '#00cc88',
+        lineWidth: 3,
+        lineStyle: 'dashed',
+        enabled: false,
+      });
     }
+
+    // Legacy workspaces without lineWidths/lineStyles/enabledLines/legendTypography stay clean and resolve safely
+    assert.equal('lineWidths' in legacyIndicators.ema, false);
+    assert.equal('lineStyles' in legacyIndicators.ema, false);
+    assert.equal('enabledLines' in legacyIndicators.ema, false);
+    assert.equal('legendTypography' in legacyIndicators, false);
+    assert.deepEqual(resolveIndicatorLegendTypography(legacyIndicators.legendTypography), {
+      fontSize: 11,
+      fontWeight: 'normal',
+      fontFamily: 'mono',
+    });
   });
 
   it('cycles watchlist flag colors and categorizes symbols into crypto (including DEX) and stocks sections', () => {

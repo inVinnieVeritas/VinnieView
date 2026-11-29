@@ -65,9 +65,20 @@ test('firestore.rules validates Binance, OKX, DEX, and stock/ETF symbols, portfo
   assert.match(rulesContent, /'crypto', 'stock'/);
   assert.match(rulesContent, /isValidHexColor/);
   assert.match(rulesContent, /isValidColorList/);
-  assert.match(rulesContent, /hasOnly\(\['enabled', 'periods', 'colors'\]\)/);
+  assert.match(rulesContent, /isValidLineWidthList/);
+  assert.match(rulesContent, /isValidLineStyleList/);
+  assert.match(rulesContent, /isValidBoolList/);
+  assert.match(rulesContent, /isValidLegendTypography/);
+  assert.match(
+    rulesContent,
+    /hasOnly\(\['enabled', 'periods', 'colors', 'lineWidths', 'lineStyles', 'enabledLines'\]\)/
+  );
   assert.match(rulesContent, /!\('colors' in ind\.ema\) \|\| isValidColorList\(ind\.ema\.colors\)/);
   assert.match(rulesContent, /!\('colors' in ind\.sma\) \|\| isValidColorList\(ind\.sma\.colors\)/);
+  assert.match(
+    rulesContent,
+    /!\('legendTypography' in ind\) \|\| isValidLegendTypography\(ind\.legendTypography\)/
+  );
   assert.match(rulesContent, /isValidWatchlistFlags/);
   assert.match(rulesContent, /isValidCollapsedWatchlistSections/);
   assert.match(rulesContent, /\['red', 'blue', 'green', 'amber'\]/);

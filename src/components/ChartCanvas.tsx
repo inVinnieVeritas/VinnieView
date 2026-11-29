@@ -18,6 +18,7 @@ import type {
   DrawingToolId,
   EmojiMarkerExtendData,
   IndicatorKey,
+  IndicatorLegendTypography,
   IndicatorSettings,
   LineStyleType,
   MagnetMode,
@@ -75,9 +76,12 @@ import {
   DEFAULT_EMOJI_COLOR,
   DEFAULT_EMOJI_FONT_SIZE,
   DEFAULT_SMA_COLORS,
-  resolveMovingAverageColors,
+  getIndicatorFontFamilyCss,
+  resolveIndicatorLegendTypography,
+  resolveMovingAverageLines,
   sanitizeDrawing,
   sanitizeEmojiExtendData,
+  type ResolvedMovingAverageLine,
 } from '../utils/storage';
 import { ChartIndicatorLegend } from './ChartIndicatorLegend';
 import { FloatingDrawingToolbar } from './FloatingDrawingToolbar';
@@ -149,6 +153,7 @@ interface ChartCanvasProps {
   onHistoryStateChange?: (state: { canUndo: boolean; canRedo: boolean }) => void;
   onToggleIndicatorVisible: (key: IndicatorKey) => void;
   onRemoveIndicator: (key: IndicatorKey) => void;
+  onOpenIndicatorSettings?: (key: 'ema' | 'sma') => void;
   onTogglePriceScale: () => void;
   onSelectInterval: (interval: TimeframeInterval) => void;
   onLatestBar?: (bar: OhlcBar) => void;
@@ -286,8 +291,12 @@ function serializeOverlay(overlay: Overlay): SerializedDrawing | null {
 function buildChartStyles(
   display: ChartDisplaySettings,
   pricePrecision: number,
-  symbol: string
+  symbol: string,
+  legendTypography?: IndicatorLegendTypography
 ): DeepPartial<Styles> {
+  const typo = resolveIndicatorLegendTypography(legendTypography);
+  const indicatorFontFamily = getIndicatorFontFamilyCss(typo.fontFamily);
+  const indicatorFontWeight = typo.fontWeight === 'bold' ? '700' : 'normal';
   return {
     grid: {
       show: display.showGrid,
@@ -472,13 +481,15 @@ function buildChartStyles(
           show: true,
           showName: true,
           showParams: true,
-          size: 11,
-          family: 'JetBrains Mono, monospace',
+          size: typo.fontSize,
+          weight: indicatorFontWeight,
+          family: indicatorFontFamily,
           color: '#787b86',
         },
         legend: {
-          size: 11,
-          family: 'JetBrains Mono, monospace',
+          size: typo.fontSize,
+          weight: indicatorFontWeight,
+          family: indicatorFontFamily,
           color: '#d1d4dc',
         },
       },
@@ -607,6 +618,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       onHistoryStateChange,
       onToggleIndicatorVisible,
       onRemoveIndicator,
+      onOpenIndicatorSettings,
       onTogglePriceScale,
       onSelectInterval,
       onLatestBar,
@@ -1463,7 +1475,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
       const chart = init(el, {
         locale: 'en-US',
-        styles: buildChartStyles(display, pricePrecision, symbol),
+        styles: buildChartStyles(display, pricePrecision, symbol, indicators.legendTypography),
         formatter: {
           formatExtendText: ({ type, data }) => {
             if (type !== 'last_price') return '';
@@ -1816,10 +1828,12 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       }
     }, [drawingsRevision, savedDrawings, renderOverlaysFromSnapshot, notifyHistoryState]);
 
-    // Update chart display styles (grid, candle type, tooltip symbol & precision)
+    // Update chart display styles (grid, candle type, indicator legend typography, tooltip symbol & precision)
     useEffect(() => {
-      chartRef.current?.setStyles(buildChartStyles(display, pricePrecision, symbol));
-    }, [display, pricePrecision, symbol]);
+      chartRef.current?.setStyles(
+        buildChartStyles(display, pricePrecision, symbol, indicators.legendTypography)
+      );
+    }, [display, pricePrecision, symbol, indicators.legendTypography]);
 
     // Update price-axis scale (Normal, Logarithmic, or Percentage) & clean tick formatter
     useEffect(() => {
@@ -1842,10 +1856,10 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         enabled: boolean,
         calcParams: number[],
         shortName?: string,
-        lineColors?: string[]
+        lineConfigs?: ResolvedMovingAverageLine[]
       ) => {
         const existing = chart.getIndicators({ id, paneId: 'candle_pane' })[0];
-        if (!enabled) {
+        if (!enabled || (lineConfigs && lineConfigs.length === 0)) {
           if (existing) {
             chart.removeIndicator({ id, paneId: 'candle_pane' });
           }
@@ -1856,14 +1870,19 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           tooltip: {
             showRule: 'none' as const,
           },
-          ...(lineColors && lineColors.length > 0
+          ...(lineConfigs && lineConfigs.length > 0
             ? {
-                lines: lineColors.map((color) => ({
-                  style: 'solid' as const,
+                lines: lineConfigs.map((line) => ({
+                  style: line.lineStyle === 'solid' ? ('solid' as const) : ('dashed' as const),
                   smooth: false,
-                  size: 1.5,
-                  dashedValue: [2, 2],
-                  color,
+                  size: line.lineWidth,
+                  dashedValue:
+                    line.lineStyle === 'dotted'
+                      ? [2, 3]
+                      : line.lineStyle === 'dashed'
+                        ? [6, 4]
+                        : [0, 0],
+                  color: line.color,
                 })),
               }
             : {}),
@@ -1895,6 +1914,22 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         }
       };
 
+      const typo = resolveIndicatorLegendTypography(indicators.legendTypography);
+      const subPaneTooltipStyles = {
+        tooltip: {
+          title: {
+            size: typo.fontSize,
+            weight: typo.fontWeight === 'bold' ? '700' : 'normal',
+            family: getIndicatorFontFamilyCss(typo.fontFamily),
+          },
+          legend: {
+            size: typo.fontSize,
+            weight: typo.fontWeight === 'bold' ? '700' : 'normal',
+            family: getIndicatorFontFamilyCss(typo.fontFamily),
+          },
+        },
+      };
+
       const syncSubPaneIndicator = (
         key: IndicatorKey,
         id: string,
@@ -1919,6 +1954,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             paneId,
             calcParams,
             visible: !hidden[key],
+            styles: subPaneTooltipStyles,
           });
         } else {
           chart.createIndicator(
@@ -1928,6 +1964,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               paneId,
               calcParams,
               visible: !hidden[key],
+              styles: subPaneTooltipStyles,
             },
             false
           );
@@ -1935,34 +1972,32 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         }
       };
 
-      const emaLineColors = resolveMovingAverageColors(
-        indicators.ema.periods,
-        indicators.ema.colors,
+      const activeEmaLines = resolveMovingAverageLines(
+        indicators.ema,
         DEFAULT_EMA_COLORS
-      );
-      const smaLineColors = resolveMovingAverageColors(
-        indicators.sma.periods,
-        indicators.sma.colors,
+      ).filter((line) => line.enabled);
+      const activeSmaLines = resolveMovingAverageLines(
+        indicators.sma,
         DEFAULT_SMA_COLORS
-      );
+      ).filter((line) => line.enabled);
 
       syncOverlayIndicator(
         'ema',
         'ind_ema',
         'EMA',
         indicators.ema.enabled,
-        indicators.ema.periods,
+        activeEmaLines.map((l) => l.period),
         'EMA',
-        emaLineColors
+        activeEmaLines
       );
       syncOverlayIndicator(
         'sma',
         'ind_sma',
         'SMA',
         indicators.sma.enabled,
-        indicators.sma.periods,
-        'SMA',
-        smaLineColors
+        activeSmaLines.map((l) => l.period),
+        'MA',
+        activeSmaLines
       );
       syncOverlayIndicator(
         'boll',
@@ -2314,6 +2349,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             hiddenIndicators={hiddenIndicators}
             onToggleVisible={onToggleIndicatorVisible}
             onRemove={onRemoveIndicator}
+            onOpenSettings={onOpenIndicatorSettings}
           />
 
           {/* Floating Drawing Properties Toolbar */}

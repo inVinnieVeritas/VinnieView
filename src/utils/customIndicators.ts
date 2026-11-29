@@ -80,8 +80,9 @@ function buildSmaFigures(params: readonly number[]): Array<IndicatorFigure<SmaPo
         const lineStyle = indicator.styles?.lines?.[idx];
         return {
           color: lineStyle?.color ?? fallbackColor,
-          size: lineStyle?.size ?? 1.5,
+          size: lineStyle?.size ?? 2,
           style: lineStyle?.style ?? 'solid',
+          ...(lineStyle?.dashedValue ? { dashedValue: lineStyle.dashedValue } : {}),
         };
       },
     };

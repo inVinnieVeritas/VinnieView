@@ -194,17 +194,28 @@ export interface SerializedDrawing {
 
 export type IndicatorKey = 'ema' | 'sma' | 'boll' | 'vwap' | 'vol' | 'rsi' | 'macd';
 
+export type IndicatorFontFamily = 'sans' | 'mono' | 'inter';
+
+export type IndicatorFontWeight = 'normal' | 'bold';
+
+export interface IndicatorLegendTypography {
+  fontSize: number;
+  fontWeight: IndicatorFontWeight;
+  fontFamily: IndicatorFontFamily;
+}
+
+export interface MovingAverageIndicatorConfig {
+  enabled: boolean;
+  periods: number[];
+  colors?: string[];
+  lineWidths?: number[];
+  lineStyles?: LineStyleType[];
+  enabledLines?: boolean[];
+}
+
 export interface IndicatorSettings {
-  ema: {
-    enabled: boolean;
-    periods: number[];
-    colors?: string[];
-  };
-  sma: {
-    enabled: boolean;
-    periods: number[];
-    colors?: string[];
-  };
+  ema: MovingAverageIndicatorConfig;
+  sma: MovingAverageIndicatorConfig;
   boll: {
     enabled: boolean;
     period: number;
@@ -226,6 +237,7 @@ export interface IndicatorSettings {
     slow: number;
     signal: number;
   };
+  legendTypography?: IndicatorLegendTypography;
 }
 
 export type CandleStyleType = 'candle_solid' | 'candle_stroke' | 'area';
