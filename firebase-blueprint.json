@@ -22,7 +22,7 @@
         "activeInterval": {
           "type": "string",
           "description": "Currently selected candle timeframe.",
-          "enum": ["1m", "5m", "15m", "1h", "4h", "1d", "1w"]
+          "enum": ["1m", "5m", "15m", "1h", "4h", "1d", "1w", "1M"]
         },
         "watchlist": {
           "type": "array",
@@ -114,7 +114,7 @@
         },
         "holdings": {
           "type": "array",
-          "description": "List of portfolio holding objects ({ id, symbol, assetType, quantity, avgBuyPrice, currency, notes? }, up to 200 items)."
+          "description": "List of portfolio holding objects ({ id, symbol, assetType, quantity, avgBuyPrice, currency, notes?, realizedPnl?, transactions?: Array<{ id, type: 'buy' | 'sell', quantity, price, fee, date, notes? }> }, up to 200 holdings, up to 100 transactions per holding)."
         },
         "createdAt": {
           "type": "string",

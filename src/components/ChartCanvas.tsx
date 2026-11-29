@@ -43,6 +43,7 @@ import {
   type DrawingHistoryState,
 } from '../utils/drawingHistory';
 import {
+  computeAutoFitBarSpace,
   dedupeOlderBars,
   formatPrice,
   formatSymbolDisplay,
@@ -108,6 +109,7 @@ export interface ChartCanvasHandle {
   clearAllDrawings: () => void;
   toggleLockAllDrawings: () => void;
   cancelActiveTool: () => void;
+  resetView: () => void;
   undo: () => void;
   redo: () => void;
 }
@@ -587,6 +589,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
     // Refs to prevent stale closures inside klinecharts callbacks
     const symbolRef = useRef(symbol);
+    const displayRef = useRef(display);
     const activeToolRef = useRef(activeTool);
     const magnetModeRef = useRef(magnetMode);
     const stayInDrawingModeRef = useRef(stayInDrawingMode);
@@ -624,6 +627,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const clipboardRef = useRef<SerializedDrawing | null>(null);
 
     symbolRef.current = symbol;
+    displayRef.current = display;
     activeToolRef.current = activeTool;
     magnetModeRef.current = magnetMode;
     stayInDrawingModeRef.current = stayInDrawingMode;
@@ -1133,6 +1137,62 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       commitCurrentOverlays();
     }, [readCurrentSerializedOverlays, commitCurrentOverlays]);
 
+    const applyAutoFit = useCallback((loadedBarCount: number, scrollDurationMs = 0) => {
+      const chart = chartRef.current;
+      if (!chart || loadedBarCount <= 0) return;
+
+      const mainSize = chart.getSize('candle_pane', 'main');
+      const paneWidth =
+        mainSize && mainSize.width > 0
+          ? mainSize.width
+          : containerRef.current?.clientWidth || 800;
+
+      const barSpace = computeAutoFitBarSpace(paneWidth, loadedBarCount);
+      chart.setBarSpace(barSpace);
+      chart.setOffsetRightDistance(60);
+      chart.scrollToRealTime(scrollDurationMs);
+    }, []);
+
+    const resetChartView = useCallback(() => {
+      const chart = chartRef.current;
+      if (!chart) return;
+      chart.overrideYAxis({
+        paneId: 'candle_pane',
+        name: displayRef.current.priceScale,
+      });
+      const currentCount = chart.getDataList().length;
+      if (currentCount > 0) {
+        applyAutoFit(currentCount, 200);
+      } else {
+        chart.scrollToRealTime(200);
+      }
+    }, [applyAutoFit]);
+
+    const handleCanvasDoubleClick = useCallback(
+      (e: React.MouseEvent<HTMLDivElement>) => {
+        const chart = chartRef.current;
+        const el = containerRef.current;
+        if (!chart || !el) return;
+
+        const rect = el.getBoundingClientRect();
+        const localX = e.clientX - rect.left;
+        const localY = e.clientY - rect.top;
+        const mainSize = chart.getSize('candle_pane', 'main');
+        const rightAxisStartX =
+          mainSize && mainSize.width > 0
+            ? mainSize.left + mainSize.width
+            : Math.max(0, rect.width - 72);
+        const paneTop = mainSize ? mainSize.top : 0;
+        const paneBottom =
+          mainSize && mainSize.height > 0 ? mainSize.top + mainSize.height : rect.height;
+
+        if (localX >= rightAxisStartX && localY >= paneTop && localY <= paneBottom) {
+          resetChartView();
+        }
+      },
+      [resetChartView]
+    );
+
     useImperativeHandle(
       ref,
       () => ({
@@ -1144,6 +1204,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           onActiveToolChangeRef.current('cursor');
           setSelectedDrawing(null);
         },
+        resetView: resetChartView,
         undo: handleUndo,
         redo: handleRedo,
       }),
@@ -1152,6 +1213,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         clearAllDrawings,
         toggleLockAllDrawings,
         cancelPendingOverlay,
+        resetChartView,
         handleUndo,
         handleRedo,
       ]
@@ -1252,8 +1314,13 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               });
               setLoadingBars(false);
 
-              // Restore drawings after data is loaded so timestamps map cleanly across timeframes
+              // Auto-fit zoom/spacing for newly loaded symbol or timeframe & restore drawings
               window.requestAnimationFrame(() => {
+                chart.overrideYAxis({
+                  paneId: 'candle_pane',
+                  name: displayRef.current.priceScale,
+                });
+                applyAutoFit(bars.length, 0);
                 renderOverlaysFromSnapshot(savedDrawingsRef.current);
               });
             } catch (err) {
@@ -1809,6 +1876,13 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           return;
         }
 
+        // Reset View / Auto-Fit: Alt+R
+        if (e.altKey && !mod && key === 'r') {
+          e.preventDefault();
+          resetChartView();
+          return;
+        }
+
         if (e.key === 'Escape') {
           if (completedMeasureActiveRef.current) {
             clearTemporaryMeasure();
@@ -1839,6 +1913,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       handleUndo,
       handleRedo,
       createOffsetDuplicate,
+      resetChartView,
     ]);
 
     // Handle updates from FloatingDrawingToolbar (color, line style, thickness, lock, note text, emoji size)
@@ -1998,31 +2073,44 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           <div
             ref={containerRef}
             data-testid="klinechart-canvas"
+            onDoubleClick={handleCanvasDoubleClick}
             className={`relative z-[1] h-full w-full touch-none bg-transparent ${
               activeTool === 'simpleAnnotation' ? 'cursor-text' : ''
             }`}
           />
 
-          {/* Bottom-Right Log / Normal Price-Axis Scale Toggle */}
-          <button
-            type="button"
-            data-testid="price-scale-toggle"
-            aria-label={
-              isLogScale
-                ? 'Price axis scale: Logarithmic. Click to switch to Normal scale'
-                : 'Price axis scale: Normal. Click to switch to Logarithmic scale'
-            }
-            aria-pressed={isLogScale}
-            title={isLogScale ? 'Switch to Normal linear scale' : 'Switch to Logarithmic scale'}
-            onClick={onTogglePriceScale}
-            className={`absolute right-1.5 bottom-1 z-20 flex h-5 min-w-[46px] items-center justify-center rounded border px-1.5 font-mono text-[10px] font-semibold tracking-tight transition-colors select-none ${
-              isLogScale
-                ? 'border-[#2962ff] bg-[#2962ff]/25 text-[#5b8cff] hover:bg-[#2962ff]/35'
-                : 'border-[#2a2e39] bg-[#1e222d]/95 text-[#d1d4dc] hover:border-[#3b4150] hover:text-white'
-            }`}
-          >
-            {isLogScale ? 'Log' : 'Normal'}
-          </button>
+          {/* Bottom-Right Auto / Reset View & Log / Normal Price-Axis Scale Controls */}
+          <div className="absolute right-1.5 bottom-1 z-20 flex items-center gap-1 select-none">
+            <button
+              type="button"
+              data-testid="reset-view-btn"
+              aria-label="Reset View and Auto-Fit chart (Alt+R)"
+              title="Reset View / Auto-Fit (Alt+R)"
+              onClick={resetChartView}
+              className="flex h-5 items-center justify-center rounded border border-[#2a2e39] bg-[#1e222d]/95 px-1.5 font-mono text-[10px] font-semibold tracking-tight text-[#d1d4dc] transition-colors hover:border-[#3b4150] hover:text-white"
+            >
+              Auto
+            </button>
+            <button
+              type="button"
+              data-testid="price-scale-toggle"
+              aria-label={
+                isLogScale
+                  ? 'Price axis scale: Logarithmic. Click to switch to Normal scale'
+                  : 'Price axis scale: Normal. Click to switch to Logarithmic scale'
+              }
+              aria-pressed={isLogScale}
+              title={isLogScale ? 'Switch to Normal linear scale' : 'Switch to Logarithmic scale'}
+              onClick={onTogglePriceScale}
+              className={`flex h-5 min-w-[46px] items-center justify-center rounded border px-1.5 font-mono text-[10px] font-semibold tracking-tight transition-colors ${
+                isLogScale
+                  ? 'border-[#2962ff] bg-[#2962ff]/25 text-[#5b8cff] hover:bg-[#2962ff]/35'
+                  : 'border-[#2a2e39] bg-[#1e222d]/95 text-[#d1d4dc] hover:border-[#3b4150] hover:text-white'
+              }`}
+            >
+              {isLogScale ? 'Log' : 'Normal'}
+            </button>
+          </div>
         </div>
       </main>
     );

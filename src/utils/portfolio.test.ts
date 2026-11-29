@@ -2,14 +2,23 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { PortfolioHolding, TickerQuote } from '../types/trading';
 import {
+  addTransactionToHolding,
   applyBuyTransaction,
   applySellTransaction,
   areHoldingsEqual,
+  buildAssetsCsv,
+  buildTransactionsCsv,
   computeHoldingValuation,
+  computePortfolioDashboardSummary,
   computePortfolioSummary,
+  deleteTransactionFromHolding,
+  escapeCsvCell,
+  getEffectiveTransactionsForHolding,
   mergeHoldings,
+  recalculateFromTransactions,
   sanitizeHolding,
   sanitizeHoldingsList,
+  updateTransactionInHolding,
 } from './portfolio';
 import { buildWorkspaceBackup, createDefaultWorkspace, validateWorkspaceBackup } from './storage';
 
@@ -240,4 +249,149 @@ describe('Portfolio & Holdings utilities', () => {
     assert.equal(summary.totalPnl, 305);
     assert.equal(summary.pricedCount, 2);
   });
+
+  it('computes weighted-average cost basis and realized PnL across buy/sell/edit/delete transactions', () => {
+    // Start with a legacy holding (no transactions array)
+    const legacy: PortfolioHolding = {
+      id: 'h_eth',
+      symbol: 'ETHUSDT',
+      assetType: 'crypto',
+      quantity: 2,
+      avgBuyPrice: 2000,
+      currency: 'USD',
+    };
+
+    // Legacy holding surfaces as a synthetic Buy row
+    const legacyRows = getEffectiveTransactionsForHolding(legacy);
+    assert.equal(legacyRows.length, 1);
+    assert.equal(legacyRows[0].isLegacySynthetic, true);
+
+    // Add a second Buy of 2 ETH @ $3000 with $20 fee -> total cost = 4000 + 6020 = 10020 / 4 = 2505
+    const afterBuy = addTransactionToHolding(legacy, {
+      type: 'buy',
+      quantity: 2,
+      price: 3000,
+      fee: 20,
+      date: 1_700_000_000_000,
+    });
+    assert.ok(afterBuy);
+    assert.equal(afterBuy.quantity, 4);
+    assert.equal(afterBuy.avgBuyPrice, 2505);
+    assert.equal(afterBuy.transactions?.length, 2);
+
+    // Sell 1 ETH @ $3505 with $5 fee -> realized PnL = (3505 - 2505) * 1 - 5 = +995
+    const afterSell = addTransactionToHolding(afterBuy, {
+      type: 'sell',
+      quantity: 1,
+      price: 3505,
+      fee: 5,
+      date: 1_700_100_000_000,
+    });
+    assert.ok(afterSell);
+    assert.equal(afterSell.quantity, 3);
+    assert.equal(afterSell.avgBuyPrice, 2505);
+    assert.equal(afterSell.realizedPnl, 995);
+
+    // Edit the sell transaction to $3605 (fee $5) -> realized PnL becomes +1095
+    const sellTxId = afterSell.transactions![2].id;
+    const afterEdit = updateTransactionInHolding(afterSell, sellTxId, {
+      type: 'sell',
+      quantity: 1,
+      price: 3605,
+      fee: 5,
+      date: 1_700_100_000_000,
+    });
+    assert.ok(afterEdit);
+    assert.equal(afterEdit.realizedPnl, 1095);
+
+    // Delete the sell transaction -> returns to 4 ETH, 0 realized PnL
+    const afterDelete = deleteTransactionFromHolding(afterEdit, sellTxId);
+    assert.ok(afterDelete);
+    assert.equal(afterDelete.quantity, 4);
+    assert.equal(afterDelete.realizedPnl ?? 0, 0);
+
+    // Direct recalculateFromTransactions sanity check
+    const calc = recalculateFromTransactions([
+      { id: 't1', type: 'buy', quantity: 10, price: 100, fee: 0, date: 1000 },
+      { id: 't2', type: 'sell', quantity: 4, price: 150, fee: 10, date: 2000 },
+    ]);
+    assert.equal(calc.quantity, 6);
+    assert.equal(calc.avgBuyPrice, 100);
+    assert.equal(calc.realizedPnl, 190);
+  });
+
+  it('converts non-USD holdings using live FX rates and identifies best/worst performers & allocation', () => {
+    const holdings: PortfolioHolding[] = [
+      {
+        id: 'h_btc',
+        symbol: 'BTCUSDT',
+        assetType: 'crypto',
+        quantity: 1,
+        avgBuyPrice: 50000,
+        currency: 'USD',
+        realizedPnl: 2000,
+      },
+      {
+        id: 'h_iwda',
+        symbol: 'IWDA.AS',
+        assetType: 'stock',
+        quantity: 100,
+        avgBuyPrice: 100,
+        currency: 'EUR',
+      },
+    ];
+
+    const quotes: Record<string, TickerQuote> = {
+      BTCUSDT: { symbol: 'BTCUSDT', price: 60000, changePct: 5, updatedAt: Date.now() },
+      'IWDA.AS': { symbol: 'IWDA.AS', price: 90, changePct: -1, updatedAt: Date.now() },
+    };
+
+    const fxRates = { USD: 1, EUR: 1.1 };
+    const summary = computePortfolioDashboardSummary(holdings, quotes, fxRates);
+
+    // BTC: value = 60,000, cost = 50,000, unrealized = +10,000, realized = +2,000 => total = +12,000
+    // IWDA.AS: value = 9,000 EUR * 1.1 = 9,900 USD, cost = 10,000 EUR * 1.1 = 11,000 USD => unrealized = -1,100 USD
+    assert.equal(summary.hasFxConvertedHoldings, true);
+    assert.ok(Math.abs(summary.totalValueUsd - 69900) < 1e-6);
+    assert.ok(Math.abs(summary.totalCostBasisUsd - 61000) < 1e-6);
+    assert.ok(Math.abs(summary.totalUnrealizedPnlUsd - 8900) < 1e-6);
+    assert.ok(Math.abs(summary.totalRealizedPnlUsd - 2000) < 1e-6);
+    assert.ok(Math.abs(summary.allTimeProfitUsd - 10900) < 1e-6);
+
+    assert.equal(summary.bestPerformer?.symbol, 'BTCUSDT');
+    assert.equal(summary.worstPerformer?.symbol, 'IWDA.AS');
+
+    const totalWeight = summary.allocations.reduce((acc, s) => acc + s.weightPct, 0);
+    assert.ok(Math.abs(totalWeight - 100) < 1e-6);
+  });
+
+  it('escapes formula injection in CSV exports and generates Assets and Transactions CSV', () => {
+    assert.equal(escapeCsvCell('=CMD()'), "'=CMD()");
+    assert.equal(escapeCsvCell('+1+2'), "'+1+2");
+    assert.equal(escapeCsvCell('-100'), "'-100");
+    assert.equal(escapeCsvCell('@SUM(A1)'), "'@SUM(A1)");
+    assert.equal(escapeCsvCell('hello, "world"'), '"hello, ""world"""');
+
+    const holdings: PortfolioHolding[] = [
+      {
+        id: 'h_1',
+        symbol: 'BTCUSDT',
+        assetType: 'crypto',
+        quantity: 0.5,
+        avgBuyPrice: 60000,
+        currency: 'USD',
+        notes: '=HYPERLINK("bad")',
+      },
+    ];
+    const assetsCsv = buildAssetsCsv(holdings, {
+      BTCUSDT: { symbol: 'BTCUSDT', price: 65000, changePct: 2.5, updatedAt: Date.now() },
+    });
+    assert.ok(assetsCsv.includes("'=HYPERLINK(\"\"bad\"\")"));
+    assert.ok(assetsCsv.includes('BTCUSDT'));
+
+    const txCsv = buildTransactionsCsv(holdings);
+    assert.ok(txCsv.includes('Initial Position'));
+    assert.ok(txCsv.includes('BUY'));
+  });
 });
+

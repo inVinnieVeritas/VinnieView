@@ -28,7 +28,9 @@ describe('Workspace migration, sanitization, and backup validation', () => {
     assert.equal(migrateLegacyInterval(240), '4h');
     assert.equal(migrateLegacyInterval(1440), '1d');
     assert.equal(migrateLegacyInterval(10080), '1w');
+    assert.equal(migrateLegacyInterval(43200), '1M');
     assert.equal(migrateLegacyInterval('4h'), '4h');
+    assert.equal(migrateLegacyInterval('1M'), '1M');
     assert.equal(migrateLegacyInterval('unknown'), '1h');
   });
 

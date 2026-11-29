@@ -66,6 +66,7 @@ const LEGACY_INTERVAL_MAP: Record<string, TimeframeInterval> = {
   '240': '4h',
   '1440': '1d',
   '10080': '1w',
+  '43200': '1M',
   '1m': '1m',
   '5m': '5m',
   '15m': '15m',
@@ -75,6 +76,7 @@ const LEGACY_INTERVAL_MAP: Record<string, TimeframeInterval> = {
   '1D': '1d',
   '1w': '1w',
   '1W': '1w',
+  '1M': '1M',
 };
 
 export function migrateLegacySymbol(raw: unknown): string | null {

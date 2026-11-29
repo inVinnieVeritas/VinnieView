@@ -16,6 +16,7 @@ export const TIMEFRAMES: readonly TimeframeOption[] = [
   { label: '4h', interval: '4h', periodType: 'hour', periodSpan: 4 },
   { label: '1D', interval: '1d', periodType: 'day', periodSpan: 1 },
   { label: '1W', interval: '1w', periodType: 'week', periodSpan: 1 },
+  { label: '1M', interval: '1M', periodType: 'month', periodSpan: 1 },
 ] as const;
 
 export const ALLOWED_INTERVALS = new Set<TimeframeInterval>([
@@ -26,6 +27,7 @@ export const ALLOWED_INTERVALS = new Set<TimeframeInterval>([
   '4h',
   '1d',
   '1w',
+  '1M',
 ]);
 
 export const ALLOWED_QUOTES = new Set<QuoteAsset>(['USDT', 'USDC', 'EUR']);
@@ -399,6 +401,8 @@ export function intervalToOkxBar(interval: TimeframeInterval): string {
       return '1Dutc';
     case '1w':
       return '1Wutc';
+    case '1M':
+      return '1Mutc';
     default:
       return '1H';
   }
@@ -579,6 +583,45 @@ export function aggregateDailyToWeeklyBars(dailyBars: OhlcBar[]): OhlcBar[] {
   }
 
   return Array.from(buckets.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+export function aggregateDailyToMonthlyBars(dailyBars: OhlcBar[]): OhlcBar[] {
+  if (dailyBars.length === 0) return [];
+  const sorted = [...dailyBars].sort((a, b) => a.timestamp - b.timestamp);
+  const buckets = new Map<number, OhlcBar>();
+
+  for (const bar of sorted) {
+    const d = new Date(bar.timestamp);
+    const monthStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+    const existing = buckets.get(monthStart);
+    if (!existing) {
+      buckets.set(monthStart, {
+        timestamp: monthStart,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+      });
+    } else {
+      existing.high = Math.max(existing.high, bar.high);
+      existing.low = Math.min(existing.low, bar.low);
+      existing.close = bar.close;
+      existing.volume += bar.volume;
+    }
+  }
+
+  return Array.from(buckets.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+export function computeAutoFitBarSpace(paneWidth: number, barCount: number): number {
+  const safeWidth = Number.isFinite(paneWidth) && paneWidth > 0 ? paneWidth : 800;
+  const safeCount = Number.isFinite(barCount) && barCount > 0 ? Math.trunc(barCount) : 0;
+
+  if (safeCount > 0 && safeCount < 90) {
+    return Math.min(44, Math.max(8, Math.floor((safeWidth - 80) / Math.max(safeCount, 1))));
+  }
+  return Math.max(8, Math.floor(safeWidth / 120));
 }
 
 export function inferPricePrecision(price: number): number {

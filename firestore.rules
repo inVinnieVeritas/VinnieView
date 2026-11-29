@@ -55,7 +55,7 @@ service cloud.firestore {
       return val is string &&
         val.size() >= 2 &&
         val.size() <= 4 &&
-        val in ['1m', '5m', '15m', '1h', '4h', '1d', '1w'];
+        val in ['1m', '5m', '15m', '1h', '4h', '1d', '1w', '1M'];
     }
 
     function isValidWatchlist(list) {
@@ -264,10 +264,34 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidTransactionItem(tx) {
+      return tx is map &&
+        tx.keys().hasAll(['id', 'type', 'quantity', 'price', 'fee', 'date']) &&
+        tx.keys().hasOnly(['id', 'type', 'quantity', 'price', 'fee', 'date', 'notes']) &&
+        isValidId(tx.id) &&
+        tx.id.size() <= 80 &&
+        tx.type is string &&
+        tx.type.size() <= 6 &&
+        tx.type in ['buy', 'sell'] &&
+        tx.quantity is number &&
+        tx.quantity > 0 &&
+        tx.quantity <= 1000000000000 &&
+        tx.price is number &&
+        tx.price >= 0 &&
+        tx.price <= 1000000000000 &&
+        tx.fee is number &&
+        tx.fee >= 0 &&
+        tx.fee <= 1000000000000 &&
+        tx.date is int &&
+        tx.date >= 0 &&
+        tx.date <= 9999999999999 &&
+        (!('notes' in tx) || (tx.notes is string && tx.notes.size() <= 200));
+    }
+
     function isValidHoldingItem(item) {
       return item is map &&
         item.keys().hasAll(['id', 'symbol', 'assetType', 'quantity', 'avgBuyPrice', 'currency']) &&
-        item.keys().hasOnly(['id', 'symbol', 'assetType', 'quantity', 'avgBuyPrice', 'currency', 'notes']) &&
+        item.keys().hasOnly(['id', 'symbol', 'assetType', 'quantity', 'avgBuyPrice', 'currency', 'notes', 'realizedPnl', 'transactions']) &&
         isValidId(item.id) &&
         item.id.size() <= 80 &&
         isValidSymbolString(item.symbol) &&
@@ -284,7 +308,16 @@ service cloud.firestore {
         item.currency.size() >= 3 &&
         item.currency.size() <= 6 &&
         item.currency.matches('^[A-Z]{3,6}$') &&
-        (!('notes' in item) || (item.notes is string && item.notes.size() <= 200));
+        (!('notes' in item) || (item.notes is string && item.notes.size() <= 200)) &&
+        (!('realizedPnl' in item) || (item.realizedPnl is number && item.realizedPnl >= -1000000000000 && item.realizedPnl <= 1000000000000)) &&
+        (
+          !('transactions' in item) ||
+          (
+            item.transactions is list &&
+            item.transactions.size() <= 100 &&
+            (item.transactions.size() == 0 || isValidTransactionItem(item.transactions[0]))
+          )
+        );
     }
 
     function isValidHoldingsList(list) {

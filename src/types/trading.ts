@@ -1,6 +1,6 @@
-export type TimeframeInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d' | '1w';
+export type TimeframeInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d' | '1w' | '1M';
 
-export type TimeframeLabel = '1m' | '5m' | '15m' | '1h' | '4h' | '1D' | '1W';
+export type TimeframeLabel = '1m' | '5m' | '15m' | '1h' | '4h' | '1D' | '1W' | '1M';
 
 export type QuoteAsset = 'USDT' | 'USDC' | 'EUR';
 
@@ -21,7 +21,7 @@ export type DexNetwork =
 export interface TimeframeOption {
   label: TimeframeLabel;
   interval: TimeframeInterval;
-  periodType: 'minute' | 'hour' | 'day' | 'week';
+  periodType: 'minute' | 'hour' | 'day' | 'week' | 'month';
   periodSpan: number;
 }
 
@@ -85,6 +85,18 @@ export interface TickerQuote {
   updatedAt: number;
 }
 
+export type PortfolioTransactionType = 'buy' | 'sell';
+
+export interface PortfolioTransaction {
+  id: string;
+  type: PortfolioTransactionType;
+  quantity: number;
+  price: number;
+  fee: number;
+  date: number; // UTC epoch ms (0 means undated legacy baseline)
+  notes?: string;
+}
+
 export interface PortfolioHolding {
   id: string;
   symbol: string;
@@ -93,6 +105,39 @@ export interface PortfolioHolding {
   avgBuyPrice: number;
   currency: string;
   notes?: string;
+  realizedPnl?: number;
+  transactions?: PortfolioTransaction[];
+}
+
+export type PortfolioAnalyticsRange = '24h' | '7d' | '30d' | '90d' | 'all';
+
+export interface PortfolioAnalyticsPoint {
+  timestamp: number;
+  portfolioValueUsd: number;
+  portfolioReturnPct: number;
+  btcReturnPct: number;
+}
+
+export interface PortfolioAssetMetrics {
+  symbol: string;
+  latestPrice: number | null;
+  latestPriceUsd: number | null;
+  change1h: number | null;
+  change24h: number | null;
+  change7d: number | null;
+  change30d: number | null;
+}
+
+export interface PortfolioAnalyticsResponse {
+  range: PortfolioAnalyticsRange;
+  valuationMode: 'dated' | 'backtest';
+  fxRatesToUsd: Record<string, number>;
+  points: PortfolioAnalyticsPoint[];
+  assetMetrics: Record<string, PortfolioAssetMetrics>;
+  portfolioChange24hUsd: number | null;
+  portfolioChange24hPct: number | null;
+  warnings: string[];
+  generatedAt: number;
 }
 
 export type PersistedDrawingToolId =

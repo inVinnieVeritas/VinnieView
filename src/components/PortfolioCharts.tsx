@@ -1,0 +1,551 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  Cell,
+  Line,
+  LineChart,
+  Pie,
+  PieChart,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import type {
+  MarketPair,
+  PortfolioAnalyticsPoint,
+  PortfolioAnalyticsRange,
+} from '../types/trading';
+import type { AllocationSlice } from '../utils/portfolio';
+import { formatCurrencyAmount, formatPercent } from '../utils/market';
+import { AssetIcon } from './AssetIcon';
+
+interface PortfolioChartsProps {
+  points: PortfolioAnalyticsPoint[];
+  valuationMode: 'dated' | 'backtest';
+  range: PortfolioAnalyticsRange;
+  onRangeChange: (range: PortfolioAnalyticsRange) => void;
+  allocations: AllocationSlice[];
+  totalValueUsd: number;
+  dexPairs: Record<string, MarketPair>;
+  loading: boolean;
+  error: string | null;
+  privacyMode: boolean;
+  hasHoldings: boolean;
+  onOpenChart: (symbol: string) => void;
+}
+
+const RANGE_OPTIONS: Array<{ id: PortfolioAnalyticsRange; label: string }> = [
+  { id: '24h', label: '24h' },
+  { id: '7d', label: '7d' },
+  { id: '30d', label: '30d' },
+  { id: '90d', label: '90d' },
+  { id: 'all', label: 'All' },
+];
+
+function formatAxisTime(ts: number, range: PortfolioAnalyticsRange): string {
+  const d = new Date(ts);
+  if (range === '24h') {
+    return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+  if (range === 'all') {
+    return d.toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
+  }
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
+function formatTooltipTimestamp(ts: number): string {
+  const d = new Date(ts);
+  return d.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+function formatCompactUsdAxis(value: number, privacyMode: boolean): string {
+  if (privacyMode) return '••••';
+  if (!Number.isFinite(value)) return '$0';
+  const abs = Math.abs(value);
+  const sign = value < 0 ? '-' : '';
+  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(abs >= 100_000 ? 0 : 1)}K`;
+  if (abs >= 10) return `${sign}$${abs.toFixed(0)}`;
+  return `${sign}$${abs.toFixed(2)}`;
+}
+
+interface HistoryTooltipProps {
+  active?: boolean;
+  payload?: Array<{ payload?: PortfolioAnalyticsPoint }>;
+  privacyMode: boolean;
+}
+
+function HistoryTooltip({ active, payload, privacyMode }: HistoryTooltipProps) {
+  if (!active || !payload || payload.length === 0) return null;
+  const pt = payload[0]?.payload;
+  if (!pt) return null;
+
+  const isPos = pt.portfolioReturnPct >= 0;
+
+  return (
+    <div className="rounded border border-[#2a2e39] bg-[#131722] px-3 py-2 shadow-xl">
+      <div className="text-[11px] text-[#787b86]">{formatTooltipTimestamp(pt.timestamp)}</div>
+      <div className="mt-1 font-mono text-sm font-semibold text-white tabular-nums">
+        {privacyMode ? '••••' : formatCurrencyAmount(pt.portfolioValueUsd, 'USD', 2)}
+      </div>
+      <div
+        className={`mt-0.5 font-mono text-[11px] tabular-nums ${
+          isPos ? 'text-[#089981]' : 'text-[#f23645]'
+        }`}
+      >
+        {formatPercent(pt.portfolioReturnPct)} in range
+      </div>
+    </div>
+  );
+}
+
+interface BtcComparisonTooltipProps {
+  active?: boolean;
+  payload?: Array<{ payload?: PortfolioAnalyticsPoint }>;
+}
+
+function BtcComparisonTooltip({ active, payload }: BtcComparisonTooltipProps) {
+  if (!active || !payload || payload.length === 0) return null;
+  const pt = payload[0]?.payload;
+  if (!pt) return null;
+
+  const spread = pt.portfolioReturnPct - pt.btcReturnPct;
+
+  return (
+    <div className="rounded border border-[#2a2e39] bg-[#131722] px-3 py-2 shadow-xl">
+      <div className="text-[11px] text-[#787b86]">{formatTooltipTimestamp(pt.timestamp)}</div>
+      <div className="mt-1.5 space-y-1 font-mono text-xs tabular-nums">
+        <div className="flex items-center justify-between gap-4">
+          <span className="flex items-center gap-1.5 text-[#d1d4dc]">
+            <span className="inline-block h-2 w-2 bg-[#2962ff]" />
+            Portfolio
+          </span>
+          <span
+            className={
+              pt.portfolioReturnPct >= 0 ? 'font-semibold text-[#089981]' : 'font-semibold text-[#f23645]'
+            }
+          >
+            {formatPercent(pt.portfolioReturnPct)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-4">
+          <span className="flex items-center gap-1.5 text-[#d1d4dc]">
+            <span className="inline-block h-2 w-2 bg-[#f59e0b]" />
+            BTC Trend
+          </span>
+          <span
+            className={
+              pt.btcReturnPct >= 0 ? 'font-semibold text-[#089981]' : 'font-semibold text-[#f23645]'
+            }
+          >
+            {formatPercent(pt.btcReturnPct)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-4 border-t border-[#2a2e39] pt-1 text-[11px]">
+          <span className="text-[#787b86]">vs. BTC</span>
+          <span className={spread >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>
+            {formatPercent(spread)}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function PortfolioCharts({
+  points,
+  valuationMode,
+  range,
+  onRangeChange,
+  allocations,
+  totalValueUsd,
+  dexPairs,
+  loading,
+  error,
+  privacyMode,
+  hasHoldings,
+  onOpenChart,
+}: PortfolioChartsProps) {
+  const [chartMode, setChartMode] = useState<'history' | 'allocation'>('history');
+  const [activeSliceIndex, setActiveSliceIndex] = useState<number | null>(null);
+
+  const rangeDelta = useMemo(() => {
+    if (points.length < 2) return null;
+    const firstNonZero = points.find((p) => p.portfolioValueUsd > 0) ?? points[0];
+    const last = points[points.length - 1];
+    const diffUsd = last.portfolioValueUsd - firstNonZero.portfolioValueUsd;
+    const pct = last.portfolioReturnPct;
+    return {
+      diffUsd,
+      pct,
+      isPositive: diffUsd >= 0,
+      btcReturnPct: last.btcReturnPct,
+    };
+  }, [points]);
+
+  const strokeColor = rangeDelta && !rangeDelta.isPositive ? '#f23645' : '#089981';
+
+  const activeSlice =
+    activeSliceIndex !== null && allocations[activeSliceIndex]
+      ? allocations[activeSliceIndex]
+      : null;
+
+  return (
+    <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+      {/* Left Card (~65% width) - Holdings Chart (History | Allocation) */}
+      <div className="flex flex-col rounded border border-[#2a2e39] bg-[#0b0e11] p-4 lg:col-span-8">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-[#868993]">
+                {chartMode === 'history' ? 'Holdings Chart' : 'Asset Allocation'}
+              </h2>
+              {chartMode === 'history' && rangeDelta && hasHoldings && (
+                <span
+                  className={`font-mono text-xs font-medium tabular-nums ${
+                    rangeDelta.isPositive ? 'text-[#089981]' : 'text-[#f23645]'
+                  }`}
+                >
+                  {privacyMode
+                    ? `•••• (${formatPercent(rangeDelta.pct)})`
+                    : `${formatCurrencyAmount(rangeDelta.diffUsd, 'USD', 2, true)} (${formatPercent(rangeDelta.pct)})`}
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 text-[11px] text-[#5d606b]">
+              {chartMode === 'allocation'
+                ? 'Live USD weight breakdown across active holdings'
+                : valuationMode === 'dated'
+                  ? 'Transaction-weighted portfolio value over time (USD)'
+                  : 'Backtested from current holding quantities (USD)'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* History | Allocation segmented toggle */}
+            <div
+              className="flex items-center rounded border border-[#2a2e39] bg-[#131722] p-0.5"
+              role="tablist"
+              aria-label="Holdings chart mode"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={chartMode === 'history'}
+                onClick={() => setChartMode('history')}
+                className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  chartMode === 'history'
+                    ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                    : 'text-[#868993] hover:text-white'
+                }`}
+              >
+                History
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={chartMode === 'allocation'}
+                onClick={() => setChartMode('allocation')}
+                className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  chartMode === 'allocation'
+                    ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                    : 'text-[#868993] hover:text-white'
+                }`}
+              >
+                Allocation
+              </button>
+            </div>
+
+            {/* Range selector buttons */}
+            <div
+              className="flex items-center rounded border border-[#2a2e39] bg-[#131722] p-0.5"
+              role="group"
+              aria-label="Analytics time range"
+            >
+              {RANGE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`range-btn-${opt.id}`}
+                  onClick={() => onRangeChange(opt.id)}
+                  className={`rounded px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                    range === opt.id
+                      ? 'bg-[#2962ff] text-white'
+                      : 'text-[#868993] hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Chart Body */}
+        <div className="mt-3 h-[252px] w-full">
+          {!hasHoldings ? (
+            <div className="flex h-full items-center justify-center rounded border border-dashed border-[#1e222d] text-xs text-[#5d606b]">
+              Add a transaction to visualize portfolio history and allocation.
+            </div>
+          ) : chartMode === 'allocation' ? (
+            <div className="grid h-full grid-cols-1 items-center gap-4 sm:grid-cols-12">
+              <div className="relative h-[220px] sm:col-span-5">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={allocations}
+                      dataKey="valueUsd"
+                      nameKey="label"
+                      cx="50%"
+                      cy="50%"
+                      innerRadius={62}
+                      outerRadius={92}
+                      paddingAngle={allocations.length > 1 ? 2 : 0}
+                      stroke="#0b0e11"
+                      strokeWidth={2}
+                      isAnimationActive={false}
+                      onMouseEnter={(_, idx) => setActiveSliceIndex(idx)}
+                      onMouseLeave={() => setActiveSliceIndex(null)}
+                    >
+                      {allocations.map((entry, idx) => (
+                        <Cell
+                          key={entry.holdingId}
+                          fill={entry.color}
+                          fillOpacity={
+                            activeSliceIndex === null || activeSliceIndex === idx ? 1 : 0.45
+                          }
+                          className="cursor-pointer"
+                          onClick={() => onOpenChart(entry.symbol)}
+                        />
+                      ))}
+                    </Pie>
+                  </PieChart>
+                </ResponsiveContainer>
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
+                  <div className="text-[10px] uppercase tracking-wider text-[#787b86]">
+                    {activeSlice ? activeSlice.label : 'Total USD'}
+                  </div>
+                  <div className="mt-0.5 font-mono text-sm font-semibold text-white tabular-nums">
+                    {activeSlice
+                      ? `${activeSlice.weightPct.toFixed(1)}%`
+                      : privacyMode
+                        ? '••••'
+                        : formatCurrencyAmount(totalValueUsd, 'USD', 0)}
+                  </div>
+                  {activeSlice && (
+                    <div className="font-mono text-[10px] text-[#868993] tabular-nums">
+                      {privacyMode ? '••••' : formatCurrencyAmount(activeSlice.valueUsd, 'USD', 2)}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="max-h-[236px] space-y-1 overflow-y-auto pr-1 sm:col-span-7">
+                {allocations.map((slice, idx) => (
+                  <button
+                    key={slice.holdingId}
+                    type="button"
+                    onMouseEnter={() => setActiveSliceIndex(idx)}
+                    onMouseLeave={() => setActiveSliceIndex(null)}
+                    onClick={() => onOpenChart(slice.symbol)}
+                    className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left transition-colors ${
+                      activeSliceIndex === idx ? 'bg-[#1e222d]' : 'hover:bg-[#131722]'
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="h-2.5 w-2.5 shrink-0"
+                        style={{ backgroundColor: slice.color }}
+                      />
+                      <AssetIcon
+                        symbol={slice.symbol}
+                        assetType={slice.assetType}
+                        logoUrl={dexPairs[slice.symbol]?.logoUrl}
+                        size={18}
+                      />
+                      <span className="truncate font-mono text-xs font-semibold text-white">
+                        {slice.label}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-3 font-mono text-xs tabular-nums">
+                      <span className="text-[#868993]">
+                        {privacyMode ? '••••' : formatCurrencyAmount(slice.valueUsd, 'USD', 2)}
+                      </span>
+                      <span className="w-12 text-right font-semibold text-white">
+                        {slice.weightPct.toFixed(1)}%
+                      </span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : loading && points.length === 0 ? (
+            <div className="flex h-full flex-col justify-between py-2">
+              <div className="h-full w-full animate-pulse rounded bg-[#131722]" />
+            </div>
+          ) : error && points.length === 0 ? (
+            <div className="flex h-full items-center justify-center rounded border border-[#2a2e39] bg-[#131722]/60 px-4 text-center text-xs text-[#f23645]">
+              {error}
+            </div>
+          ) : (
+            <div className={`relative h-full w-full ${loading ? 'opacity-60 transition-opacity' : ''}`}>
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={points} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="portfolioAreaFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor={strokeColor} stopOpacity={0.24} />
+                      <stop offset="100%" stopColor={strokeColor} stopOpacity={0.01} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid stroke="#1e222d" strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="timestamp"
+                    tickFormatter={(v) => formatAxisTime(Number(v), range)}
+                    stroke="#5d606b"
+                    tick={{ fill: '#787b86', fontSize: 11, fontFamily: 'monospace' }}
+                    tickLine={false}
+                    axisLine={{ stroke: '#2a2e39' }}
+                    minTickGap={36}
+                  />
+                  <YAxis
+                    domain={['auto', 'auto']}
+                    width={64}
+                    tickFormatter={(v) => formatCompactUsdAxis(Number(v), privacyMode)}
+                    stroke="#5d606b"
+                    tick={{ fill: '#787b86', fontSize: 11, fontFamily: 'monospace' }}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <Tooltip
+                    content={<HistoryTooltip privacyMode={privacyMode} />}
+                    cursor={{ stroke: '#5d606b', strokeDasharray: '3 3' }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="portfolioValueUsd"
+                    stroke={strokeColor}
+                    strokeWidth={2}
+                    fill="url(#portfolioAreaFill)"
+                    dot={false}
+                    activeDot={{ r: 3.5, fill: strokeColor, stroke: '#0b0e11', strokeWidth: 2 }}
+                    isAnimationActive={false}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Right Card (~35% width) - Performance vs. BTC */}
+      <div className="flex flex-col rounded border border-[#2a2e39] bg-[#0b0e11] p-4 lg:col-span-4">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#868993]">
+              Performance vs. BTC
+            </h2>
+            <p className="mt-0.5 text-[11px] text-[#5d606b]">
+              Normalized % trend ({range.toUpperCase()})
+            </p>
+          </div>
+          {rangeDelta && hasHoldings && (
+            <div className="flex items-center gap-3 font-mono text-[11px] tabular-nums">
+              <span className="flex items-center gap-1.5 text-[#d1d4dc]">
+                <span className="inline-block h-2 w-2 bg-[#2962ff]" />
+                <span>Port</span>
+                <span className={rangeDelta.pct >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>
+                  {formatPercent(rangeDelta.pct)}
+                </span>
+              </span>
+              <span className="flex items-center gap-1.5 text-[#d1d4dc]">
+                <span className="inline-block h-2 w-2 bg-[#f59e0b]" />
+                <span>BTC</span>
+                <span
+                  className={rangeDelta.btcReturnPct >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}
+                >
+                  {formatPercent(rangeDelta.btcReturnPct)}
+                </span>
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="mt-3 h-[252px] w-full">
+          {!hasHoldings ? (
+            <div className="flex h-full items-center justify-center rounded border border-dashed border-[#1e222d] text-xs text-[#5d606b]">
+              Benchmark unlocks once holdings are added.
+            </div>
+          ) : loading && points.length === 0 ? (
+            <div className="h-full w-full animate-pulse rounded bg-[#131722]" />
+          ) : error && points.length === 0 ? (
+            <div className="flex h-full items-center justify-center rounded border border-[#2a2e39] bg-[#131722]/60 px-4 text-center text-xs text-[#787b86]">
+              BTC benchmark unavailable
+            </div>
+          ) : (
+            <div className={`relative h-full w-full ${loading ? 'opacity-60 transition-opacity' : ''}`}>
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={points} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                  <CartesianGrid stroke="#1e222d" strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="timestamp"
+                    tickFormatter={(v) => formatAxisTime(Number(v), range)}
+                    stroke="#5d606b"
+                    tick={{ fill: '#787b86', fontSize: 10, fontFamily: 'monospace' }}
+                    tickLine={false}
+                    axisLine={{ stroke: '#2a2e39' }}
+                    minTickGap={42}
+                  />
+                  <YAxis
+                    domain={['auto', 'auto']}
+                    width={52}
+                    tickFormatter={(v) => `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(0)}%`}
+                    stroke="#5d606b"
+                    tick={{ fill: '#787b86', fontSize: 10, fontFamily: 'monospace' }}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <ReferenceLine y={0} stroke="#2a2e39" strokeDasharray="3 3" />
+                  <Tooltip
+                    content={<BtcComparisonTooltip />}
+                    cursor={{ stroke: '#5d606b', strokeDasharray: '3 3' }}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="portfolioReturnPct"
+                    name="Portfolio Profit %"
+                    stroke="#2962ff"
+                    strokeWidth={2}
+                    dot={false}
+                    activeDot={{ r: 3.5, fill: '#2962ff', stroke: '#0b0e11', strokeWidth: 2 }}
+                    isAnimationActive={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="btcReturnPct"
+                    name="BTC Trend %"
+                    stroke="#f59e0b"
+                    strokeWidth={1.75}
+                    dot={false}
+                    activeDot={{ r: 3.5, fill: '#f59e0b', stroke: '#0b0e11', strokeWidth: 2 }}
+                    isAnimationActive={false}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

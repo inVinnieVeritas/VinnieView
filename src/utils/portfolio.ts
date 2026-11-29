@@ -1,15 +1,127 @@
-import type { AssetType, PortfolioHolding, TickerQuote } from '../types/trading';
-import { getAssetType, getDefaultCurrencyForSymbol } from './market';
+import type {
+  AssetType,
+  PortfolioAssetMetrics,
+  PortfolioHolding,
+  PortfolioTransaction,
+  PortfolioTransactionType,
+  TickerQuote,
+} from '../types/trading';
+import { formatSymbolDisplay, getAssetType, getDefaultCurrencyForSymbol, getSymbolSourceLabel } from './market';
 import { migrateLegacySymbol } from './storage';
 
 export const LOCAL_PORTFOLIO_KEY = 'vinnieview_portfolio_v1';
 export const MAX_PORTFOLIO_HOLDINGS = 200;
+export const MAX_TRANSACTIONS_PER_HOLDING = 100;
 export const MAX_HOLDING_NOTES_LENGTH = 200;
 export const MAX_HOLDING_VALUE = 1_000_000_000_000;
 const ZERO_QTY_EPSILON = 1e-9;
 
+export const FALLBACK_FX_RATES_TO_USD: Record<string, number> = {
+  USD: 1,
+  USDT: 1,
+  USDC: 1,
+  EUR: 1.08,
+  GBP: 1.27,
+  CHF: 1.13,
+  CAD: 0.72,
+  AUD: 0.65,
+  JPY: 0.0065,
+};
+
+export const ALLOCATION_COLORS = [
+  '#2962ff',
+  '#089981',
+  '#f59e0b',
+  '#a855f7',
+  '#06b6d4',
+  '#ec4899',
+  '#84cc16',
+  '#f97316',
+  '#38bdf8',
+  '#ef4444',
+];
+
 export function generateHoldingId(): string {
   return `hld_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function generateTransactionId(): string {
+  return `tx_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function sanitizeTransaction(raw: unknown): PortfolioTransaction | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+
+  const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const id =
+    rawId.length >= 1 && rawId.length <= 80 && /^[a-zA-Z0-9_\-]+$/.test(rawId)
+      ? rawId
+      : generateTransactionId();
+
+  const type: PortfolioTransactionType = obj.type === 'sell' ? 'sell' : 'buy';
+
+  const quantity = Number(obj.quantity);
+  if (!Number.isFinite(quantity) || quantity <= 0 || quantity > MAX_HOLDING_VALUE) {
+    return null;
+  }
+
+  const price = Number(obj.price);
+  if (!Number.isFinite(price) || price < 0 || price > MAX_HOLDING_VALUE) {
+    return null;
+  }
+
+  const rawFee = obj.fee !== undefined ? Number(obj.fee) : 0;
+  const fee =
+    Number.isFinite(rawFee) && rawFee >= 0 && rawFee <= MAX_HOLDING_VALUE ? rawFee : 0;
+
+  let date = 0;
+  if (typeof obj.date === 'number' && Number.isFinite(obj.date) && obj.date >= 0) {
+    date = Math.min(9_999_999_999_999, Math.trunc(obj.date));
+  } else if (typeof obj.date === 'string' && obj.date.trim()) {
+    const parsed = Date.parse(obj.date);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      date = Math.min(9_999_999_999_999, Math.trunc(parsed));
+    }
+  }
+
+  const notes =
+    typeof obj.notes === 'string'
+      ? obj.notes.trim().slice(0, MAX_HOLDING_NOTES_LENGTH)
+      : '';
+
+  const result: PortfolioTransaction = {
+    id,
+    type,
+    quantity: Number(quantity.toPrecision(12)),
+    price: Number(price.toPrecision(12)),
+    fee: Number(fee.toPrecision(12)),
+    date,
+  };
+
+  if (notes.length > 0) {
+    result.notes = notes;
+  }
+
+  return result;
+}
+
+export function sanitizeTransactionsList(raw: unknown): PortfolioTransaction[] {
+  if (!Array.isArray(raw)) return [];
+  const seenIds = new Set<string>();
+  const cleaned: PortfolioTransaction[] = [];
+  for (const item of raw) {
+    const clean = sanitizeTransaction(item);
+    if (!clean) continue;
+    let uniqueId = clean.id;
+    while (seenIds.has(uniqueId)) {
+      uniqueId = generateTransactionId();
+    }
+    seenIds.add(uniqueId);
+    cleaned.push(uniqueId === clean.id ? clean : { ...clean, id: uniqueId });
+    if (cleaned.length >= MAX_TRANSACTIONS_PER_HOLDING) break;
+  }
+  return cleaned.sort((a, b) => a.date - b.date);
 }
 
 export function sanitizeHolding(raw: unknown): PortfolioHolding | null {
@@ -52,6 +164,18 @@ export function sanitizeHolding(raw: unknown): PortfolioHolding | null {
       ? obj.notes.trim().slice(0, MAX_HOLDING_NOTES_LENGTH)
       : '';
 
+  const rawRealizedPnl =
+    obj.realizedPnl !== undefined && obj.realizedPnl !== null ? Number(obj.realizedPnl) : undefined;
+  const realizedPnl =
+    rawRealizedPnl !== undefined &&
+    Number.isFinite(rawRealizedPnl) &&
+    Math.abs(rawRealizedPnl) <= MAX_HOLDING_VALUE
+      ? Number(rawRealizedPnl.toPrecision(12))
+      : undefined;
+
+  const transactions =
+    Array.isArray(obj.transactions) ? sanitizeTransactionsList(obj.transactions) : undefined;
+
   const result: PortfolioHolding = {
     id,
     symbol,
@@ -63,6 +187,12 @@ export function sanitizeHolding(raw: unknown): PortfolioHolding | null {
 
   if (notes.length > 0) {
     result.notes = notes;
+  }
+  if (realizedPnl !== undefined && realizedPnl !== 0) {
+    result.realizedPnl = realizedPnl;
+  }
+  if (transactions && transactions.length > 0) {
+    result.transactions = transactions;
   }
 
   return result;
@@ -89,6 +219,200 @@ export function sanitizeHoldingsList(raw: unknown): PortfolioHolding[] {
 export function areHoldingsEqual(a: PortfolioHolding[], b: PortfolioHolding[]): boolean {
   if (a.length !== b.length) return false;
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Replays a holding's chronological transactions using CoinMarketCap-style
+ * Weighted Average Cost accounting to derive exact quantity, avgBuyPrice, and realizedPnl.
+ */
+export function recalculateFromTransactions(
+  transactions: PortfolioTransaction[]
+): { quantity: number; avgBuyPrice: number; realizedPnl: number } {
+  const ordered = [...transactions].sort((a, b) => a.date - b.date);
+  let qty = 0;
+  let avg = 0;
+  let realizedPnl = 0;
+
+  for (const tx of ordered) {
+    if (tx.type === 'buy') {
+      const nextQty = qty + tx.quantity;
+      if (nextQty > ZERO_QTY_EPSILON) {
+        const totalCost = qty * avg + tx.quantity * tx.price + tx.fee;
+        avg = totalCost / nextQty;
+        qty = nextQty;
+      }
+    } else {
+      const sellQty = Math.min(qty, tx.quantity);
+      if (sellQty > ZERO_QTY_EPSILON) {
+        realizedPnl += (tx.price - avg) * sellQty - tx.fee;
+        qty = Math.max(0, qty - sellQty);
+        if (qty <= ZERO_QTY_EPSILON) {
+          qty = 0;
+          avg = 0;
+        }
+      }
+    }
+  }
+
+  return {
+    quantity: qty > ZERO_QTY_EPSILON ? Number(qty.toPrecision(12)) : 0,
+    avgBuyPrice: qty > ZERO_QTY_EPSILON ? Number(avg.toPrecision(12)) : 0,
+    realizedPnl: Math.abs(realizedPnl) > ZERO_QTY_EPSILON ? Number(realizedPnl.toPrecision(12)) : 0,
+  };
+}
+
+export interface EffectiveTransactionRow {
+  holdingId: string;
+  symbol: string;
+  assetType: AssetType;
+  currency: string;
+  transaction: PortfolioTransaction;
+  isLegacySynthetic: boolean;
+}
+
+/**
+ * Returns the effective transaction list for a holding.
+ * Legacy holdings without a transactions array seamlessly surface as an initial Buy entry.
+ */
+export function getEffectiveTransactionsForHolding(
+  holding: PortfolioHolding
+): EffectiveTransactionRow[] {
+  if (holding.transactions && holding.transactions.length > 0) {
+    return holding.transactions.map((tx) => ({
+      holdingId: holding.id,
+      symbol: holding.symbol,
+      assetType: holding.assetType,
+      currency: holding.currency,
+      transaction: tx,
+      isLegacySynthetic: false,
+    }));
+  }
+
+  return [
+    {
+      holdingId: holding.id,
+      symbol: holding.symbol,
+      assetType: holding.assetType,
+      currency: holding.currency,
+      transaction: {
+        id: `legacy_${holding.id}`,
+        type: 'buy',
+        quantity: holding.quantity,
+        price: holding.avgBuyPrice,
+        fee: 0,
+        date: 0,
+        ...(holding.notes ? { notes: holding.notes } : {}),
+      },
+      isLegacySynthetic: true,
+    },
+  ];
+}
+
+/**
+ * Appends a Buy or Sell transaction to an existing holding, preserving legacy
+ * holdings by materializing their initial Buy baseline before replaying weighted average cost.
+ * Returns null if the resulting quantity is sold down to 0.
+ */
+export function addTransactionToHolding(
+  holding: PortfolioHolding,
+  txInput: Omit<PortfolioTransaction, 'id'> & { id?: string }
+): PortfolioHolding | null {
+  const cleanTx = sanitizeTransaction({
+    ...txInput,
+    id: txInput.id ?? generateTransactionId(),
+  });
+  if (!cleanTx) return holding;
+
+  const existingList: PortfolioTransaction[] =
+    holding.transactions && holding.transactions.length > 0
+      ? [...holding.transactions]
+      : [
+          {
+            id: generateTransactionId(),
+            type: 'buy',
+            quantity: holding.quantity,
+            price: holding.avgBuyPrice,
+            fee: 0,
+            date: Math.max(0, cleanTx.date - 1000),
+            ...(holding.notes ? { notes: holding.notes } : {}),
+          },
+        ];
+
+  const nextTransactions = sanitizeTransactionsList([...existingList, cleanTx]);
+  const calc = recalculateFromTransactions(nextTransactions);
+  if (calc.quantity <= ZERO_QTY_EPSILON) {
+    return null;
+  }
+
+  return sanitizeHolding({
+    ...holding,
+    quantity: calc.quantity,
+    avgBuyPrice: calc.avgBuyPrice,
+    realizedPnl: calc.realizedPnl,
+    transactions: nextTransactions,
+  });
+}
+
+/**
+ * Updates an existing (or synthetic legacy) transaction on a holding and recalculates weighted average cost.
+ */
+export function updateTransactionInHolding(
+  holding: PortfolioHolding,
+  txId: string,
+  txPatch: Omit<PortfolioTransaction, 'id'>
+): PortfolioHolding | null {
+  const isLegacy = txId === `legacy_${holding.id}` || !holding.transactions?.length;
+  const replacement = sanitizeTransaction({
+    ...txPatch,
+    id: isLegacy ? generateTransactionId() : txId,
+  });
+  if (!replacement) return holding;
+
+  const nextList = isLegacy
+    ? [replacement]
+    : holding.transactions!.map((tx) => (tx.id === txId ? replacement : tx));
+
+  const cleanedList = sanitizeTransactionsList(nextList);
+  const calc = recalculateFromTransactions(cleanedList);
+  if (calc.quantity <= ZERO_QTY_EPSILON) {
+    return null;
+  }
+
+  return sanitizeHolding({
+    ...holding,
+    quantity: calc.quantity,
+    avgBuyPrice: calc.avgBuyPrice,
+    realizedPnl: calc.realizedPnl,
+    transactions: cleanedList,
+  });
+}
+
+/**
+ * Deletes a transaction from a holding and recalculates weighted average cost.
+ * Returns null if no transactions remain or remaining quantity drops to 0.
+ */
+export function deleteTransactionFromHolding(
+  holding: PortfolioHolding,
+  txId: string
+): PortfolioHolding | null {
+  if (!holding.transactions || holding.transactions.length === 0) {
+    if (txId === `legacy_${holding.id}`) return null;
+    return holding;
+  }
+
+  const remaining = holding.transactions.filter((tx) => tx.id !== txId);
+  if (remaining.length === 0) return null;
+
+  const calc = recalculateFromTransactions(remaining);
+  if (calc.quantity <= ZERO_QTY_EPSILON) return null;
+
+  return sanitizeHolding({
+    ...holding,
+    quantity: calc.quantity,
+    avgBuyPrice: calc.avgBuyPrice,
+    realizedPnl: calc.realizedPnl,
+    transactions: remaining,
+  });
 }
 
 /**
@@ -135,19 +459,46 @@ export function applySellTransaction(
   };
 }
 
+export function getFxRateToUsd(
+  currency: string | undefined,
+  fxRatesToUsd?: Record<string, number>
+): number {
+  const code = (currency || 'USD').trim().toUpperCase();
+  if (code === 'USD' || code === 'USDT' || code === 'USDC') return 1;
+  const liveRate = fxRatesToUsd?.[code];
+  if (typeof liveRate === 'number' && Number.isFinite(liveRate) && liveRate > 0) {
+    return liveRate;
+  }
+  return FALLBACK_FX_RATES_TO_USD[code] ?? 1;
+}
+
 export interface HoldingValuation {
   costBasis: number;
   livePrice: number | null;
   marketValue: number | null;
   unrealizedPnl: number | null;
   unrealizedPnlPct: number | null;
+  realizedPnl: number;
+  totalPnl: number | null;
+  totalPnlPct: number | null;
+  fxRateToUsd: number;
+  costBasisUsd: number;
+  marketValueUsd: number | null;
+  unrealizedPnlUsd: number | null;
+  realizedPnlUsd: number;
+  totalPnlUsd: number | null;
 }
 
 export function computeHoldingValuation(
   holding: PortfolioHolding,
-  quote?: TickerQuote
+  quote?: TickerQuote,
+  fxRatesToUsd?: Record<string, number>
 ): HoldingValuation {
+  const fx = getFxRateToUsd(holding.currency, fxRatesToUsd);
   const costBasis = holding.quantity * holding.avgBuyPrice;
+  const costBasisUsd = costBasis * fx;
+  const realizedPnl = holding.realizedPnl ?? 0;
+  const realizedPnlUsd = realizedPnl * fx;
   const livePrice =
     quote && Number.isFinite(quote.price) && quote.price >= 0 ? quote.price : null;
 
@@ -158,12 +509,26 @@ export function computeHoldingValuation(
       marketValue: null,
       unrealizedPnl: null,
       unrealizedPnlPct: null,
+      realizedPnl,
+      totalPnl: null,
+      totalPnlPct: null,
+      fxRateToUsd: fx,
+      costBasisUsd,
+      marketValueUsd: null,
+      unrealizedPnlUsd: null,
+      realizedPnlUsd,
+      totalPnlUsd: null,
     };
   }
 
   const marketValue = holding.quantity * livePrice;
+  const marketValueUsd = marketValue * fx;
   const unrealizedPnl = marketValue - costBasis;
+  const unrealizedPnlUsd = unrealizedPnl * fx;
   const unrealizedPnlPct = costBasis > 0 ? (unrealizedPnl / costBasis) * 100 : null;
+  const totalPnl = unrealizedPnl + realizedPnl;
+  const totalPnlUsd = totalPnl * fx;
+  const totalPnlPct = costBasis > 0 ? (totalPnl / costBasis) * 100 : null;
 
   return {
     costBasis,
@@ -171,6 +536,15 @@ export function computeHoldingValuation(
     marketValue,
     unrealizedPnl,
     unrealizedPnlPct,
+    realizedPnl,
+    totalPnl,
+    totalPnlPct,
+    fxRateToUsd: fx,
+    costBasisUsd,
+    marketValueUsd,
+    unrealizedPnlUsd,
+    realizedPnlUsd,
+    totalPnlUsd,
   };
 }
 
@@ -207,7 +581,6 @@ export function computePortfolioSummary(
       pricedCostBasis += val.costBasis;
       pricedCount += 1;
     } else {
-      // Fallback to cost basis in totalValue display only when unpriced so total value never drops to 0 mid-load
       totalValue += val.costBasis;
     }
   }
@@ -227,6 +600,158 @@ export function computePortfolioSummary(
     totalCount: holdings.length,
     primaryCurrency,
     hasMixedCurrencies: currencies.size > 1,
+  };
+}
+
+export interface PerformerMetric {
+  holdingId: string;
+  symbol: string;
+  assetType: AssetType;
+  pnlUsd: number;
+  pnlPct: number;
+  marketValueUsd: number;
+}
+
+export interface AllocationSlice {
+  holdingId: string;
+  symbol: string;
+  label: string;
+  assetType: AssetType;
+  valueUsd: number;
+  weightPct: number;
+  color: string;
+}
+
+export interface PortfolioDashboardSummary {
+  totalValueUsd: number;
+  totalCostBasisUsd: number;
+  totalUnrealizedPnlUsd: number;
+  totalRealizedPnlUsd: number;
+  allTimeProfitUsd: number;
+  allTimeProfitPct: number;
+  change24hUsd: number;
+  change24hPct: number;
+  pricedCount: number;
+  hasFxConvertedHoldings: boolean;
+  bestPerformer: PerformerMetric | null;
+  worstPerformer: PerformerMetric | null;
+  allocations: AllocationSlice[];
+}
+
+export function computePortfolioDashboardSummary(
+  holdings: PortfolioHolding[],
+  quotes: Record<string, TickerQuote>,
+  fxRatesToUsd?: Record<string, number>,
+  assetMetrics?: Record<string, PortfolioAssetMetrics>
+): PortfolioDashboardSummary {
+  let totalValueUsd = 0;
+  let totalCostBasisUsd = 0;
+  let pricedValueUsd = 0;
+  let pricedCostBasisUsd = 0;
+  let totalRealizedPnlUsd = 0;
+  let prev24hTotalValueUsd = 0;
+  let pricedCount = 0;
+  let hasFxConvertedHoldings = false;
+
+  const performers: PerformerMetric[] = [];
+  const rawAllocations: Array<{
+    holdingId: string;
+    symbol: string;
+    label: string;
+    assetType: AssetType;
+    valueUsd: number;
+  }> = [];
+
+  for (const h of holdings) {
+    const code = h.currency.toUpperCase();
+    if (code !== 'USD' && code !== 'USDT' && code !== 'USDC') {
+      hasFxConvertedHoldings = true;
+    }
+
+    const quote = quotes[h.symbol];
+    const val = computeHoldingValuation(h, quote, fxRatesToUsd);
+    totalCostBasisUsd += val.costBasisUsd;
+    totalRealizedPnlUsd += val.realizedPnlUsd;
+
+    const currentValueUsd = val.marketValueUsd ?? val.costBasisUsd;
+    totalValueUsd += currentValueUsd;
+
+    if (val.marketValueUsd !== null && val.totalPnlUsd !== null) {
+      pricedValueUsd += val.marketValueUsd;
+      pricedCostBasisUsd += val.costBasisUsd;
+      pricedCount += 1;
+
+      performers.push({
+        holdingId: h.id,
+        symbol: h.symbol,
+        assetType: h.assetType,
+        pnlUsd: val.totalPnlUsd,
+        pnlPct: val.totalPnlPct ?? 0,
+        marketValueUsd: val.marketValueUsd,
+      });
+    }
+
+    // Estimate 24h prior value using live quote changePct or backend analytics change24h
+    const pct24h =
+      quote && Number.isFinite(quote.changePct)
+        ? quote.changePct
+        : assetMetrics?.[h.symbol]?.change24h ?? 0;
+    const denom = 1 + pct24h / 100;
+    const prevValue = denom > 0.01 ? currentValueUsd / denom : currentValueUsd;
+    prev24hTotalValueUsd += prevValue;
+
+    rawAllocations.push({
+      holdingId: h.id,
+      symbol: h.symbol,
+      label: formatSymbolDisplay(h.symbol),
+      assetType: h.assetType,
+      valueUsd: currentValueUsd,
+    });
+  }
+
+  const totalUnrealizedPnlUsd = pricedCount > 0 ? pricedValueUsd - pricedCostBasisUsd : 0;
+  const allTimeProfitUsd = totalUnrealizedPnlUsd + totalRealizedPnlUsd;
+  const allTimeProfitPct =
+    totalCostBasisUsd > 0 ? (allTimeProfitUsd / totalCostBasisUsd) * 100 : 0;
+
+  const change24hUsd = totalValueUsd - prev24hTotalValueUsd;
+  const change24hPct =
+    prev24hTotalValueUsd > 0 ? (change24hUsd / prev24hTotalValueUsd) * 100 : 0;
+
+  // Sort performers by USD profit descending (tie-break by %)
+  const sortedPerformers = [...performers].sort(
+    (a, b) => b.pnlUsd - a.pnlUsd || b.pnlPct - a.pnlPct
+  );
+  const bestPerformer = sortedPerformers.length > 0 ? sortedPerformers[0] : null;
+  const worstPerformer =
+    sortedPerformers.length > 1
+      ? sortedPerformers[sortedPerformers.length - 1]
+      : sortedPerformers.length === 1 && sortedPerformers[0].pnlUsd < 0
+        ? sortedPerformers[0]
+        : null;
+
+  const allocations: AllocationSlice[] = rawAllocations
+    .sort((a, b) => b.valueUsd - a.valueUsd)
+    .map((slice, idx) => ({
+      ...slice,
+      weightPct: totalValueUsd > 0 ? (slice.valueUsd / totalValueUsd) * 100 : 0,
+      color: ALLOCATION_COLORS[idx % ALLOCATION_COLORS.length],
+    }));
+
+  return {
+    totalValueUsd,
+    totalCostBasisUsd,
+    totalUnrealizedPnlUsd,
+    totalRealizedPnlUsd,
+    allTimeProfitUsd,
+    allTimeProfitPct,
+    change24hUsd,
+    change24hPct,
+    pricedCount,
+    hasFxConvertedHoldings,
+    bestPerformer,
+    worstPerformer,
+    allocations,
   };
 }
 
@@ -262,6 +787,131 @@ export function formatQuantity(qty: number): string {
     return qty.toLocaleString('en-US', { maximumFractionDigits: 4 });
   }
   return qty.toLocaleString('en-US', { maximumFractionDigits: 6 });
+}
+
+/**
+ * Escapes CSV cell values per RFC-4180 and neutralizes spreadsheet formula injection.
+ */
+export function escapeCsvCell(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
+  }
+  let text = String(value);
+  if (/^[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`;
+  }
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  return text;
+}
+
+export function buildAssetsCsv(
+  holdings: PortfolioHolding[],
+  quotes: Record<string, TickerQuote>,
+  fxRatesToUsd?: Record<string, number>,
+  assetMetrics?: Record<string, PortfolioAssetMetrics>
+): string {
+  const headers = [
+    'Asset',
+    'Symbol',
+    'Source',
+    'Currency',
+    'Quantity',
+    'Avg Buy Price',
+    'Live Price',
+    '1h %',
+    '24h %',
+    '7d %',
+    '30d %',
+    'Holdings Value (USD)',
+    'Cost Basis (USD)',
+    'Profit/Loss (USD)',
+    'Profit/Loss (%)',
+    'Notes',
+  ];
+
+  const rows = holdings.map((h) => {
+    const quote = quotes[h.symbol];
+    const val = computeHoldingValuation(h, quote, fxRatesToUsd);
+    const metrics = assetMetrics?.[h.symbol];
+    const change24h =
+      quote && Number.isFinite(quote.changePct) ? quote.changePct : metrics?.change24h ?? null;
+
+    return [
+      formatSymbolDisplay(h.symbol),
+      h.symbol,
+      getSymbolSourceLabel(h.symbol),
+      h.currency,
+      h.quantity,
+      h.avgBuyPrice,
+      val.livePrice ?? '',
+      metrics?.change1h !== null && metrics?.change1h !== undefined
+        ? Number(metrics.change1h.toFixed(2))
+        : '',
+      change24h !== null ? Number(change24h.toFixed(2)) : '',
+      metrics?.change7d !== null && metrics?.change7d !== undefined
+        ? Number(metrics.change7d.toFixed(2))
+        : '',
+      metrics?.change30d !== null && metrics?.change30d !== undefined
+        ? Number(metrics.change30d.toFixed(2))
+        : '',
+      val.marketValueUsd !== null ? Number(val.marketValueUsd.toFixed(2)) : Number(val.costBasisUsd.toFixed(2)),
+      Number(val.costBasisUsd.toFixed(2)),
+      val.totalPnlUsd !== null ? Number(val.totalPnlUsd.toFixed(2)) : '',
+      val.totalPnlPct !== null ? Number(val.totalPnlPct.toFixed(2)) : '',
+      h.notes ?? '',
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+  });
+
+  return [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+}
+
+export function buildTransactionsCsv(holdings: PortfolioHolding[]): string {
+  const headers = [
+    'Date (UTC)',
+    'Asset',
+    'Symbol',
+    'Type',
+    'Quantity',
+    'Price',
+    'Fee',
+    'Currency',
+    'Total',
+    'Notes',
+  ];
+
+  const allRows = holdings
+    .flatMap((h) => getEffectiveTransactionsForHolding(h))
+    .sort((a, b) => b.transaction.date - a.transaction.date);
+
+  const lines = allRows.map(({ symbol, currency, transaction }) => {
+    const total =
+      transaction.type === 'buy'
+        ? transaction.quantity * transaction.price + transaction.fee
+        : transaction.quantity * transaction.price - transaction.fee;
+    const dateStr =
+      transaction.date > 0 ? new Date(transaction.date).toISOString() : 'Initial Position';
+    return [
+      dateStr,
+      formatSymbolDisplay(symbol),
+      symbol,
+      transaction.type.toUpperCase(),
+      transaction.quantity,
+      transaction.price,
+      transaction.fee,
+      currency,
+      Number(total.toFixed(4)),
+      transaction.notes ?? '',
+    ]
+      .map(escapeCsvCell)
+      .join(',');
+  });
+
+  return [headers.map(escapeCsvCell).join(','), ...lines].join('\r\n');
 }
 
 export function loadLocalPortfolio(): PortfolioHolding[] {

@@ -15,6 +15,7 @@ import {
 import { binanceWs } from './services/binanceWs';
 import { okxWs } from './services/okxWs';
 import type {
+  AssetType,
   ChartDisplaySettings,
   DrawingToolId,
   IndicatorKey,
@@ -23,6 +24,7 @@ import type {
   MarketPair,
   OhlcBar,
   PortfolioHolding,
+  PortfolioTransaction,
   SaveStatus,
   SerializedDrawing,
   StockSearchResult,
@@ -32,16 +34,20 @@ import type {
 } from './types/trading';
 import { inferPricePrecision, isDexSymbol, isStockSymbol } from './utils/market';
 import {
-  applyBuyTransaction,
-  applySellTransaction,
+  addTransactionToHolding,
   areHoldingsEqual,
+  deleteTransactionFromHolding,
   generateHoldingId,
+  generateTransactionId,
   loadLocalPortfolio,
   MAX_PORTFOLIO_HOLDINGS,
   mergeHoldings,
+  recalculateFromTransactions,
   sanitizeHolding,
   sanitizeHoldingsList,
+  sanitizeTransaction,
   saveLocalPortfolio,
+  updateTransactionInHolding,
 } from './utils/portfolio';
 import {
   areDrawingsEqual,
@@ -681,22 +687,99 @@ function VinnieViewApp() {
     [updateWorkspaceMeta]
   );
 
-  // Portfolio CRUD + Buy/Sell Handlers
-  const handleAddHolding = useCallback(
+  // Portfolio CRUD + Weighted-Average Transaction Handlers
+  const handleLogTransaction = useCallback(
     (
-      draft: Omit<PortfolioHolding, 'id'>,
+      params: {
+        symbol: string;
+        assetType: AssetType;
+        currency: string;
+        transaction: Omit<PortfolioTransaction, 'id'>;
+        holdingId?: string;
+      },
       pairMeta?: MarketPair,
       stockInfo?: StockSearchResult
     ) => {
       registerAssetMeta(pairMeta, stockInfo);
       updatePortfolio((prev) => {
+        const targetIndex = params.holdingId
+          ? prev.findIndex((h) => h.id === params.holdingId)
+          : prev.findIndex((h) => h.symbol === params.symbol);
+
+        if (targetIndex >= 0) {
+          const existing = prev[targetIndex];
+          const updated = addTransactionToHolding(existing, params.transaction);
+          const next = [...prev];
+          if (updated) {
+            next[targetIndex] = updated;
+          } else {
+            next.splice(targetIndex, 1);
+          }
+          return next;
+        }
+
+        // New holding from initial Buy transaction
+        if (params.transaction.type !== 'buy') return prev;
         if (prev.length >= MAX_PORTFOLIO_HOLDINGS) return prev;
-        const clean = sanitizeHolding({ ...draft, id: generateHoldingId() });
-        if (!clean) return prev;
-        return [...prev, clean];
+        const cleanTx = sanitizeTransaction({
+          ...params.transaction,
+          id: generateTransactionId(),
+        });
+        if (!cleanTx) return prev;
+        const calc = recalculateFromTransactions([cleanTx]);
+        if (calc.quantity <= 0) return prev;
+        const cleanHolding = sanitizeHolding({
+          id: generateHoldingId(),
+          symbol: params.symbol,
+          assetType: params.assetType,
+          quantity: calc.quantity,
+          avgBuyPrice: calc.avgBuyPrice,
+          currency: params.currency,
+          realizedPnl: calc.realizedPnl,
+          transactions: [cleanTx],
+          ...(cleanTx.notes ? { notes: cleanTx.notes } : {}),
+        });
+        if (!cleanHolding) return prev;
+        return [...prev, cleanHolding];
       });
     },
     [registerAssetMeta, updatePortfolio]
+  );
+
+  const handleUpdateTransaction = useCallback(
+    (holdingId: string, txId: string, patch: Omit<PortfolioTransaction, 'id'>) => {
+      updatePortfolio((prev) => {
+        const next: PortfolioHolding[] = [];
+        for (const h of prev) {
+          if (h.id !== holdingId) {
+            next.push(h);
+            continue;
+          }
+          const updated = updateTransactionInHolding(h, txId, patch);
+          if (updated) next.push(updated);
+        }
+        return next;
+      });
+    },
+    [updatePortfolio]
+  );
+
+  const handleDeleteTransaction = useCallback(
+    (holdingId: string, txId: string) => {
+      updatePortfolio((prev) => {
+        const next: PortfolioHolding[] = [];
+        for (const h of prev) {
+          if (h.id !== holdingId) {
+            next.push(h);
+            continue;
+          }
+          const updated = deleteTransactionFromHolding(h, txId);
+          if (updated) next.push(updated);
+        }
+        return next;
+      });
+    },
+    [updatePortfolio]
   );
 
   const handleUpdateHolding = useCallback(
@@ -707,33 +790,6 @@ function VinnieViewApp() {
           return sanitizeHolding(updated) ?? h;
         })
       );
-    },
-    [updatePortfolio]
-  );
-
-  const handleBuyHolding = useCallback(
-    (id: string, buyQty: number, buyPrice: number) => {
-      updatePortfolio((prev) =>
-        prev.map((h) => (h.id === id ? applyBuyTransaction(h, buyQty, buyPrice) : h))
-      );
-    },
-    [updatePortfolio]
-  );
-
-  const handleSellHolding = useCallback(
-    (id: string, sellQty: number) => {
-      updatePortfolio((prev) => {
-        const next: PortfolioHolding[] = [];
-        for (const h of prev) {
-          if (h.id !== id) {
-            next.push(h);
-            continue;
-          }
-          const updated = applySellTransaction(h, sellQty);
-          if (updated) next.push(updated);
-        }
-        return next;
-      });
     },
     [updatePortfolio]
   );
@@ -1082,10 +1138,10 @@ function VinnieViewApp() {
             okxPairs={okxPairs}
             dexPairs={dexPairs}
             stockMeta={stockMeta}
-            onAddHolding={handleAddHolding}
+            onLogTransaction={handleLogTransaction}
+            onUpdateTransaction={handleUpdateTransaction}
+            onDeleteTransaction={handleDeleteTransaction}
             onUpdateHolding={handleUpdateHolding}
-            onBuyHolding={handleBuyHolding}
-            onSellHolding={handleSellHolding}
             onDeleteHolding={handleDeleteHolding}
             onOpenChart={(sym) => handleSelectSymbol(sym)}
             onClose={() => setPortfolioOpen(false)}

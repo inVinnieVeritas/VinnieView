@@ -1,43 +1,52 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
-  Loader2,
+  ArrowUp,
+  ArrowUpDown,
+  Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  MoreHorizontal,
   Pencil,
   Plus,
-  Search,
   Trash2,
   TrendingDown,
   TrendingUp,
-  X,
 } from 'lucide-react';
 import type {
   AssetType,
   MarketPair,
+  PortfolioAnalyticsRange,
+  PortfolioAnalyticsResponse,
   PortfolioHolding,
+  PortfolioTransaction,
   StockSearchResult,
   TickerQuote,
 } from '../types/trading';
 import {
   formatCurrencyAmount,
   formatPercent,
-  formatPrice,
   formatSymbolDisplay,
-  formatVolume,
-  getDefaultCurrencyForSymbol,
   getSymbolChainBadge,
   getSymbolSourceLabel,
   inferPricePrecision,
-  shortenAddress,
 } from '../utils/market';
 import {
-  applyBuyTransaction,
-  applySellTransaction,
+  buildAssetsCsv,
+  buildTransactionsCsv,
   computeHoldingValuation,
-  computePortfolioSummary,
+  computePortfolioDashboardSummary,
   formatQuantity,
-  MAX_HOLDING_NOTES_LENGTH,
+  getEffectiveTransactionsForHolding,
 } from '../utils/portfolio';
 import { AssetIcon } from './AssetIcon';
+import { PortfolioCharts } from './PortfolioCharts';
+import {
+  PortfolioTransactionModal,
+  type PortfolioModalState,
+} from './PortfolioTransactionModal';
 
 interface PortfolioViewProps {
   holdings: PortfolioHolding[];
@@ -46,38 +55,64 @@ interface PortfolioViewProps {
   okxPairs: MarketPair[];
   dexPairs?: Record<string, MarketPair>;
   stockMeta: Record<string, StockSearchResult>;
-  onAddHolding: (holding: Omit<PortfolioHolding, 'id'>, pairMeta?: MarketPair, stockInfo?: StockSearchResult) => void;
+  onLogTransaction: (
+    params: {
+      symbol: string;
+      assetType: AssetType;
+      currency: string;
+      transaction: Omit<PortfolioTransaction, 'id'>;
+      holdingId?: string;
+    },
+    pairMeta?: MarketPair,
+    stockInfo?: StockSearchResult
+  ) => void;
+  onUpdateTransaction: (
+    holdingId: string,
+    txId: string,
+    patch: Omit<PortfolioTransaction, 'id'>
+  ) => void;
+  onDeleteTransaction: (holdingId: string, txId: string) => void;
   onUpdateHolding: (holding: PortfolioHolding) => void;
-  onBuyHolding: (id: string, buyQty: number, buyPrice: number) => void;
-  onSellHolding: (id: string, sellQty: number) => void;
   onDeleteHolding: (id: string) => void;
   onOpenChart: (symbol: string) => void;
   onClose: () => void;
 }
 
-type ModalMode =
-  | { kind: 'none' }
-  | { kind: 'add' }
-  | { kind: 'edit'; holding: PortfolioHolding }
-  | { kind: 'buy'; holding: PortfolioHolding }
-  | { kind: 'sell'; holding: PortfolioHolding };
+type SortKey =
+  | 'name'
+  | 'price'
+  | 'change1h'
+  | 'change24h'
+  | 'change7d'
+  | 'change30d'
+  | 'holdings'
+  | 'avgBuyPrice'
+  | 'pnl';
 
-interface PickedAsset {
-  symbol: string;
-  assetType: AssetType;
-  currency: string;
-  label: string;
-  pairMeta?: MarketPair;
-  stockInfo?: StockSearchResult;
+function formatDeltaCell(value: number | null | undefined): React.ReactNode {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return <span className="text-[#5d606b]">—</span>;
+  }
+  const positive = value >= 0;
+  return (
+    <span className={positive ? 'text-[#089981]' : 'text-[#f23645]'}>
+      {formatPercent(value)}
+    </span>
+  );
 }
 
-const POPULAR_STOCK_PICKS: StockSearchResult[] = [
-  { symbol: 'AAPL', name: 'Apple Inc.', exchange: 'NASDAQ', quoteType: 'EQUITY', assetType: 'stock' },
-  { symbol: 'NVDA', name: 'NVIDIA Corporation', exchange: 'NASDAQ', quoteType: 'EQUITY', assetType: 'stock' },
-  { symbol: 'MSFT', name: 'Microsoft Corporation', exchange: 'NASDAQ', quoteType: 'EQUITY', assetType: 'stock' },
-  { symbol: 'SPY', name: 'SPDR S&P 500 ETF Trust', exchange: 'NYSE ARCA', quoteType: 'ETF', assetType: 'stock' },
-  { symbol: 'IWDA.AS', name: 'iShares Core MSCI World UCITS ETF', exchange: 'Amsterdam', quoteType: 'ETF', assetType: 'stock' },
-];
+function formatTxDate(ts: number): string {
+  if (!ts || ts <= 0) return 'Initial';
+  const d = new Date(ts);
+  return d.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
 
 export function PortfolioView({
   holdings,
@@ -86,50 +121,106 @@ export function PortfolioView({
   okxPairs,
   dexPairs = {},
   stockMeta,
-  onAddHolding,
+  onLogTransaction,
+  onUpdateTransaction,
+  onDeleteTransaction,
   onUpdateHolding,
-  onBuyHolding,
-  onSellHolding,
   onDeleteHolding,
   onOpenChart,
   onClose,
 }: PortfolioViewProps) {
+  const [range, setRange] = useState<PortfolioAnalyticsRange>('30d');
+  const [activeTab, setActiveTab] = useState<'assets' | 'transactions'>('assets');
   const [filterType, setFilterType] = useState<'all' | AssetType>('all');
-  const [modal, setModal] = useState<ModalMode>({ kind: 'none' });
+  const [privacyMode, setPrivacyMode] = useState(false);
+  const [sortKey, setSortKey] = useState<SortKey>('holdings');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [modal, setModal] = useState<PortfolioModalState>({ kind: 'none' });
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
 
-  // Add / Edit form state
-  const [assetSearch, setAssetSearch] = useState('');
-  const [assetTab, setAssetTab] = useState<'crypto' | 'okx' | 'stock' | 'dex'>('crypto');
-  const [pickedAsset, setPickedAsset] = useState<PickedAsset | null>(null);
-  const [stockResults, setStockResults] = useState<StockSearchResult[]>([]);
-  const [dexResults, setDexResults] = useState<MarketPair[]>([]);
-  const [searchingRemote, setSearchingRemote] = useState(false);
+  const [analytics, setAnalytics] = useState<PortfolioAnalyticsResponse | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
 
-  const [qtyInput, setQtyInput] = useState('');
-  const [priceInput, setPriceInput] = useState('');
-  const [currencyInput, setCurrencyInput] = useState('USD');
-  const [notesInput, setNotesInput] = useState('');
-  const [formError, setFormError] = useState<string | null>(null);
+  const menuContainerRef = useRef<HTMLDivElement>(null);
 
-  // Quick Buy / Sell state
-  const [tradeQtyInput, setTradeQtyInput] = useState('');
-  const [tradePriceInput, setTradePriceInput] = useState('');
-  const [tradeError, setTradeError] = useState<string | null>(null);
+  // Stable serialized holdings signature so live WebSocket quotes don't re-trigger historical candle fetches
+  const holdingsSignature = useMemo(
+    () =>
+      JSON.stringify(
+        holdings.map((h) => ({
+          symbol: h.symbol,
+          assetType: h.assetType,
+          quantity: h.quantity,
+          avgBuyPrice: h.avgBuyPrice,
+          currency: h.currency,
+          transactions: (h.transactions ?? []).map((tx) => ({
+            type: tx.type,
+            quantity: tx.quantity,
+            price: tx.price,
+            fee: tx.fee,
+            date: tx.date,
+          })),
+        }))
+      ),
+    [holdings]
+  );
 
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  // Fetch historical portfolio curve, BTC benchmark, live USD FX rates, and 1h/24h/7d/30d metrics
+  useEffect(() => {
+    if (holdings.length === 0) {
+      setAnalytics(null);
+      setAnalyticsLoading(false);
+      setAnalyticsError(null);
+      return;
+    }
 
-  const summary = useMemo(() => computePortfolioSummary(holdings, quotes), [holdings, quotes]);
+    const controller = new AbortController();
+    setAnalyticsLoading(true);
+    setAnalyticsError(null);
 
-  const filteredHoldings = useMemo(() => {
-    if (filterType === 'all') return holdings;
-    return holdings.filter((h) => h.assetType === filterType);
-  }, [holdings, filterType]);
+    const payloadHoldings = JSON.parse(holdingsSignature);
 
-  // Escape closes inner modal first, or Portfolio view if no modal open
+    fetch('/api/portfolio/analytics', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ holdings: payloadHoldings, range }),
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(errBody?.error || `Analytics HTTP ${res.status}`);
+        }
+        return (await res.json()) as PortfolioAnalyticsResponse;
+      })
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setAnalytics(data);
+        }
+      })
+      .catch((err) => {
+        if ((err as Error)?.name === 'AbortError') return;
+        setAnalyticsError(
+          err instanceof Error ? err.message : 'Unable to load portfolio analytics.'
+        );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setAnalyticsLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [holdings.length, holdingsSignature, range]);
+
+  // Escape closes row menu -> inner modal -> Portfolio view
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (modal.kind !== 'none') {
+        if (openMenuId) {
+          setOpenMenuId(null);
+        } else if (modal.kind !== 'none') {
           setModal({ kind: 'none' });
         } else {
           onClose();
@@ -138,410 +229,780 @@ export function PortfolioView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modal.kind, onClose]);
+  }, [openMenuId, modal.kind, onClose]);
 
-  // Remote search for Stocks/ETFs or DEX when adding a holding
+  // Close action popover on outside click
   useEffect(() => {
-    if (modal.kind !== 'add') return;
-    const trimmed = assetSearch.trim();
-    if (assetTab === 'crypto' || assetTab === 'okx') {
-      setStockResults([]);
-      setDexResults([]);
-      setSearchingRemote(false);
-      return;
-    }
-
-    if (assetTab === 'stock' && trimmed.length < 1) {
-      setStockResults(POPULAR_STOCK_PICKS);
-      setSearchingRemote(false);
-      return;
-    }
-
-    if (assetTab === 'dex' && trimmed.length < 2) {
-      setDexResults([]);
-      setSearchingRemote(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    setSearchingRemote(true);
-    const timer = window.setTimeout(async () => {
-      try {
-        if (assetTab === 'stock') {
-          const res = await fetch(`/api/stocks/search?q=${encodeURIComponent(trimmed)}`, {
-            signal: controller.signal,
-          });
-          if (res.ok) {
-            const data = (await res.json()) as { results?: StockSearchResult[] };
-            setStockResults(Array.isArray(data.results) ? data.results : []);
-          }
-        } else {
-          const res = await fetch(`/api/dex/search?q=${encodeURIComponent(trimmed)}`, {
-            signal: controller.signal,
-          });
-          if (res.ok) {
-            const data = (await res.json()) as { pairs?: MarketPair[] };
-            setDexResults(Array.isArray(data.pairs) ? data.pairs : []);
-          }
-        }
-      } catch (err) {
-        if ((err as Error)?.name === 'AbortError') return;
-      } finally {
-        if (!controller.signal.aborted) setSearchingRemote(false);
+    if (!openMenuId) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
+        setOpenMenuId(null);
       }
-    }, 240);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
     };
-  }, [modal.kind, assetSearch, assetTab]);
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [openMenuId]);
 
-  const filteredBinancePairs = useMemo(() => {
-    if (assetTab !== 'crypto') return [];
-    const q = assetSearch.trim().toUpperCase().replace(/[/-]/g, '');
-    return pairs
-      .filter((p) => !q || p.symbol.includes(q) || p.base.includes(q))
-      .slice(0, 12);
-  }, [pairs, assetSearch, assetTab]);
+  const fxRatesToUsd = analytics?.fxRatesToUsd;
+  const assetMetrics = analytics?.assetMetrics;
 
-  const filteredOkxPairs = useMemo(() => {
-    if (assetTab !== 'okx') return [];
-    const q = assetSearch.trim().toUpperCase().replace(/[/-]/g, '');
-    return okxPairs
-      .filter((p) => {
-        if (!q) return true;
-        const compact = (p.instId ?? '').replace('-', '');
-        return compact.includes(q) || p.base.includes(q);
-      })
-      .slice(0, 12);
-  }, [okxPairs, assetSearch, assetTab]);
+  // Combine live WebSocket quotes with analytics latest prices as graceful fallback
+  const effectiveQuotes = useMemo(() => {
+    if (!assetMetrics) return quotes;
+    const merged: Record<string, TickerQuote> = { ...quotes };
+    for (const [sym, m] of Object.entries(assetMetrics)) {
+      if (!merged[sym] && m.latestPrice !== null) {
+        merged[sym] = {
+          symbol: sym,
+          price: m.latestPrice,
+          changePct: m.change24h ?? 0,
+          updatedAt: analytics?.generatedAt ?? Date.now(),
+        };
+      }
+    }
+    return merged;
+  }, [quotes, assetMetrics, analytics?.generatedAt]);
 
-  const openAddModal = () => {
-    setAssetSearch('');
-    setAssetTab('crypto');
-    setPickedAsset(null);
-    setQtyInput('');
-    setPriceInput('');
-    setCurrencyInput('USD');
-    setNotesInput('');
-    setFormError(null);
-    setModal({ kind: 'add' });
-    window.setTimeout(() => searchInputRef.current?.focus(), 40);
-  };
+  const dashboard = useMemo(
+    () => computePortfolioDashboardSummary(holdings, effectiveQuotes, fxRatesToUsd, assetMetrics),
+    [holdings, effectiveQuotes, fxRatesToUsd, assetMetrics]
+  );
 
-  const openEditModal = (h: PortfolioHolding) => {
-    setPickedAsset({
-      symbol: h.symbol,
-      assetType: h.assetType,
-      currency: h.currency,
-      label: formatSymbolDisplay(h.symbol),
+  // Pre-compute enriched rows for Assets tab
+  const enrichedAssetRows = useMemo(() => {
+    const filtered =
+      filterType === 'all' ? holdings : holdings.filter((h) => h.assetType === filterType);
+
+    const rows = filtered.map((h) => {
+      const quote = effectiveQuotes[h.symbol];
+      const val = computeHoldingValuation(h, quote, fxRatesToUsd);
+      const metrics = assetMetrics?.[h.symbol];
+      const displayLabel = formatSymbolDisplay(h.symbol);
+      const change1h = metrics?.change1h ?? null;
+      const change24h =
+        quote && Number.isFinite(quote.changePct)
+          ? quote.changePct
+          : metrics?.change24h ?? null;
+      const change7d = metrics?.change7d ?? null;
+      const change30d = metrics?.change30d ?? null;
+      const valueUsd = val.marketValueUsd ?? val.costBasisUsd;
+
+      return {
+        holding: h,
+        quote,
+        val,
+        displayLabel,
+        change1h,
+        change24h,
+        change7d,
+        change30d,
+        valueUsd,
+      };
     });
-    setQtyInput(String(h.quantity));
-    setPriceInput(String(h.avgBuyPrice));
-    setCurrencyInput(h.currency);
-    setNotesInput(h.notes ?? '');
-    setFormError(null);
-    setModal({ kind: 'edit', holding: h });
-  };
 
-  const openBuyModal = (h: PortfolioHolding) => {
-    const live = quotes[h.symbol]?.price;
-    setTradeQtyInput('');
-    setTradePriceInput(live !== undefined && Number.isFinite(live) ? String(live) : String(h.avgBuyPrice));
-    setTradeError(null);
-    setModal({ kind: 'buy', holding: h });
-  };
+    const dir = sortDir === 'asc' ? 1 : -1;
+    rows.sort((a, b) => {
+      switch (sortKey) {
+        case 'name':
+          return dir * a.displayLabel.localeCompare(b.displayLabel);
+        case 'price':
+          return dir * ((a.val.livePrice ?? 0) - (b.val.livePrice ?? 0));
+        case 'change1h':
+          return dir * ((a.change1h ?? -99999) - (b.change1h ?? -99999));
+        case 'change24h':
+          return dir * ((a.change24h ?? -99999) - (b.change24h ?? -99999));
+        case 'change7d':
+          return dir * ((a.change7d ?? -99999) - (b.change7d ?? -99999));
+        case 'change30d':
+          return dir * ((a.change30d ?? -99999) - (b.change30d ?? -99999));
+        case 'avgBuyPrice':
+          return dir * (a.holding.avgBuyPrice - b.holding.avgBuyPrice);
+        case 'pnl':
+          return dir * ((a.val.totalPnlUsd ?? -Infinity) - (b.val.totalPnlUsd ?? -Infinity));
+        case 'holdings':
+        default:
+          return dir * (a.valueUsd - b.valueUsd);
+      }
+    });
 
-  const openSellModal = (h: PortfolioHolding) => {
-    setTradeQtyInput('');
-    setTradePriceInput('');
-    setTradeError(null);
-    setModal({ kind: 'sell', holding: h });
-  };
+    return rows;
+  }, [holdings, filterType, effectiveQuotes, fxRatesToUsd, assetMetrics, sortKey, sortDir]);
 
-  const handleSelectAsset = (asset: PickedAsset) => {
-    setPickedAsset(asset);
-    setCurrencyInput(asset.currency);
-    setFormError(null);
-    const live = quotes[asset.symbol]?.price ?? asset.pairMeta?.priceUsd;
-    if (live !== undefined && Number.isFinite(live) && !priceInput) {
-      setPriceInput(String(live));
+  // Pre-compute chronological ledger for Transactions tab
+  const transactionRows = useMemo(() => {
+    const filtered =
+      filterType === 'all' ? holdings : holdings.filter((h) => h.assetType === filterType);
+    return filtered
+      .flatMap((h) =>
+        getEffectiveTransactionsForHolding(h).map((row) => ({
+          ...row,
+          holding: h,
+        }))
+      )
+      .sort((a, b) => b.transaction.date - a.transaction.date);
+  }, [holdings, filterType]);
+
+  const handleSort = (key: SortKey) => {
+    if (sortKey === key) {
+      setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortKey(key);
+      setSortDir(key === 'name' ? 'asc' : 'desc');
     }
   };
 
-  const handleSaveHolding = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!pickedAsset) {
-      setFormError('Select a crypto pair or stock/ETF symbol first.');
-      return;
+  const renderSortIcon = (key: SortKey) => {
+    if (sortKey !== key) {
+      return <ArrowUpDown className="ml-1 inline h-3 w-3 text-[#4b505d]" />;
     }
-    const quantity = Number(qtyInput);
-    const avgBuyPrice = Number(priceInput);
-    const currency = currencyInput.trim().toUpperCase() || 'USD';
-
-    if (!Number.isFinite(quantity) || quantity <= 0) {
-      setFormError('Enter a valid quantity greater than 0.');
-      return;
-    }
-    if (!Number.isFinite(avgBuyPrice) || avgBuyPrice < 0) {
-      setFormError('Enter a valid average buy price (0 or higher).');
-      return;
-    }
-    if (!/^[A-Z]{3,6}$/.test(currency)) {
-      setFormError('Currency must be a 3-letter code like USD or EUR.');
-      return;
-    }
-
-    const cleanNotes = notesInput.trim().slice(0, MAX_HOLDING_NOTES_LENGTH);
-
-    if (modal.kind === 'add') {
-      onAddHolding(
-        {
-          symbol: pickedAsset.symbol,
-          assetType: pickedAsset.assetType,
-          quantity,
-          avgBuyPrice,
-          currency,
-          ...(cleanNotes ? { notes: cleanNotes } : {}),
-        },
-        pickedAsset.pairMeta,
-        pickedAsset.stockInfo
-      );
-      setModal({ kind: 'none' });
-    } else if (modal.kind === 'edit') {
-      onUpdateHolding({
-        ...modal.holding,
-        quantity,
-        avgBuyPrice,
-        currency,
-        ...(cleanNotes ? { notes: cleanNotes } : { notes: undefined }),
-      });
-      setModal({ kind: 'none' });
-    }
+    return sortDir === 'asc' ? (
+      <ArrowUp className="ml-1 inline h-3 w-3 text-[#5b8cff]" />
+    ) : (
+      <ArrowDown className="ml-1 inline h-3 w-3 text-[#5b8cff]" />
+    );
   };
 
-  const handleConfirmBuy = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (modal.kind !== 'buy') return;
-    const buyQty = Number(tradeQtyInput);
-    const buyPrice = Number(tradePriceInput);
-    if (!Number.isFinite(buyQty) || buyQty <= 0) {
-      setTradeError('Enter a buy quantity greater than 0.');
-      return;
-    }
-    if (!Number.isFinite(buyPrice) || buyPrice < 0) {
-      setTradeError('Enter a valid buy price.');
-      return;
-    }
-    onBuyHolding(modal.holding.id, buyQty, buyPrice);
-    setModal({ kind: 'none' });
+  const handleExportCsv = () => {
+    const csv =
+      activeTab === 'transactions'
+        ? buildTransactionsCsv(holdings)
+        : buildAssetsCsv(holdings, effectiveQuotes, fxRatesToUsd, assetMetrics);
+    const filename =
+      activeTab === 'transactions'
+        ? `vinnieview-transactions-${new Date().toISOString().slice(0, 10)}.csv`
+        : `vinnieview-portfolio-${new Date().toISOString().slice(0, 10)}.csv`;
+
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
-  const handleConfirmSell = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (modal.kind !== 'sell') return;
-    const sellQty = Number(tradeQtyInput);
-    if (!Number.isFinite(sellQty) || sellQty <= 0) {
-      setTradeError('Enter a sell quantity greater than 0.');
-      return;
-    }
-    onSellHolding(modal.holding.id, sellQty);
-    setModal({ kind: 'none' });
-  };
-
-  const buyPreview = useMemo(() => {
-    if (modal.kind !== 'buy') return null;
-    const q = Number(tradeQtyInput);
-    const p = Number(tradePriceInput);
-    if (!Number.isFinite(q) || q <= 0 || !Number.isFinite(p) || p < 0) return null;
-    return applyBuyTransaction(modal.holding, q, p);
-  }, [modal, tradeQtyInput, tradePriceInput]);
-
-  const sellPreview = useMemo(() => {
-    if (modal.kind !== 'sell') return null;
-    const q = Number(tradeQtyInput);
-    if (!Number.isFinite(q) || q <= 0) return null;
-    return {
-      result: applySellTransaction(modal.holding, q),
-    };
-  }, [modal, tradeQtyInput]);
-
-  const pnlPositive = summary.totalPnl >= 0;
+  const dayChangePositive = dashboard.change24hUsd >= 0;
+  const allTimePositive = dashboard.allTimeProfitUsd >= 0;
+  const mask = (value: string) => (privacyMode ? '••••' : value);
 
   return (
     <section
-      aria-label="Portfolio and Holdings Tracker"
+      aria-label="Portfolio Analytics Dashboard"
       data-testid="portfolio-view"
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#131722] text-[#d1d4dc]"
     >
-      {/* Top Workspace Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#2a2e39] px-4 py-3 md:px-6">
-        <div className="flex items-center gap-3">
+      {/* 1. HEADER BAR */}
+      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-[#2a2e39] px-4 py-3.5 md:px-6">
+        <div className="flex flex-wrap items-center gap-4">
           <button
             type="button"
             onClick={onClose}
-            className="flex h-8 items-center gap-1.5 rounded border border-[#2a2e39] bg-[#1e222d] px-2.5 text-xs font-medium text-[#d1d4dc] hover:border-[#3b4150] hover:text-white transition-colors whitespace-nowrap shrink-0"
+            className="flex h-8 items-center gap-1.5 rounded border border-[#2a2e39] bg-[#1e222d] px-2.5 text-xs font-medium text-[#d1d4dc] transition-colors hover:border-[#3b4150] hover:text-white whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             <span>Back to Chart</span>
           </button>
-          <div className="flex items-baseline gap-2">
-            <h1 className="text-base font-semibold tracking-tight text-white">Portfolio</h1>
-            <span className="font-mono text-xs text-[#787b86] tabular-nums">
-              {holdings.length} {holdings.length === 1 ? 'position' : 'positions'}
-            </span>
+
+          <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            <div className="flex items-baseline gap-2">
+              <h1 className="text-sm font-semibold uppercase tracking-wider text-[#868993]">
+                Portfolio
+              </h1>
+              <span className="font-mono text-[11px] text-[#5d606b] tabular-nums">
+                {holdings.length} {holdings.length === 1 ? 'asset' : 'assets'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-baseline gap-2.5">
+              <span
+                data-testid="portfolio-total-value"
+                className="font-mono text-2xl font-bold tracking-tight text-white tabular-nums"
+              >
+                {mask(formatCurrencyAmount(dashboard.totalValueUsd, 'USD', 2))}
+              </span>
+              {holdings.length > 0 && (
+                <span
+                  data-testid="portfolio-24h-change"
+                  className={`font-mono text-xs font-semibold tabular-nums ${
+                    dayChangePositive ? 'text-[#089981]' : 'text-[#f23645]'
+                  }`}
+                >
+                  {mask(formatCurrencyAmount(dashboard.change24hUsd, 'USD', 2, true))}{' '}
+                  <span>({formatPercent(dashboard.change24hPct)})</span>
+                  <span className="ml-1 font-normal text-[#787b86]">24h</span>
+                </span>
+              )}
+            </div>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Asset Type Filter */}
-          <div
-            className="flex items-center gap-0.5 rounded border border-[#2a2e39] bg-[#0b0e11] p-0.5"
-            role="tablist"
-            aria-label="Filter holdings by asset class"
+          <button
+            type="button"
+            data-testid="privacy-toggle-btn"
+            onClick={() => setPrivacyMode((p) => !p)}
+            aria-label={privacyMode ? 'Show balances' : 'Hide balances'}
+            title={privacyMode ? 'Show balances' : 'Hide balances'}
+            className={`flex h-8 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              privacyMode
+                ? 'border-[#2962ff]/50 bg-[#2962ff]/15 text-[#5b8cff]'
+                : 'border-[#2a2e39] bg-[#0b0e11] text-[#868993] hover:border-[#3b4150] hover:text-white'
+            }`}
           >
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'crypto', label: 'Crypto' },
-                { id: 'stock', label: 'Stocks & ETFs' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={filterType === tab.id}
-                onClick={() => setFilterType(tab.id)}
-                className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-                  filterType === tab.id
-                    ? 'bg-[#2962ff]/20 text-[#5b8cff]'
-                    : 'text-[#868993] hover:text-white'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+            {privacyMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+            <span className="hidden sm:inline">{privacyMode ? 'Hidden' : 'Privacy'}</span>
+          </button>
 
           <button
             type="button"
-            data-testid="add-holding-btn"
-            onClick={openAddModal}
-            className="flex h-8 items-center gap-1.5 rounded bg-[#2962ff] px-3 text-xs font-semibold text-white hover:bg-[#1e53e5] transition-colors whitespace-nowrap shrink-0"
+            data-testid="export-csv-btn"
+            onClick={handleExportCsv}
+            disabled={holdings.length === 0}
+            className="flex h-8 items-center gap-1.5 rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 text-xs font-medium text-[#d1d4dc] transition-colors hover:border-[#3b4150] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Export CSV</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="add-transaction-btn"
+            onClick={() => setModal({ kind: 'addTransaction' })}
+            className="flex h-8 items-center gap-1.5 rounded bg-[#2962ff] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#1e53e5] whitespace-nowrap shrink-0"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>Add Holding</span>
+            <span>Add Transaction</span>
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* Summary Bar */}
-      <div className="grid grid-cols-1 divide-y divide-[#2a2e39] border-b border-[#2a2e39] bg-[#0b0e11]/70 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
-        <div className="px-4 py-3.5 md:px-6">
-          <div className="text-xs text-[#787b86]">
-            Total Value
-            {summary.hasMixedCurrencies && (
-              <span className="ml-1.5 text-[11px] text-[#5d606b]">(nominal)</span>
-            )}
-          </div>
-          <div
-            data-testid="portfolio-total-value"
-            className="mt-1 font-mono text-xl font-semibold text-white tabular-nums"
-          >
-            {formatCurrencyAmount(summary.totalValue, summary.primaryCurrency)}
-          </div>
-        </div>
+      {/* Scrollable Analytics Body */}
+      <div className="flex-1 overflow-y-auto px-4 py-4 md:px-6 space-y-4">
+        {/* 2. TOP TWO-COLUMN ANALYTICS ROW */}
+        <PortfolioCharts
+          points={analytics?.points ?? []}
+          valuationMode={analytics?.valuationMode ?? 'backtest'}
+          range={range}
+          onRangeChange={setRange}
+          allocations={dashboard.allocations}
+          totalValueUsd={dashboard.totalValueUsd}
+          dexPairs={dexPairs}
+          loading={analyticsLoading}
+          error={analyticsError}
+          privacyMode={privacyMode}
+          hasHoldings={holdings.length > 0}
+          onOpenChart={onOpenChart}
+        />
 
-        <div className="px-4 py-3.5 md:px-6">
-          <div className="text-xs text-[#787b86]">Total Cost Basis</div>
-          <div
-            data-testid="portfolio-cost-basis"
-            className="mt-1 font-mono text-xl font-semibold text-[#d1d4dc] tabular-nums"
-          >
-            {formatCurrencyAmount(summary.totalCostBasis, summary.primaryCurrency)}
-          </div>
-        </div>
-
-        <div className="px-4 py-3.5 md:px-6">
-          <div className="text-xs text-[#787b86]">Total Unrealized PnL</div>
-          <div
-            data-testid="portfolio-total-pnl"
-            className={`mt-1 flex items-baseline gap-2 font-mono text-xl font-semibold tabular-nums ${
-              holdings.length === 0
-                ? 'text-[#787b86]'
-                : pnlPositive
-                  ? 'text-[#089981]'
-                  : 'text-[#f23645]'
-            }`}
-          >
-            <span>
-              {formatCurrencyAmount(summary.totalPnl, summary.primaryCurrency, 2, true)}
-            </span>
-            <span className="text-sm font-medium">
-              ({formatPercent(summary.totalPnlPct)})
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Holdings Table / Mobile List */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 md:px-6">
-        {filteredHoldings.length === 0 ? (
-          <div className="mx-auto mt-10 max-w-md rounded border border-[#2a2e39] bg-[#0b0e11]/60 p-6 text-center">
-            <h2 className="text-sm font-semibold text-white">
-              {holdings.length === 0 ? 'No holdings tracked yet' : 'No positions match this filter'}
-            </h2>
-            <p className="mt-1.5 text-xs leading-relaxed text-[#868993]">
-              {holdings.length === 0
-                ? 'Add your crypto pairs, on-chain tokens, or stocks and ETFs to track live market value and unrealized PnL across all your devices.'
-                : 'Switch back to All positions or add a new holding in this category.'}
-            </p>
-            <button
-              type="button"
-              onClick={openAddModal}
-              className="mt-4 inline-flex items-center gap-1.5 rounded bg-[#2962ff] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1e53e5] transition-colors"
+        {/* 3. MIDDLE KPI SUMMARY ROW (3 compact cards) */}
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          {/* Card 1: All-time Profit */}
+          <div className="rounded border border-[#2a2e39] bg-[#0b0e11] px-4 py-3.5">
+            <div className="text-xs font-medium text-[#787b86]">All-time Profit</div>
+            <div
+              data-testid="portfolio-all-time-profit"
+              className={`mt-1.5 flex items-baseline gap-2 font-mono text-lg font-semibold tabular-nums ${
+                holdings.length === 0
+                  ? 'text-[#787b86]'
+                  : allTimePositive
+                    ? 'text-[#089981]'
+                    : 'text-[#f23645]'
+              }`}
             >
-              <Plus className="h-3.5 w-3.5" />
-              <span>Add First Holding</span>
-            </button>
+              <span>
+                {mask(formatCurrencyAmount(dashboard.allTimeProfitUsd, 'USD', 2, true))}
+              </span>
+              {holdings.length > 0 && (
+                <span className="text-xs font-medium">
+                  ({formatPercent(dashboard.allTimeProfitPct)})
+                </span>
+              )}
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-[#5d606b] tabular-nums">
+              {dashboard.totalRealizedPnlUsd !== 0
+                ? `Unrealized ${mask(formatCurrencyAmount(dashboard.totalUnrealizedPnlUsd, 'USD', 2, true))} · Realized ${mask(formatCurrencyAmount(dashboard.totalRealizedPnlUsd, 'USD', 2, true))}`
+                : 'Unrealized + realized PnL (weighted avg cost)'}
+            </div>
           </div>
-        ) : (
-          <>
-            {/* Desktop Table */}
-            <div className="hidden overflow-x-auto rounded border border-[#2a2e39] md:block">
-              <table className="w-full border-collapse text-left">
-                <thead>
-                  <tr className="border-b border-[#2a2e39] bg-[#0b0e11] text-[11px] font-medium text-[#787b86]">
-                    <th className="px-4 py-2.5">Asset</th>
-                    <th className="px-3 py-2.5 text-right">Quantity</th>
-                    <th className="px-3 py-2.5 text-right">Avg Entry</th>
-                    <th className="px-3 py-2.5 text-right">Live Price</th>
-                    <th className="px-3 py-2.5 text-right">Market Value</th>
-                    <th className="px-3 py-2.5 text-right">Unrealized PnL</th>
-                    <th className="px-4 py-2.5 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#1e222d] text-xs">
-                  {filteredHoldings.map((h) => {
-                    const quote = quotes[h.symbol];
-                    const val = computeHoldingValuation(h, quote);
-                    const displayLabel = formatSymbolDisplay(h.symbol);
+
+          {/* Card 2: Cost Basis */}
+          <div className="rounded border border-[#2a2e39] bg-[#0b0e11] px-4 py-3.5">
+            <div className="text-xs font-medium text-[#787b86]">Cost Basis</div>
+            <div
+              data-testid="portfolio-cost-basis"
+              className="mt-1.5 font-mono text-lg font-semibold text-white tabular-nums"
+            >
+              {mask(formatCurrencyAmount(dashboard.totalCostBasisUsd, 'USD', 2))}
+            </div>
+            <div className="mt-1 text-[11px] text-[#5d606b]">
+              {dashboard.hasFxConvertedHoldings
+                ? 'Active invested capital (non-USD converted via live FX)'
+                : 'Total USD invested across active holdings'}
+            </div>
+          </div>
+
+          {/* Card 3: Best & Worst Performer (split) */}
+          <div className="grid grid-cols-2 divide-x divide-[#1e222d] rounded border border-[#2a2e39] bg-[#0b0e11] py-3.5">
+            {/* Best Performer */}
+            <div className="px-4">
+              <div className="flex items-center gap-1 text-[11px] font-medium text-[#787b86]">
+                <TrendingUp className="h-3 w-3 text-[#089981]" />
+                <span>Best Performer</span>
+              </div>
+              {dashboard.bestPerformer ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenChart(dashboard.bestPerformer!.symbol)}
+                  className="mt-1.5 flex w-full items-center gap-2 text-left group"
+                >
+                  <AssetIcon
+                    symbol={dashboard.bestPerformer.symbol}
+                    assetType={dashboard.bestPerformer.assetType}
+                    logoUrl={dexPairs[dashboard.bestPerformer.symbol]?.logoUrl}
+                    size={22}
+                  />
+                  <div className="min-w-0">
+                    <div className="truncate font-mono text-xs font-semibold text-white group-hover:text-[#5b8cff]">
+                      {formatSymbolDisplay(dashboard.bestPerformer.symbol)}
+                    </div>
+                    <div
+                      className={`font-mono text-[11px] tabular-nums ${
+                        dashboard.bestPerformer.pnlUsd >= 0 ? 'text-[#089981]' : 'text-[#f23645]'
+                      }`}
+                    >
+                      {mask(formatCurrencyAmount(dashboard.bestPerformer.pnlUsd, 'USD', 2, true))}{' '}
+                      ({formatPercent(dashboard.bestPerformer.pnlPct)})
+                    </div>
+                  </div>
+                </button>
+              ) : (
+                <div className="mt-2 font-mono text-xs text-[#5d606b]">—</div>
+              )}
+            </div>
+
+            {/* Worst Performer */}
+            <div className="px-4">
+              <div className="flex items-center gap-1 text-[11px] font-medium text-[#787b86]">
+                <TrendingDown className="h-3 w-3 text-[#f23645]" />
+                <span>Worst Performer</span>
+              </div>
+              {dashboard.worstPerformer ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenChart(dashboard.worstPerformer!.symbol)}
+                  className="mt-1.5 flex w-full items-center gap-2 text-left group"
+                >
+                  <AssetIcon
+                    symbol={dashboard.worstPerformer.symbol}
+                    assetType={dashboard.worstPerformer.assetType}
+                    logoUrl={dexPairs[dashboard.worstPerformer.symbol]?.logoUrl}
+                    size={22}
+                  />
+                  <div className="min-w-0">
+                    <div className="truncate font-mono text-xs font-semibold text-white group-hover:text-[#5b8cff]">
+                      {formatSymbolDisplay(dashboard.worstPerformer.symbol)}
+                    </div>
+                    <div
+                      className={`font-mono text-[11px] tabular-nums ${
+                        dashboard.worstPerformer.pnlUsd >= 0 ? 'text-[#089981]' : 'text-[#f23645]'
+                      }`}
+                    >
+                      {mask(formatCurrencyAmount(dashboard.worstPerformer.pnlUsd, 'USD', 2, true))}{' '}
+                      ({formatPercent(dashboard.worstPerformer.pnlPct)})
+                    </div>
+                  </div>
+                </button>
+              ) : (
+                <div className="mt-2 font-mono text-xs text-[#5d606b]">—</div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* 4. BOTTOM ASSETS & TRANSACTIONS SECTION */}
+        <div className="space-y-3">
+          {/* Tabs + Asset Class Filter Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#2a2e39] pb-2">
+            <div className="flex items-center gap-1" role="tablist" aria-label="Portfolio sections">
+              <button
+                type="button"
+                role="tab"
+                data-testid="tab-assets"
+                aria-selected={activeTab === 'assets'}
+                onClick={() => setActiveTab('assets')}
+                className={`border-b-2 px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  activeTab === 'assets'
+                    ? 'border-[#2962ff] text-white'
+                    : 'border-transparent text-[#868993] hover:text-white'
+                }`}
+              >
+                Assets
+                <span className="ml-1.5 font-mono text-[11px] text-[#787b86] tabular-nums">
+                  {enrichedAssetRows.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="tab-transactions"
+                aria-selected={activeTab === 'transactions'}
+                onClick={() => setActiveTab('transactions')}
+                className={`border-b-2 px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  activeTab === 'transactions'
+                    ? 'border-[#2962ff] text-white'
+                    : 'border-transparent text-[#868993] hover:text-white'
+                }`}
+              >
+                Transactions
+                <span className="ml-1.5 font-mono text-[11px] text-[#787b86] tabular-nums">
+                  {transactionRows.length}
+                </span>
+              </button>
+            </div>
+
+            <div
+              className="flex items-center gap-0.5 rounded border border-[#2a2e39] bg-[#0b0e11] p-0.5"
+              role="group"
+              aria-label="Filter by asset class"
+            >
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'crypto', label: 'Crypto' },
+                  { id: 'stock', label: 'Stocks & ETFs' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setFilterType(tab.id)}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    filterType === tab.id
+                      ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                      : 'text-[#868993] hover:text-white'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Empty State */}
+          {holdings.length === 0 ? (
+            <div className="mx-auto my-8 max-w-md rounded border border-[#2a2e39] bg-[#0b0e11] p-6 text-center">
+              <h3 className="text-sm font-semibold text-white">No holdings tracked yet</h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-[#868993]">
+                Add your Binance, OKX, on-chain DEX tokens, or Stocks &amp; ETFs to track live
+                market value, historical performance vs. BTC, and realized/unrealized PnL.
+              </p>
+              <button
+                type="button"
+                onClick={() => setModal({ kind: 'addTransaction' })}
+                className="mt-4 inline-flex items-center gap-1.5 rounded bg-[#2962ff] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1e53e5]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add First Transaction</span>
+              </button>
+            </div>
+          ) : activeTab === 'assets' ? (
+            enrichedAssetRows.length === 0 ? (
+              <div className="rounded border border-[#2a2e39] bg-[#0b0e11] px-4 py-8 text-center text-xs text-[#787b86]">
+                No assets match the selected filter.
+              </div>
+            ) : (
+              <>
+                {/* Desktop Sortable Assets Table */}
+                <div
+                  ref={menuContainerRef}
+                  className="hidden overflow-x-auto rounded border border-[#2a2e39] bg-[#0b0e11] md:block"
+                >
+                  <table className="w-full border-collapse text-left">
+                    <thead>
+                      <tr className="border-b border-[#2a2e39] bg-[#0b0e11] text-[11px] font-medium text-[#787b86]">
+                        <th className="px-4 py-2.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSort('name')}
+                            className="inline-flex items-center hover:text-white"
+                          >
+                            Name{renderSortIcon('name')}
+                          </button>
+                        </th>
+                        <th className="px-2.5 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSort('price')}
+                            className="inline-flex items-center hover:text-white"
+                          >
+                            Price{renderSortIcon('price')}
+                          </button>
+                        </th>
+                        <th className="px-2 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSort('change1h')}
+                            className="inline-flex items-center hover:text-white"
+                          >
+                            1h%{renderSortIcon('change1h')}
+                          </button>
+                        </th>
+                        <th className="px-2 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSort('change24h')}
+                            className="inline-flex items-center hover:text-white"
+                          >
+                            24h%{renderSortIcon('change24h')}
+                          </button>
+                        </th>
+                        <th className="px-2 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSort('change7d')}
+                            className="inline-flex items-center hover:text-white"
+                          >
+                            7d%{renderSortIcon('change7d')}
+                          </button>
+                        </th>
+                        <th className="px-2 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSort('change30d')}
+                            className="inline-flex items-center hover:text-white"
+                          >
+                            30d%{renderSortIcon('change30d')}
+                          </button>
+                        </th>
+                        <th className="px-3 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSort('holdings')}
+                            className="inline-flex items-center hover:text-white"
+                          >
+                            Holdings{renderSortIcon('holdings')}
+                          </button>
+                        </th>
+                        <th className="px-3 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSort('avgBuyPrice')}
+                            className="inline-flex items-center hover:text-white"
+                          >
+                            Avg. Buy Price{renderSortIcon('avgBuyPrice')}
+                          </button>
+                        </th>
+                        <th className="px-3 py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleSort('pnl')}
+                            className="inline-flex items-center hover:text-white"
+                          >
+                            Profit/Loss{renderSortIcon('pnl')}
+                          </button>
+                        </th>
+                        <th className="px-4 py-2.5 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#1e222d] text-xs">
+                      {enrichedAssetRows.map((row, idx) => {
+                        const { holding: h, val, displayLabel } = row;
+                        const chainBadge = getSymbolChainBadge(h.symbol);
+                        const stockInfo = stockMeta[h.symbol];
+                        const pricePrec = inferPricePrecision(val.livePrice ?? h.avgBuyPrice);
+                        const pnlUp = (val.totalPnlUsd ?? 0) >= 0;
+                        const menuOpen = openMenuId === h.id;
+                        const openUpward =
+                          enrichedAssetRows.length >= 3 && idx >= enrichedAssetRows.length - 2;
+                        const sourceLabel =
+                          h.assetType === 'stock'
+                            ? stockInfo?.quoteType === 'ETF'
+                              ? 'ETF'
+                              : 'Stock'
+                            : chainBadge
+                              ? `${chainBadge} DEX`
+                              : getSymbolSourceLabel(h.symbol);
+
+                        return (
+                          <tr
+                            key={h.id}
+                            data-testid={`holding-row-${h.symbol}`}
+                            onClick={() => onOpenChart(h.symbol)}
+                            className="cursor-pointer transition-colors hover:bg-[#1e222d]"
+                          >
+                            <td className="px-4 py-3">
+                              <div className="flex items-center gap-2.5">
+                                <AssetIcon
+                                  symbol={h.symbol}
+                                  assetType={h.assetType}
+                                  logoUrl={dexPairs[h.symbol]?.logoUrl}
+                                  size={24}
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-mono text-xs font-semibold text-white">
+                                      {displayLabel}
+                                    </span>
+                                    <span className="text-[11px] text-[#787b86]">{sourceLabel}</span>
+                                  </div>
+                                  {(stockInfo?.name || row.quote?.name || h.notes) && (
+                                    <div className="mt-0.5 max-w-[200px] truncate text-[11px] text-[#5d606b]">
+                                      {h.notes || stockInfo?.name || row.quote?.name}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+
+                            <td className="px-2.5 py-3 text-right font-mono text-white tabular-nums">
+                              {val.livePrice !== null ? (
+                                formatCurrencyAmount(val.livePrice, h.currency, pricePrec)
+                              ) : (
+                                <span className="text-[#5d606b]">…</span>
+                              )}
+                            </td>
+
+                            <td className="px-2 py-3 text-right font-mono text-[11px] tabular-nums">
+                              {formatDeltaCell(row.change1h)}
+                            </td>
+
+                            <td className="px-2 py-3 text-right font-mono text-[11px] tabular-nums">
+                              {formatDeltaCell(row.change24h)}
+                            </td>
+
+                            <td className="px-2 py-3 text-right font-mono text-[11px] tabular-nums">
+                              {formatDeltaCell(row.change7d)}
+                            </td>
+
+                            <td className="px-2 py-3 text-right font-mono text-[11px] tabular-nums">
+                              {formatDeltaCell(row.change30d)}
+                            </td>
+
+                            <td className="px-3 py-3 text-right font-mono tabular-nums">
+                              <div className="font-semibold text-white">
+                                {mask(formatCurrencyAmount(row.valueUsd, 'USD', 2))}
+                              </div>
+                              <div className="text-[11px] text-[#787b86]">
+                                {mask(formatQuantity(h.quantity))} {displayLabel.split('/')[0]}
+                              </div>
+                            </td>
+
+                            <td className="px-3 py-3 text-right font-mono text-[#d1d4dc] tabular-nums">
+                              {formatCurrencyAmount(h.avgBuyPrice, h.currency, pricePrec)}
+                            </td>
+
+                            <td className="px-3 py-3 text-right font-mono tabular-nums">
+                              {val.totalPnlUsd !== null ? (
+                                <div className={pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+                                  <div className="font-semibold">
+                                    {mask(formatCurrencyAmount(val.totalPnlUsd, 'USD', 2, true))}
+                                  </div>
+                                  {val.totalPnlPct !== null && (
+                                    <div className="text-[11px]">
+                                      {formatPercent(val.totalPnlPct)}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-[#5d606b]">—</span>
+                              )}
+                            </td>
+
+                            <td
+                              className="px-4 py-3 text-right"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="relative inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  data-testid={`quick-add-tx-${h.symbol}`}
+                                  onClick={() =>
+                                    setModal({ kind: 'addTransaction', prefillHolding: h })
+                                  }
+                                  aria-label={`Add transaction for ${displayLabel}`}
+                                  title="Add transaction"
+                                  className="rounded border border-[#2a2e39] bg-[#131722] p-1.5 text-[#d1d4dc] transition-colors hover:border-[#2962ff] hover:text-white"
+                                >
+                                  <Plus className="h-3.5 w-3.5" />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => setOpenMenuId(menuOpen ? null : h.id)}
+                                  aria-label={`More actions for ${displayLabel}`}
+                                  title="More actions"
+                                  className="rounded border border-transparent p-1.5 text-[#868993] transition-colors hover:border-[#2a2e39] hover:bg-[#131722] hover:text-white"
+                                >
+                                  <MoreHorizontal className="h-3.5 w-3.5" />
+                                </button>
+
+                                {menuOpen && (
+                                  <div
+                                    className={`absolute right-0 z-30 w-40 rounded border border-[#2a2e39] bg-[#131722] py-1 shadow-2xl ${
+                                      openUpward ? 'bottom-full mb-1' : 'top-full mt-1'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenMenuId(null);
+                                        setModal({ kind: 'editHolding', holding: h });
+                                      }}
+                                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                                    >
+                                      <Pencil className="h-3.5 w-3.5 text-[#868993]" />
+                                      <span>Edit holding</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenMenuId(null);
+                                        onOpenChart(h.symbol);
+                                      }}
+                                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                                    >
+                                      <ExternalLink className="h-3.5 w-3.5 text-[#868993]" />
+                                      <span>Open chart</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenMenuId(null);
+                                        onDeleteHolding(h.id);
+                                      }}
+                                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#f23645] hover:bg-[#f23645]/10"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                      <span>Remove</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Mobile Assets Cards */}
+                <div className="space-y-2.5 md:hidden">
+                  {enrichedAssetRows.map((row) => {
+                    const { holding: h, val, displayLabel } = row;
                     const chainBadge = getSymbolChainBadge(h.symbol);
-                    const stockInfo = stockMeta[h.symbol];
                     const pricePrec = inferPricePrecision(val.livePrice ?? h.avgBuyPrice);
-                    const pnlUp = (val.unrealizedPnl ?? 0) >= 0;
-                    const dayUp = (quote?.changePct ?? 0) >= 0;
+                    const pnlUp = (val.totalPnlUsd ?? 0) >= 0;
 
                     return (
-                      <tr
+                      <div
                         key={h.id}
-                        data-testid={`holding-row-${h.symbol}`}
                         onClick={() => onOpenChart(h.symbol)}
-                        className="cursor-pointer transition-colors hover:bg-[#1e222d]"
+                        className="rounded border border-[#2a2e39] bg-[#0b0e11] p-3.5"
                       >
-                        <td className="px-4 py-3">
+                        <div className="flex items-start justify-between gap-2">
                           <div className="flex items-center gap-2.5">
                             <AssetIcon
                               symbol={h.symbol}
@@ -549,892 +1010,242 @@ export function PortfolioView({
                               logoUrl={dexPairs[h.symbol]?.logoUrl}
                               size={24}
                             />
-                            <div className="min-w-0">
+                            <div>
                               <div className="flex items-center gap-2">
-                                <span className="font-mono text-xs font-semibold text-white">
+                                <span className="font-mono text-sm font-semibold text-white">
                                   {displayLabel}
                                 </span>
                                 <span className="text-[11px] text-[#787b86]">
                                   {h.assetType === 'stock'
-                                    ? stockInfo?.quoteType === 'ETF'
-                                      ? 'ETF'
-                                      : 'Stock'
+                                    ? 'Stock'
                                     : chainBadge
                                       ? `${chainBadge} DEX`
                                       : getSymbolSourceLabel(h.symbol)}
                                 </span>
                               </div>
-                              {(stockInfo?.name || quote?.name || h.notes) && (
-                                <div className="mt-0.5 max-w-[260px] truncate text-[11px] text-[#787b86]">
-                                  {h.notes || stockInfo?.name || quote?.name}
-                                </div>
-                              )}
+                              <div className="font-mono text-[11px] text-[#787b86] tabular-nums">
+                                {val.livePrice !== null
+                                  ? formatCurrencyAmount(val.livePrice, h.currency, pricePrec)
+                                  : '…'}{' '}
+                                · 24h {formatDeltaCell(row.change24h)}
+                              </div>
                             </div>
                           </div>
-                        </td>
 
-                        <td className="px-3 py-3 text-right font-mono text-[#d1d4dc] tabular-nums">
-                          {formatQuantity(h.quantity)}
-                        </td>
-
-                        <td className="px-3 py-3 text-right font-mono text-[#d1d4dc] tabular-nums">
-                          {formatCurrencyAmount(h.avgBuyPrice, h.currency, pricePrec)}
-                        </td>
-
-                        <td className="px-3 py-3 text-right font-mono tabular-nums">
-                          {val.livePrice !== null ? (
-                            <div>
-                              <div className="text-white">
-                                {formatCurrencyAmount(val.livePrice, h.currency, pricePrec)}
-                              </div>
-                              {quote && Number.isFinite(quote.changePct) && (
-                                <div
-                                  className={`text-[11px] ${
-                                    dayUp ? 'text-[#089981]' : 'text-[#f23645]'
-                                  }`}
-                                >
-                                  {formatPercent(quote.changePct)}
-                                </div>
-                              )}
+                          <div className="text-right font-mono tabular-nums">
+                            <div className="text-sm font-semibold text-white">
+                              {mask(formatCurrencyAmount(row.valueUsd, 'USD', 2))}
                             </div>
-                          ) : (
-                            <span className="text-[#5d606b]">Loading…</span>
-                          )}
-                        </td>
-
-                        <td className="px-3 py-3 text-right font-mono font-medium text-white tabular-nums">
-                          {val.marketValue !== null
-                            ? formatCurrencyAmount(val.marketValue, h.currency, 2)
-                            : formatCurrencyAmount(val.costBasis, h.currency, 2)}
-                        </td>
-
-                        <td className="px-3 py-3 text-right font-mono tabular-nums">
-                          {val.unrealizedPnl !== null ? (
-                            <div className={pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}>
-                              <div className="font-medium">
-                                {formatCurrencyAmount(val.unrealizedPnl, h.currency, 2, true)}
+                            {val.totalPnlUsd !== null && (
+                              <div
+                                className={`text-xs ${pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}`}
+                              >
+                                {mask(formatCurrencyAmount(val.totalPnlUsd, 'USD', 2, true))}
+                                {val.totalPnlPct !== null && ` (${formatPercent(val.totalPnlPct)})`}
                               </div>
-                              {val.unrealizedPnlPct !== null && (
-                                <div className="text-[11px]">
-                                  {formatPercent(val.unrealizedPnlPct)}
-                                </div>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-[#5d606b]">—</span>
-                          )}
-                        </td>
+                            )}
+                          </div>
+                        </div>
 
-                        <td
-                          className="px-4 py-3 text-right"
+                        <div className="mt-2.5 grid grid-cols-4 gap-2 border-t border-[#1e222d] pt-2.5 font-mono text-[11px] tabular-nums">
+                          <div>
+                            <div className="text-[#5d606b]">Qty</div>
+                            <div className="text-[#d1d4dc]">{mask(formatQuantity(h.quantity))}</div>
+                          </div>
+                          <div>
+                            <div className="text-[#5d606b]">Avg Buy</div>
+                            <div className="text-[#d1d4dc]">
+                              {formatCurrencyAmount(h.avgBuyPrice, h.currency, pricePrec)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[#5d606b]">7d%</div>
+                            <div>{formatDeltaCell(row.change7d)}</div>
+                          </div>
+                          <div className="text-right">
+                            <div className="text-[#5d606b]">30d%</div>
+                            <div>{formatDeltaCell(row.change30d)}</div>
+                          </div>
+                        </div>
+
+                        <div
+                          className="mt-3 flex items-center justify-end gap-1.5 border-t border-[#1e222d] pt-2.5"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => openBuyModal(h)}
-                              className="rounded border border-[#089981]/40 bg-[#089981]/10 px-2 py-1 text-[11px] font-medium text-[#089981] hover:bg-[#089981]/20 transition-colors"
-                            >
-                              Buy
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => openSellModal(h)}
-                              className="rounded border border-[#f23645]/40 bg-[#f23645]/10 px-2 py-1 text-[11px] font-medium text-[#f23645] hover:bg-[#f23645]/20 transition-colors"
-                            >
-                              Sell
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(h)}
-                              aria-label={`Edit ${displayLabel}`}
-                              title="Edit holding"
-                              className="rounded p-1.5 text-[#868993] hover:bg-[#2a2e39] hover:text-white transition-colors"
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onDeleteHolding(h.id)}
-                              aria-label={`Delete ${displayLabel}`}
-                              title="Delete holding"
-                              className="rounded p-1.5 text-[#868993] hover:bg-[#f23645]/15 hover:text-[#f23645] transition-colors"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setModal({ kind: 'addTransaction', prefillHolding: h })
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-[#2962ff]/40 bg-[#2962ff]/15 px-2.5 py-1 text-xs font-medium text-[#5b8cff]"
+                          >
+                            <Plus className="h-3 w-3" />
+                            <span>Trade</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setModal({ kind: 'editHolding', holding: h })}
+                            className="rounded border border-[#2a2e39] px-2.5 py-1 text-xs text-[#d1d4dc]"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteHolding(h.id)}
+                            aria-label={`Remove ${displayLabel}`}
+                            className="rounded border border-[#2a2e39] p-1 text-[#868993] hover:text-[#f23645]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
                     );
                   })}
-                </tbody>
-              </table>
-            </div>
+                </div>
+              </>
+            )
+          ) : (
+            /* TRANSACTIONS LEDGER TAB */
+            <div className="overflow-x-auto rounded border border-[#2a2e39] bg-[#0b0e11]">
+              {transactionRows.length === 0 ? (
+                <div className="px-4 py-8 text-center text-xs text-[#787b86]">
+                  No transactions match this filter.
+                </div>
+              ) : (
+                <table className="w-full border-collapse text-left">
+                  <thead>
+                    <tr className="border-b border-[#2a2e39] text-[11px] font-medium text-[#787b86]">
+                      <th className="px-4 py-2.5">Asset</th>
+                      <th className="px-3 py-2.5">Type</th>
+                      <th className="px-3 py-2.5">Date / Time</th>
+                      <th className="px-3 py-2.5 text-right">Quantity</th>
+                      <th className="px-3 py-2.5 text-right">Price</th>
+                      <th className="px-3 py-2.5 text-right">Fee</th>
+                      <th className="px-3 py-2.5 text-right">Total</th>
+                      <th className="px-4 py-2.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1e222d] text-xs">
+                    {transactionRows.map((row) => {
+                      const tx = row.transaction;
+                      const isBuy = tx.type === 'buy';
+                      const pricePrec = inferPricePrecision(tx.price);
+                      const total = isBuy
+                        ? tx.quantity * tx.price + tx.fee
+                        : Math.max(0, tx.quantity * tx.price - tx.fee);
+                      const displayLabel = formatSymbolDisplay(row.symbol);
 
-            {/* Mobile Card List */}
-            <div className="space-y-2.5 md:hidden">
-              {filteredHoldings.map((h) => {
-                const quote = quotes[h.symbol];
-                const val = computeHoldingValuation(h, quote);
-                const displayLabel = formatSymbolDisplay(h.symbol);
-                const chainBadge = getSymbolChainBadge(h.symbol);
-                const pricePrec = inferPricePrecision(val.livePrice ?? h.avgBuyPrice);
-                const pnlUp = (val.unrealizedPnl ?? 0) >= 0;
+                      return (
+                        <tr
+                          key={`${row.holdingId}-${tx.id}`}
+                          data-testid={`tx-row-${tx.id}`}
+                          className="transition-colors hover:bg-[#1e222d]"
+                        >
+                          <td className="px-4 py-2.5">
+                            <button
+                              type="button"
+                              onClick={() => onOpenChart(row.symbol)}
+                              className="flex items-center gap-2 text-left hover:text-white"
+                            >
+                              <AssetIcon
+                                symbol={row.symbol}
+                                assetType={row.assetType}
+                                logoUrl={dexPairs[row.symbol]?.logoUrl}
+                                size={20}
+                              />
+                              <div>
+                                <div className="font-mono font-semibold text-white">
+                                  {displayLabel}
+                                </div>
+                                {tx.notes && (
+                                  <div className="max-w-[180px] truncate text-[11px] text-[#5d606b]">
+                                    {tx.notes}
+                                  </div>
+                                )}
+                              </div>
+                            </button>
+                          </td>
 
-                return (
-                  <div
-                    key={h.id}
-                    onClick={() => onOpenChart(h.symbol)}
-                    className="rounded border border-[#2a2e39] bg-[#0b0e11]/70 p-3.5"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2.5">
-                        <AssetIcon
-                          symbol={h.symbol}
-                          assetType={h.assetType}
-                          logoUrl={dexPairs[h.symbol]?.logoUrl}
-                          size={24}
-                        />
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono text-sm font-semibold text-white">
-                              {displayLabel}
+                          <td className="px-3 py-2.5 font-mono text-xs font-semibold">
+                            <span className={isBuy ? 'text-[#089981]' : 'text-[#f23645]'}>
+                              {isBuy ? 'Buy' : 'Sell'}
                             </span>
-                            <span className="text-[11px] text-[#787b86]">
-                              {h.assetType === 'stock'
-                                ? 'Stock'
-                                : chainBadge
-                                  ? `${chainBadge} DEX`
-                                  : getSymbolSourceLabel(h.symbol)}
-                            </span>
-                          </div>
-                          {h.notes && (
-                            <div className="mt-0.5 text-[11px] text-[#787b86]">{h.notes}</div>
-                          )}
-                        </div>
-                      </div>
+                          </td>
 
-                      <div className="text-right font-mono tabular-nums">
-                        <div className="text-sm font-semibold text-white">
-                          {val.marketValue !== null
-                            ? formatCurrencyAmount(val.marketValue, h.currency, 2)
-                            : formatCurrencyAmount(val.costBasis, h.currency, 2)}
-                        </div>
-                        {val.unrealizedPnl !== null && (
-                          <div
-                            className={`text-xs ${pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}`}
-                          >
-                            {formatCurrencyAmount(val.unrealizedPnl, h.currency, 2, true)}
-                            {val.unrealizedPnlPct !== null &&
-                              ` (${formatPercent(val.unrealizedPnlPct)})`}
-                          </div>
-                        )}
-                      </div>
-                    </div>
+                          <td className="px-3 py-2.5 font-mono text-[11px] text-[#868993] tabular-nums whitespace-nowrap">
+                            {formatTxDate(tx.date)}
+                          </td>
 
-                    <div className="mt-2.5 grid grid-cols-3 gap-2 border-t border-[#1e222d] pt-2.5 font-mono text-[11px] tabular-nums">
-                      <div>
-                        <div className="text-[#787b86]">Qty</div>
-                        <div className="text-[#d1d4dc]">{formatQuantity(h.quantity)}</div>
-                      </div>
-                      <div>
-                        <div className="text-[#787b86]">Avg Entry</div>
-                        <div className="text-[#d1d4dc]">
-                          {formatCurrencyAmount(h.avgBuyPrice, h.currency, pricePrec)}
-                        </div>
-                      </div>
-                      <div className="text-right">
-                        <div className="text-[#787b86]">Live</div>
-                        <div className="text-white">
-                          {val.livePrice !== null
-                            ? formatCurrencyAmount(val.livePrice, h.currency, pricePrec)
-                            : '…'}
-                        </div>
-                      </div>
-                    </div>
+                          <td className="px-3 py-2.5 text-right font-mono text-[#d1d4dc] tabular-nums">
+                            {mask(formatQuantity(tx.quantity))}
+                          </td>
 
-                    <div
-                      className="mt-3 flex items-center justify-end gap-1.5 border-t border-[#1e222d] pt-2.5"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => openBuyModal(h)}
-                        className="rounded border border-[#089981]/40 bg-[#089981]/10 px-2.5 py-1 text-xs font-medium text-[#089981]"
-                      >
-                        Buy
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openSellModal(h)}
-                        className="rounded border border-[#f23645]/40 bg-[#f23645]/10 px-2.5 py-1 text-xs font-medium text-[#f23645]"
-                      >
-                        Sell
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(h)}
-                        aria-label={`Edit ${displayLabel}`}
-                        className="rounded border border-[#2a2e39] px-2 py-1 text-xs text-[#d1d4dc]"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteHolding(h.id)}
-                        aria-label={`Delete ${displayLabel}`}
-                        className="rounded border border-[#2a2e39] p-1 text-[#868993] hover:text-[#f23645]"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </>
-        )}
-      </div>
+                          <td className="px-3 py-2.5 text-right font-mono text-[#d1d4dc] tabular-nums">
+                            {formatCurrencyAmount(tx.price, row.currency, pricePrec)}
+                          </td>
 
-      {/* Add / Edit Holding Modal */}
-      {(modal.kind === 'add' || modal.kind === 'edit') && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={modal.kind === 'add' ? 'Add Holding' : 'Edit Holding'}
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 pt-12 px-3 backdrop-blur-[1px]"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setModal({ kind: 'none' });
-          }}
-        >
-          <div className="flex max-h-[84vh] w-full max-w-md flex-col overflow-hidden rounded border border-[#2a2e39] bg-[#131722] shadow-2xl">
-            <div className="flex items-center justify-between border-b border-[#2a2e39] px-4 py-3">
-              <h2 className="text-sm font-semibold text-white">
-                {modal.kind === 'add' ? 'Add Holding' : `Edit ${formatSymbolDisplay(modal.holding.symbol)}`}
-              </h2>
-              <button
-                type="button"
-                onClick={() => setModal({ kind: 'none' })}
-                aria-label="Close modal"
-                className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+                          <td className="px-3 py-2.5 text-right font-mono text-[#787b86] tabular-nums">
+                            {tx.fee > 0
+                              ? mask(formatCurrencyAmount(tx.fee, row.currency, 2))
+                              : '—'}
+                          </td>
 
-            <form onSubmit={handleSaveHolding} className="overflow-y-auto p-4 space-y-3.5">
-              {modal.kind === 'add' && (
-                <div>
-                  <label className="block text-xs font-medium text-[#d1d4dc]">Asset</label>
-                  {pickedAsset ? (
-                    <div className="mt-1.5 flex items-center justify-between rounded border border-[#2962ff]/50 bg-[#2962ff]/10 px-3 py-2">
-                      <div className="flex items-center gap-2">
-                        <AssetIcon
-                          symbol={pickedAsset.symbol}
-                          assetType={pickedAsset.assetType}
-                          logoUrl={pickedAsset.pairMeta?.logoUrl}
-                          size={20}
-                        />
-                        <div>
-                          <span className="font-mono text-xs font-semibold text-white">
-                            {pickedAsset.label}
-                          </span>
-                          <span className="ml-2 text-[11px] text-[#868993]">
-                            {pickedAsset.assetType === 'stock' ? 'Stock / ETF' : 'Crypto'} ·{' '}
-                            {pickedAsset.currency}
-                          </span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setPickedAsset(null)}
-                        className="text-xs text-[#5b8cff] hover:text-white"
-                      >
-                        Change
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="mt-1.5 space-y-2">
-                      <div className="flex items-center gap-1 rounded border border-[#2a2e39] bg-[#0b0e11] p-0.5">
-                        {(
-                          [
-                            { id: 'crypto', label: 'Binance' },
-                            { id: 'okx', label: 'OKX' },
-                            { id: 'dex', label: 'DEX' },
-                            { id: 'stock', label: 'Stocks' },
-                          ] as const
-                        ).map((t) => (
-                          <button
-                            key={t.id}
-                            type="button"
-                            onClick={() => setAssetTab(t.id)}
-                            className={`flex-1 rounded py-1 text-[11px] font-medium transition-colors ${
-                              assetTab === t.id
-                                ? 'bg-[#2962ff]/20 text-[#5b8cff]'
-                                : 'text-[#868993] hover:text-white'
-                            }`}
-                          >
-                            {t.label}
-                          </button>
-                        ))}
-                      </div>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold text-white tabular-nums">
+                            {mask(formatCurrencyAmount(total, row.currency, 2))}
+                          </td>
 
-                      <div className="relative flex items-center">
-                        <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#787b86]" />
-                        <input
-                          ref={searchInputRef}
-                          type="text"
-                          value={assetSearch}
-                          onChange={(e) => setAssetSearch(e.target.value)}
-                          placeholder={
-                            assetTab === 'stock'
-                              ? 'Search stock or ETF (AAPL, NVDA, IWDA.AS)...'
-                              : assetTab === 'dex'
-                                ? 'Paste EVM (0x...) / Solana CA or search DEX token...'
-                                : assetTab === 'okx'
-                                  ? 'Search OKX spot pair (LIT, HYPE, BTC)...'
-                                  : 'Search Binance pair (BTC, ETH, SOL)...'
-                          }
-                          className="w-full rounded border border-[#2a2e39] bg-[#0b0e11] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
-                        />
-                        {searchingRemote && (
-                          <Loader2 className="absolute right-2.5 h-3.5 w-3.5 animate-spin text-[#5b8cff]" />
-                        )}
-                      </div>
-
-                      <div className="max-h-44 overflow-y-auto rounded border border-[#2a2e39] bg-[#0b0e11] divide-y divide-[#1e222d]">
-                        {assetTab === 'crypto' &&
-                          filteredBinancePairs.map((pair) => {
-                            const price = quotes[pair.symbol]?.price ?? pair.priceUsd;
-                            return (
+                          <td className="px-4 py-2.5 text-right">
+                            <div className="inline-flex items-center gap-1">
                               <button
-                                key={pair.symbol}
                                 type="button"
                                 onClick={() =>
-                                  handleSelectAsset({
-                                    symbol: pair.symbol,
-                                    assetType: 'crypto',
-                                    currency: getDefaultCurrencyForSymbol(pair.symbol),
-                                    label: pair.symbol,
-                                    pairMeta: pair,
+                                  setModal({
+                                    kind: 'editTransaction',
+                                    holding: row.holding,
+                                    transaction: tx,
                                   })
                                 }
-                                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-[#1e222d]"
+                                aria-label={`Edit ${displayLabel} transaction`}
+                                title="Edit transaction"
+                                className="rounded p-1.5 text-[#868993] hover:bg-[#2a2e39] hover:text-white"
                               >
-                                <div className="flex items-center gap-2">
-                                  <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
-                                  <span className="font-mono font-semibold text-white">
-                                    {pair.symbol}
-                                  </span>
-                                  <span className="text-[10px] text-[#eab308]">Binance</span>
-                                </div>
-                                {price !== undefined && (
-                                  <span className="font-mono text-[11px] text-[#d1d4dc] tabular-nums">
-                                    {pair.quote === 'EUR' ? '€' : '$'}
-                                    {formatPrice(price, pair.pricePrecision)}
-                                  </span>
-                                )}
+                                <Pencil className="h-3.5 w-3.5" />
                               </button>
-                            );
-                          })}
-
-                        {assetTab === 'okx' &&
-                          (filteredOkxPairs.length === 0 ? (
-                            <div className="px-3 py-2 text-xs text-[#787b86]">
-                              No matching OKX spot pairs found.
+                              <button
+                                type="button"
+                                onClick={() => onDeleteTransaction(row.holdingId, tx.id)}
+                                aria-label={`Delete ${displayLabel} transaction`}
+                                title="Delete transaction"
+                                className="rounded p-1.5 text-[#868993] hover:bg-[#f23645]/15 hover:text-[#f23645]"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
                             </div>
-                          ) : (
-                            filteredOkxPairs.map((pair) => {
-                              const price = quotes[pair.symbol]?.price ?? pair.priceUsd;
-                              return (
-                                <button
-                                  key={pair.symbol}
-                                  type="button"
-                                  onClick={() =>
-                                    handleSelectAsset({
-                                      symbol: pair.symbol,
-                                      assetType: 'crypto',
-                                      currency: getDefaultCurrencyForSymbol(pair.symbol),
-                                      label: formatSymbolDisplay(pair.symbol),
-                                      pairMeta: pair,
-                                    })
-                                  }
-                                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-[#1e222d]"
-                                >
-                                  <div className="flex items-center gap-2">
-                                    <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
-                                    <span className="font-mono font-semibold text-white">
-                                      {formatSymbolDisplay(pair.symbol)}
-                                    </span>
-                                    <span className="text-[10px] text-[#f59e0b]">OKX</span>
-                                  </div>
-                                  {price !== undefined && (
-                                    <span className="font-mono text-[11px] text-[#d1d4dc] tabular-nums">
-                                      {pair.quote === 'EUR' ? '€' : '$'}
-                                      {formatPrice(price, pair.pricePrecision)}
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })
-                          ))}
-
-                        {assetTab === 'stock' &&
-                          stockResults.map((st) => (
-                            <button
-                              key={st.symbol}
-                              type="button"
-                              onClick={() =>
-                                handleSelectAsset({
-                                  symbol: st.symbol,
-                                  assetType: 'stock',
-                                  currency: st.symbol.endsWith('.AS') || st.symbol.endsWith('.DE') || st.symbol.endsWith('.PA') ? 'EUR' : 'USD',
-                                  label: st.symbol,
-                                  stockInfo: st,
-                                })
-                              }
-                              className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-[#1e222d]"
-                            >
-                              <div className="flex min-w-0 items-center gap-2">
-                                <AssetIcon symbol={st.symbol} assetType="stock" size={18} />
-                                <div className="min-w-0 truncate">
-                                  <span className="font-mono font-semibold text-white">
-                                    {st.symbol}
-                                  </span>
-                                  <span className="ml-2 text-[11px] text-[#787b86]">
-                                    {st.name}
-                                  </span>
-                                </div>
-                              </div>
-                              <span className="shrink-0 text-[10px] text-[#787b86]">
-                                {st.exchange || st.quoteType}
-                              </span>
-                            </button>
-                          ))}
-
-                        {assetTab === 'dex' &&
-                          (dexResults.length === 0 ? (
-                            <div className="px-3 py-2 text-xs text-[#787b86]">
-                              {assetSearch.trim().length < 2
-                                ? 'Paste a contract address (0x... or Solana mint) or type a token symbol.'
-                                : searchingRemote
-                                  ? 'Searching on-chain pools...'
-                                  : 'No matching DEX pools found.'}
-                            </div>
-                          ) : (
-                            dexResults.map((pair) => {
-                              const addrShort = pair.tokenAddress
-                                ? shortenAddress(pair.tokenAddress)
-                                : pair.poolAddress
-                                  ? shortenAddress(pair.poolAddress)
-                                  : null;
-                              return (
-                                <button
-                                  key={pair.symbol}
-                                  type="button"
-                                  onClick={() =>
-                                    handleSelectAsset({
-                                      symbol: pair.symbol,
-                                      assetType: 'crypto',
-                                      currency: 'USD',
-                                      label: formatSymbolDisplay(pair.symbol),
-                                      pairMeta: pair,
-                                    })
-                                  }
-                                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-[#1e222d]"
-                                >
-                                  <div className="flex min-w-0 items-center gap-2">
-                                    <AssetIcon
-                                      symbol={pair.symbol}
-                                      assetType="crypto"
-                                      logoUrl={pair.logoUrl}
-                                      size={20}
-                                    />
-                                    <div className="min-w-0">
-                                      <div className="flex items-center gap-1.5">
-                                        <span className="font-mono font-semibold text-white">
-                                          {formatSymbolDisplay(pair.symbol)}
-                                        </span>
-                                        {pair.name && pair.name.toUpperCase() !== pair.base && (
-                                          <span className="truncate text-[10px] text-[#d1d4dc]">
-                                            {pair.name}
-                                          </span>
-                                        )}
-                                        {pair.chainLabel && (
-                                          <span className="shrink-0 font-mono text-[10px] text-[#5b8cff]">
-                                            {pair.chainLabel}
-                                          </span>
-                                        )}
-                                        {pair.dexId && (
-                                          <span className="truncate text-[10px] text-[#787b86]">
-                                            {pair.dexId}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-[#787b86] tabular-nums">
-                                        {addrShort && <span>{addrShort}</span>}
-                                        {pair.liquidityUsd !== undefined && pair.liquidityUsd > 0 && (
-                                          <span>Liq ${formatVolume(pair.liquidityUsd)}</span>
-                                        )}
-                                        {pair.volume24hUsd !== undefined && pair.volume24hUsd > 0 && (
-                                          <span>Vol ${formatVolume(pair.volume24hUsd)}</span>
-                                        )}
-                                      </div>
-                                    </div>
-                                  </div>
-                                  {pair.priceUsd !== undefined && (
-                                    <span className="shrink-0 font-mono text-[11px] text-[#d1d4dc] tabular-nums">
-                                      ${formatPrice(pair.priceUsd, pair.pricePrecision)}
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })
-                          ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               )}
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="holding-qty" className="block text-xs font-medium text-[#d1d4dc]">
-                    Quantity
-                  </label>
-                  <input
-                    id="holding-qty"
-                    type="number"
-                    step="any"
-                    min="0"
-                    required
-                    value={qtyInput}
-                    onChange={(e) => setQtyInput(e.target.value)}
-                    placeholder="e.g. 10"
-                    className="mt-1 w-full rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 py-1.5 font-mono text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="holding-price" className="block text-xs font-medium text-[#d1d4dc]">
-                    Avg Buy Price
-                  </label>
-                  <input
-                    id="holding-price"
-                    type="number"
-                    step="any"
-                    min="0"
-                    required
-                    value={priceInput}
-                    onChange={(e) => setPriceInput(e.target.value)}
-                    placeholder="e.g. 185.50"
-                    className="mt-1 w-full rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 py-1.5 font-mono text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="holding-currency" className="block text-xs font-medium text-[#d1d4dc]">
-                    Currency
-                  </label>
-                  <select
-                    id="holding-currency"
-                    value={currencyInput}
-                    onChange={(e) => setCurrencyInput(e.target.value)}
-                    className="mt-1 w-full rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 py-1.5 font-mono text-xs text-white focus:border-[#2962ff] focus:outline-none"
-                  >
-                    <option value="USD">USD ($)</option>
-                    <option value="EUR">EUR (€)</option>
-                    <option value="GBP">GBP (£)</option>
-                    <option value="CHF">CHF</option>
-                    <option value="CAD">CAD</option>
-                    <option value="AUD">AUD</option>
-                  </select>
-                </div>
-
-                <div>
-                  <div className="text-xs font-medium text-[#787b86]">Est. Cost Basis</div>
-                  <div className="mt-1 flex h-[30px] items-center rounded border border-[#1e222d] bg-[#0b0e11]/50 px-2.5 font-mono text-xs text-[#d1d4dc] tabular-nums">
-                    {Number(qtyInput) > 0 && Number(priceInput) >= 0
-                      ? formatCurrencyAmount(Number(qtyInput) * Number(priceInput), currencyInput)
-                      : '—'}
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <label htmlFor="holding-notes" className="block text-xs font-medium text-[#d1d4dc]">
-                  Notes <span className="text-[#787b86]">(optional)</span>
-                </label>
-                <input
-                  id="holding-notes"
-                  type="text"
-                  maxLength={MAX_HOLDING_NOTES_LENGTH}
-                  value={notesInput}
-                  onChange={(e) => setNotesInput(e.target.value)}
-                  placeholder="e.g. Long-term core position"
-                  className="mt-1 w-full rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 py-1.5 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
-                />
-              </div>
-
-              {formError && (
-                <p role="alert" className="text-xs text-[#f23645]">
-                  {formError}
-                </p>
-              )}
-
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setModal({ kind: 'none' })}
-                  className="rounded border border-[#2a2e39] px-3 py-1.5 text-xs text-[#868993] hover:text-white"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  data-testid="save-holding-btn"
-                  className="rounded bg-[#2962ff] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1e53e5]"
-                >
-                  {modal.kind === 'add' ? 'Add Position' : 'Save Changes'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Quick Buy Modal */}
-      {modal.kind === 'buy' && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Log Buy for ${formatSymbolDisplay(modal.holding.symbol)}`}
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 pt-16 px-3 backdrop-blur-[1px]"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setModal({ kind: 'none' });
-          }}
-        >
-          <div className="w-full max-w-sm rounded border border-[#2a2e39] bg-[#131722] shadow-2xl">
-            <div className="flex items-center justify-between border-b border-[#2a2e39] px-4 py-3">
-              <div className="flex items-center gap-2">
-                <TrendingUp className="h-4 w-4 text-[#089981]" />
-                <h2 className="text-sm font-semibold text-white">
-                  Log Buy · {formatSymbolDisplay(modal.holding.symbol)}
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => setModal({ kind: 'none' })}
-                aria-label="Close"
-                className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
             </div>
-
-            <form onSubmit={handleConfirmBuy} className="p-4 space-y-3">
-              <div className="flex items-center justify-between rounded border border-[#1e222d] bg-[#0b0e11] px-3 py-2 font-mono text-xs tabular-nums">
-                <span className="text-[#787b86]">Current</span>
-                <span className="text-[#d1d4dc]">
-                  {formatQuantity(modal.holding.quantity)} @{' '}
-                  {formatCurrencyAmount(
-                    modal.holding.avgBuyPrice,
-                    modal.holding.currency,
-                    inferPricePrecision(modal.holding.avgBuyPrice)
-                  )}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="buy-qty" className="block text-xs font-medium text-[#d1d4dc]">
-                    Buy Quantity
-                  </label>
-                  <input
-                    id="buy-qty"
-                    type="number"
-                    step="any"
-                    min="0"
-                    required
-                    autoFocus
-                    value={tradeQtyInput}
-                    onChange={(e) => setTradeQtyInput(e.target.value)}
-                    placeholder="e.g. 5"
-                    className="mt-1 w-full rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 py-1.5 font-mono text-xs text-white focus:border-[#089981] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="buy-price" className="block text-xs font-medium text-[#d1d4dc]">
-                    Buy Price ({modal.holding.currency})
-                  </label>
-                  <input
-                    id="buy-price"
-                    type="number"
-                    step="any"
-                    min="0"
-                    required
-                    value={tradePriceInput}
-                    onChange={(e) => setTradePriceInput(e.target.value)}
-                    className="mt-1 w-full rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 py-1.5 font-mono text-xs text-white focus:border-[#089981] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              {buyPreview && (
-                <div className="rounded border border-[#089981]/30 bg-[#089981]/10 px-3 py-2 font-mono text-xs tabular-nums">
-                  <div className="flex justify-between text-[#d1d4dc]">
-                    <span className="text-[#868993]">New Quantity</span>
-                    <span className="font-semibold text-white">
-                      {formatQuantity(buyPreview.quantity)}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex justify-between text-[#d1d4dc]">
-                    <span className="text-[#868993]">New Avg Entry</span>
-                    <span className="font-semibold text-[#089981]">
-                      {formatCurrencyAmount(
-                        buyPreview.avgBuyPrice,
-                        modal.holding.currency,
-                        inferPricePrecision(buyPreview.avgBuyPrice)
-                      )}
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {tradeError && (
-                <p role="alert" className="text-xs text-[#f23645]">
-                  {tradeError}
-                </p>
-              )}
-
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setModal({ kind: 'none' })}
-                  className="rounded border border-[#2a2e39] px-3 py-1.5 text-xs text-[#868993] hover:text-white"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  data-testid="confirm-buy-btn"
-                  className="rounded bg-[#089981] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#07846f]"
-                >
-                  Confirm Buy
-                </button>
-              </div>
-            </form>
-          </div>
+          )}
         </div>
-      )}
+      </div>
 
-      {/* Quick Sell Modal */}
-      {modal.kind === 'sell' && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Log Sell for ${formatSymbolDisplay(modal.holding.symbol)}`}
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 pt-16 px-3 backdrop-blur-[1px]"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setModal({ kind: 'none' });
-          }}
-        >
-          <div className="w-full max-w-sm rounded border border-[#2a2e39] bg-[#131722] shadow-2xl">
-            <div className="flex items-center justify-between border-b border-[#2a2e39] px-4 py-3">
-              <div className="flex items-center gap-2">
-                <TrendingDown className="h-4 w-4 text-[#f23645]" />
-                <h2 className="text-sm font-semibold text-white">
-                  Log Sell · {formatSymbolDisplay(modal.holding.symbol)}
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => setModal({ kind: 'none' })}
-                aria-label="Close"
-                className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleConfirmSell} className="p-4 space-y-3">
-              <div className="flex items-center justify-between rounded border border-[#1e222d] bg-[#0b0e11] px-3 py-2 font-mono text-xs tabular-nums">
-                <span className="text-[#787b86]">Available</span>
-                <span className="text-white">{formatQuantity(modal.holding.quantity)}</span>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between">
-                  <label htmlFor="sell-qty" className="text-xs font-medium text-[#d1d4dc]">
-                    Sell Quantity
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setTradeQtyInput(String(modal.holding.quantity))}
-                    className="font-mono text-[11px] text-[#5b8cff] hover:text-white"
-                  >
-                    Max ({formatQuantity(modal.holding.quantity)})
-                  </button>
-                </div>
-                <input
-                  id="sell-qty"
-                  type="number"
-                  step="any"
-                  min="0"
-                  required
-                  autoFocus
-                  value={tradeQtyInput}
-                  onChange={(e) => setTradeQtyInput(e.target.value)}
-                  placeholder="e.g. 2"
-                  className="mt-1 w-full rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 py-1.5 font-mono text-xs text-white focus:border-[#f23645] focus:outline-none"
-                />
-              </div>
-
-              {sellPreview && (
-                <div className="rounded border border-[#f23645]/30 bg-[#f23645]/10 px-3 py-2 font-mono text-xs tabular-nums">
-                  {sellPreview.result === null ? (
-                    <span className="text-[#fca5a5]">
-                      Position will be sold to 0 and removed from Portfolio.
-                    </span>
-                  ) : (
-                    <div className="flex justify-between text-[#d1d4dc]">
-                      <span className="text-[#868993]">Remaining Quantity</span>
-                      <span className="font-semibold text-white">
-                        {formatQuantity(sellPreview.result.quantity)}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {tradeError && (
-                <p role="alert" className="text-xs text-[#f23645]">
-                  {tradeError}
-                </p>
-              )}
-
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setModal({ kind: 'none' })}
-                  className="rounded border border-[#2a2e39] px-3 py-1.5 text-xs text-[#868993] hover:text-white"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  data-testid="confirm-sell-btn"
-                  className="rounded bg-[#f23645] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#dc2636]"
-                >
-                  Confirm Sell
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Add / Edit Transaction & Edit Holding Modal */}
+      <PortfolioTransactionModal
+        modal={modal}
+        holdings={holdings}
+        quotes={effectiveQuotes}
+        pairs={pairs}
+        okxPairs={okxPairs}
+        dexPairs={dexPairs}
+        onClose={() => setModal({ kind: 'none' })}
+        onLogTransaction={onLogTransaction}
+        onUpdateTransaction={onUpdateTransaction}
+        onUpdateHolding={onUpdateHolding}
+      />
     </section>
   );
 }

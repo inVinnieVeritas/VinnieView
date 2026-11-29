@@ -1,8 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  aggregateDailyToMonthlyBars,
   aggregateDailyToWeeklyBars,
   aggregateHourlyTo4hBars,
+  computeAutoFitBarSpace,
   dedupeOlderBars,
   formatSymbolDisplay,
   getAssetType,
@@ -10,6 +12,7 @@ import {
   getSymbolChainBadge,
   getSymbolSourceLabel,
   intervalToOkxBar,
+  intervalToPeriod,
   isBinanceSymbol,
   isDexSymbol,
   isOkxSymbol,
@@ -22,6 +25,7 @@ import {
   parseBinanceWsTicker,
   parseDexSymbol,
   parseOkxSymbol,
+  periodToInterval,
   stepSizeToPrecision,
 } from './market';
 
@@ -262,6 +266,7 @@ describe('Binance market utilities', () => {
     assert.equal(intervalToOkxBar('4h'), '4H');
     assert.equal(intervalToOkxBar('1d'), '1Dutc');
     assert.equal(intervalToOkxBar('1w'), '1Wutc');
+    assert.equal(intervalToOkxBar('1M'), '1Mutc');
 
     const okxRows = [
       ['1700003600000', '1.82', '1.90', '1.80', '1.88', '125000', '231000', '231000', '1'],
@@ -272,5 +277,40 @@ describe('Binance market utilities', () => {
     assert.equal(normalized[0].timestamp, 1700000000000);
     assert.equal(normalized[1].timestamp, 1700003600000);
     assert.equal(normalized[1].close, 1.88);
+  });
+
+  it('supports 1M monthly timeframe mapping and aggregates daily bars into monthly UTC candles', () => {
+    const period = intervalToPeriod('1M');
+    assert.deepEqual(period, { type: 'month', span: 1 });
+    assert.equal(periodToInterval(period), '1M');
+
+    const daily = [
+      { timestamp: Date.UTC(2025, 0, 5), open: 100, high: 112, low: 98, close: 108, volume: 500 },
+      { timestamp: Date.UTC(2025, 0, 20), open: 108, high: 120, low: 104, close: 115, volume: 700 },
+      { timestamp: Date.UTC(2025, 1, 3), open: 116, high: 125, low: 110, close: 122, volume: 650 },
+    ];
+    const monthly = aggregateDailyToMonthlyBars(daily);
+    assert.equal(monthly.length, 2);
+    assert.equal(monthly[0].timestamp, Date.UTC(2025, 0, 1));
+    assert.equal(monthly[0].open, 100);
+    assert.equal(monthly[0].high, 120);
+    assert.equal(monthly[0].low, 98);
+    assert.equal(monthly[0].close, 115);
+    assert.equal(monthly[0].volume, 1200);
+    assert.equal(monthly[1].timestamp, Date.UTC(2025, 1, 1));
+    assert.equal(monthly[1].open, 116);
+    assert.equal(monthly[1].close, 122);
+  });
+
+  it('computes adaptive auto-fit bar space for sparse (<90 bars) and deep (>=90 bars) charts', () => {
+    // Sparse chart: 20 bars on 1200px pane -> floor((1200-80)/20) = 56, clamped to 44
+    assert.equal(computeAutoFitBarSpace(1200, 20), 44);
+    // Mid-sparse chart: 50 bars on 1200px pane -> floor((1200-80)/50) = 22
+    assert.equal(computeAutoFitBarSpace(1200, 50), 22);
+    // Deep history: 500 bars on 1200px pane -> floor(1200/120) = 10
+    assert.equal(computeAutoFitBarSpace(1200, 500), 10);
+    // Narrow viewport enforces minimum 8px barSpace
+    assert.equal(computeAutoFitBarSpace(600, 500), 8);
+    assert.equal(computeAutoFitBarSpace(400, 85), 8);
   });
 });

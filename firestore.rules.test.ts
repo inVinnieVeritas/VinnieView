@@ -27,7 +27,7 @@ test('firestore.rules validates Binance, OKX, DEX, and stock/ETF symbols, portfo
   assert.match(rulesContent, /\^OKX:\[A-Z0-9\]\{1,20\}-\(USDT\|USDC\|EUR\)\$/);
   assert.match(rulesContent, /DEX:\(solana\|eth\|base/);
   assert.match(rulesContent, /\^\[A-Z0-9\^\]\[A-Z0-9\.\\\\-\^\]\{0,19\}\$/);
-  assert.match(rulesContent, /\['1m', '5m', '15m', '1h', '4h', '1d', '1w'\]/);
+  assert.match(rulesContent, /\['1m', '5m', '15m', '1h', '4h', '1d', '1w', '1M'\]/);
   assert.match(rulesContent, /\['normal', 'logarithm'\]/);
   assert.match(rulesContent, /request\.auth\.token\.email_verified\s*==\s*true/);
   assert.match(rulesContent, /allow list:\s*if false;/);
@@ -55,6 +55,10 @@ test('firestore.rules validates Binance, OKX, DEX, and stock/ETF symbols, portfo
   assert.match(rulesContent, /isValidEmojiExtendData/);
   assert.match(rulesContent, /isValidPortfolioHoldings/);
   assert.match(rulesContent, /isValidHoldingItem/);
+  assert.match(rulesContent, /isValidTransactionItem/);
+  assert.match(rulesContent, /'realizedPnl'/);
+  assert.match(rulesContent, /'transactions'/);
+  assert.match(rulesContent, /\['buy', 'sell'\]/);
   assert.match(rulesContent, /docId\s*==\s*'holdings'/);
   assert.match(rulesContent, /\['crypto', 'stock'\]/);
   assert.doesNotMatch(rulesContent, /'measureTool'/);
