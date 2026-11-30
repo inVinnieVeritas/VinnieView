@@ -717,7 +717,7 @@ export function WatchlistSidebar({
                                     setDragIndex(null);
                                   }}
                                   onDragEnd={() => setDragIndex(null)}
-                                  className={`group relative flex items-center justify-between px-2 py-1.5 transition-colors ${
+                                  className={`group relative flex items-center justify-between px-2 py-[var(--vv-watchlist-row-py)] transition-colors ${
                                     isSelected ? 'bg-[#2962ff]/15' : 'hover:bg-[#1e222d]'
                                   }`}
                                 >
@@ -773,17 +773,17 @@ export function WatchlistSidebar({
                                     }}
                                     className="flex min-w-0 flex-1 items-center justify-between gap-1.5 text-left"
                                   >
-                                    <div className="flex min-w-0 items-center gap-1.5 pr-1">
+                                    <div className="flex min-w-0 flex-1 items-center gap-1.5 pr-1">
                                       <AssetIcon
                                         symbol={symbol}
                                         assetType={isStock ? 'stock' : 'crypto'}
                                         logoUrl={pair?.logoUrl}
                                         size={19}
                                       />
-                                      <div className="min-w-0">
-                                        <div className="flex items-center gap-1 min-w-0">
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex min-w-0 items-center gap-1">
                                           <span
-                                            className={`truncate font-mono text-xs font-semibold ${
+                                            className={`truncate font-mono font-semibold leading-tight text-[length:var(--vv-ticker-size)] ${
                                               isSelected ? 'text-white' : 'text-[#d1d4dc]'
                                             }`}
                                           >
@@ -814,14 +814,14 @@ export function WatchlistSidebar({
                                       </div>
                                     </div>
 
-                                    <div className="text-right font-mono tabular-nums">
-                                      <div className="text-xs font-medium text-white">
+                                    <div className="shrink-0 pl-1.5 text-right font-mono tabular-nums">
+                                      <div className="font-medium leading-tight text-white text-[length:var(--vv-price-size)]">
                                         {price !== undefined
                                           ? `${prefix}${formatPrice(price, isStock ? 2 : pair?.pricePrecision)}`
                                           : '—'}
                                       </div>
                                       <div
-                                        className={`text-[11px] ${
+                                        className={`leading-tight text-[length:var(--vv-pct-size)] ${
                                           changePct !== undefined
                                             ? isUp
                                               ? 'text-[#089981]'
@@ -1006,28 +1006,28 @@ export function WatchlistSidebar({
                             onSelectSymbol(h.symbol);
                             if (window.innerWidth < 1024) onClose();
                           }}
-                          className={`flex w-full items-center justify-between px-3 py-2 text-left transition-colors ${
+                          className={`flex w-full items-center justify-between gap-1.5 px-3 py-[var(--vv-portfolio-sidebar-py)] text-left transition-colors ${
                             isSelected ? 'bg-[#2962ff]/15' : 'hover:bg-[#1e222d]'
                           }`}
                         >
-                          <div className="flex min-w-0 items-center gap-2 pr-1.5">
+                          <div className="flex min-w-0 flex-1 items-center gap-2 pr-1.5">
                             <AssetIcon
                               symbol={h.symbol}
                               assetType={h.assetType}
                               logoUrl={pairMap.get(h.symbol)?.logoUrl}
                               size={20}
                             />
-                            <div className="min-w-0">
-                              <div className="truncate font-mono text-xs font-semibold text-white">
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-mono font-semibold leading-tight text-white text-[length:var(--vv-ticker-size)]">
                                 {displayLabel}
                               </div>
-                              <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
+                              <div className="truncate font-mono text-[10px] text-[#787b86] tabular-nums">
                                 {formatQuantity(h.quantity)} · {getSymbolSourceLabel(h.symbol)}
                               </div>
                             </div>
                           </div>
-                          <div className="text-right font-mono tabular-nums">
-                            <div className="text-xs font-medium text-white">
+                          <div className="shrink-0 text-right font-mono tabular-nums">
+                            <div className="font-medium leading-tight text-white text-[length:var(--vv-price-size)]">
                               {formatCurrencyAmount(
                                 val.marketValue ?? val.costBasis,
                                 h.currency,
@@ -1035,7 +1035,7 @@ export function WatchlistSidebar({
                               )}
                             </div>
                             <div
-                              className={`text-[11px] ${
+                              className={`leading-tight text-[length:var(--vv-pct-size)] ${
                                 val.unrealizedPnl !== null
                                   ? pnlUp
                                     ? 'text-[#089981]'

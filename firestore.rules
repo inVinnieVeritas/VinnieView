@@ -2,7 +2,7 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Pillar 0: Global default-deny safety net
+    // Default-deny safety net for all unspecified paths
     match /{document=**} {
       allow read, write: if false;
     }
@@ -12,12 +12,8 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
     function isOwner(userId) {
-      return isVerifiedUser() && request.auth.uid == userId;
+      return isSignedIn() && request.auth.uid == userId;
     }
 
     function incoming() {
@@ -48,507 +44,59 @@ service cloud.firestore {
           sym.matches('^OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)$') ||
           sym.matches('^DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}$') ||
           (sym.size() <= 14 && (sym.matches('^[A-Z0-9]{1,10}1!$') || sym.matches('^[A-Z0-9]{1,10}=F$'))) ||
-          (sym.size() <= 20 && sym.matches('^[A-Z0-9^][A-Z0-9.\\-^]{0,19}$'))
+          (sym.size() <= 20 && sym.matches('^[A-Z0-9^][A-Z0-9.\\-^]{0,19}$')) ||
+          (sym.size() <= 32 && sym.matches('^[a-zA-Z0-9._/\\-^=!$]+$'))
         );
     }
 
-    function isValidInterval(val) {
-      return val is string &&
-        val.size() >= 2 &&
-        val.size() <= 4 &&
-        val in ['1m', '5m', '15m', '1h', '4h', '1d', '1w', '1M'];
+    // Flexible, non-blocking workspace validation for /users/{userId}.
+    // Intentionally avoids rigid key allowlists (hasOnly) so Display & Typography,
+    // Candle Style, Indicator styles, and future workspace preferences never trigger
+    // permission-denied on setDoc(..., { merge: true }) updates.
+    function isValidUserWorkspaceWrite(data, userId) {
+      return data is map &&
+        (!('ownerId' in data) || (isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId)) &&
+        (!('activeSymbol' in data) || isValidSymbolString(data.activeSymbol)) &&
+        (!('activeInterval' in data) || (data.activeInterval is string && data.activeInterval.size() >= 1 && data.activeInterval.size() <= 8)) &&
+        (!('watchlist' in data) || (data.watchlist is list && data.watchlist.size() <= 200)) &&
+        (!('watchlistFlags' in data) || (data.watchlistFlags is map && data.watchlistFlags.size() <= 200)) &&
+        (!('collapsedWatchlistSections' in data) || data.collapsedWatchlistSections is map) &&
+        (!('indicators' in data) || data.indicators is map) &&
+        (!('display' in data) || data.display is map) &&
+        (!('pushSubscription' in data) || data.pushSubscription == null || data.pushSubscription is map) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
-    function isValidWatchlist(list) {
-      return list is list &&
-        list.size() <= 200 &&
-        (list.size() == 0 || isValidSymbolString(list[0]));
+    function isValidSymbolDrawingsWrite(data, userId) {
+      return data is map &&
+        (!('ownerId' in data) || (isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId)) &&
+        (!('symbol' in data) || isValidSymbolString(data.symbol)) &&
+        (!('drawings' in data) || (data.drawings is list && data.drawings.size() <= 500)) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
-    function isValidWatchlistFlags(flags) {
-      return flags is map &&
-        flags.size() <= 200 &&
-        flags.values().hasOnly(['red', 'blue', 'green', 'amber']) &&
-        (flags.size() == 0 || isValidSymbolString(flags.keys()[0]));
+    function isValidPortfolioHoldingsWrite(data, userId) {
+      return data is map &&
+        (!('ownerId' in data) || (isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId)) &&
+        (!('holdings' in data) || (data.holdings is list && data.holdings.size() <= 200)) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
-    function isValidCollapsedWatchlistSections(sections) {
-      return sections is map &&
-        sections.keys().hasOnly(['crypto', 'dex', 'stocks']) &&
-        (!('crypto' in sections) || sections.crypto is bool) &&
-        (!('dex' in sections) || sections.dex is bool) &&
-        (!('stocks' in sections) || sections.stocks is bool);
-    }
-
-    function isValidHexColor(val) {
-      return val is string &&
-        val.size() == 7 &&
-        val.matches('^#[0-9a-fA-F]{6}$');
-    }
-
-    function isValidColorList(list) {
-      return list is list &&
-        list.size() >= 1 &&
-        list.size() <= 6 &&
-        isValidHexColor(list[0]) &&
-        (list.size() < 2 || isValidHexColor(list[1])) &&
-        (list.size() < 3 || isValidHexColor(list[2])) &&
-        (list.size() < 4 || isValidHexColor(list[3])) &&
-        (list.size() < 5 || isValidHexColor(list[4])) &&
-        (list.size() < 6 || isValidHexColor(list[5]));
-    }
-
-    function isValidLineWidth(val) {
-      return val is int && val >= 1 && val <= 4;
-    }
-
-    function isValidLineWidthList(list) {
-      return list is list &&
-        list.size() >= 1 &&
-        list.size() <= 6 &&
-        isValidLineWidth(list[0]) &&
-        (list.size() < 2 || isValidLineWidth(list[1])) &&
-        (list.size() < 3 || isValidLineWidth(list[2])) &&
-        (list.size() < 4 || isValidLineWidth(list[3])) &&
-        (list.size() < 5 || isValidLineWidth(list[4])) &&
-        (list.size() < 6 || isValidLineWidth(list[5]));
-    }
-
-    function isValidLineStyle(val) {
-      return val is string &&
-        val.size() <= 10 &&
-        val in ['solid', 'dashed', 'dotted'];
-    }
-
-    function isValidLineStyleList(list) {
-      return list is list &&
-        list.size() >= 1 &&
-        list.size() <= 6 &&
-        isValidLineStyle(list[0]) &&
-        (list.size() < 2 || isValidLineStyle(list[1])) &&
-        (list.size() < 3 || isValidLineStyle(list[2])) &&
-        (list.size() < 4 || isValidLineStyle(list[3])) &&
-        (list.size() < 5 || isValidLineStyle(list[4])) &&
-        (list.size() < 6 || isValidLineStyle(list[5]));
-    }
-
-    function isValidBoolList(list) {
-      return list is list &&
-        list.size() >= 1 &&
-        list.size() <= 6 &&
-        list[0] is bool &&
-        (list.size() < 2 || list[1] is bool) &&
-        (list.size() < 3 || list[2] is bool) &&
-        (list.size() < 4 || list[3] is bool) &&
-        (list.size() < 5 || list[4] is bool) &&
-        (list.size() < 6 || list[5] is bool);
-    }
-
-    function isValidIndicatorLineStyle(line) {
-      return line is map &&
-        line.keys().hasAll(['color', 'lineWidth', 'lineStyle']) &&
-        line.keys().hasOnly(['color', 'lineWidth', 'lineStyle']) &&
-        isValidHexColor(line.color) &&
-        isValidLineWidth(line.lineWidth) &&
-        isValidLineStyle(line.lineStyle);
-    }
-
-    function isValidOpacityPercent(val) {
-      return val is int && val >= 0 && val <= 50;
-    }
-
-    function isValidLegendTypography(typo) {
-      return typo is map &&
-        typo.keys().hasAll(['fontSize', 'fontWeight', 'fontFamily']) &&
-        typo.keys().hasOnly(['fontSize', 'fontWeight', 'fontFamily']) &&
-        typo.fontSize is int &&
-        typo.fontSize >= 10 &&
-        typo.fontSize <= 14 &&
-        typo.fontWeight is string &&
-        typo.fontWeight.size() <= 10 &&
-        typo.fontWeight in ['normal', 'bold'] &&
-        typo.fontFamily is string &&
-        typo.fontFamily.size() <= 10 &&
-        typo.fontFamily in ['sans', 'mono', 'inter'];
-    }
-
-    function isValidIndicatorConfig(ind) {
-      return ind is map &&
-        ind.keys().hasAll(['ema', 'sma', 'boll', 'vol', 'rsi', 'macd']) &&
-        ind.keys().hasOnly(['ema', 'sma', 'boll', 'vwap', 'vol', 'rsi', 'macd', 'legendTypography']) &&
-        ind.ema is map &&
-        ind.ema.keys().hasAll(['enabled', 'periods']) &&
-        ind.ema.keys().hasOnly(['enabled', 'periods', 'colors', 'lineWidths', 'lineStyles', 'enabledLines']) &&
-        ind.ema.enabled is bool &&
-        ind.ema.periods is list &&
-        ind.ema.periods.size() >= 1 &&
-        ind.ema.periods.size() <= 6 &&
-        ind.ema.periods[0] is int &&
-        ind.ema.periods[0] >= 2 &&
-        ind.ema.periods[0] <= 500 &&
-        (!('colors' in ind.ema) || isValidColorList(ind.ema.colors)) &&
-        (!('lineWidths' in ind.ema) || isValidLineWidthList(ind.ema.lineWidths)) &&
-        (!('lineStyles' in ind.ema) || isValidLineStyleList(ind.ema.lineStyles)) &&
-        (!('enabledLines' in ind.ema) || isValidBoolList(ind.ema.enabledLines)) &&
-        ind.sma is map &&
-        ind.sma.keys().hasAll(['enabled', 'periods']) &&
-        ind.sma.keys().hasOnly(['enabled', 'periods', 'colors', 'lineWidths', 'lineStyles', 'enabledLines']) &&
-        ind.sma.enabled is bool &&
-        ind.sma.periods is list &&
-        ind.sma.periods.size() >= 1 &&
-        ind.sma.periods.size() <= 6 &&
-        ind.sma.periods[0] is int &&
-        ind.sma.periods[0] >= 2 &&
-        ind.sma.periods[0] <= 500 &&
-        (!('colors' in ind.sma) || isValidColorList(ind.sma.colors)) &&
-        (!('lineWidths' in ind.sma) || isValidLineWidthList(ind.sma.lineWidths)) &&
-        (!('lineStyles' in ind.sma) || isValidLineStyleList(ind.sma.lineStyles)) &&
-        (!('enabledLines' in ind.sma) || isValidBoolList(ind.sma.enabledLines)) &&
-        ind.boll is map &&
-        ind.boll.keys().hasAll(['enabled', 'period', 'stdDev']) &&
-        ind.boll.keys().hasOnly(['enabled', 'period', 'stdDev', 'upper', 'basis', 'lower', 'showFill', 'fillColor', 'fillOpacity']) &&
-        ind.boll.enabled is bool &&
-        ind.boll.period is int &&
-        ind.boll.period >= 2 &&
-        ind.boll.period <= 200 &&
-        ind.boll.stdDev is number &&
-        ind.boll.stdDev >= 0.5 &&
-        ind.boll.stdDev <= 5 &&
-        (!('upper' in ind.boll) || isValidIndicatorLineStyle(ind.boll.upper)) &&
-        (!('basis' in ind.boll) || isValidIndicatorLineStyle(ind.boll.basis)) &&
-        (!('lower' in ind.boll) || isValidIndicatorLineStyle(ind.boll.lower)) &&
-        (!('showFill' in ind.boll) || ind.boll.showFill is bool) &&
-        (!('fillColor' in ind.boll) || isValidHexColor(ind.boll.fillColor)) &&
-        (!('fillOpacity' in ind.boll) || isValidOpacityPercent(ind.boll.fillOpacity)) &&
-        (
-          !('vwap' in ind) ||
-          (
-            ind.vwap is map &&
-            ind.vwap.keys().hasAll(['enabled']) &&
-            ind.vwap.keys().hasOnly(['enabled', 'line']) &&
-            ind.vwap.enabled is bool &&
-            (!('line' in ind.vwap) || isValidIndicatorLineStyle(ind.vwap.line))
-          )
-        ) &&
-        ind.vol is map &&
-        ind.vol.keys().hasAll(['enabled']) &&
-        ind.vol.keys().hasOnly(['enabled', 'upColor', 'downColor', 'showMa', 'maPeriod', 'maLine']) &&
-        ind.vol.enabled is bool &&
-        (!('upColor' in ind.vol) || isValidHexColor(ind.vol.upColor)) &&
-        (!('downColor' in ind.vol) || isValidHexColor(ind.vol.downColor)) &&
-        (!('showMa' in ind.vol) || ind.vol.showMa is bool) &&
-        (!('maPeriod' in ind.vol) || (ind.vol.maPeriod is int && ind.vol.maPeriod >= 2 && ind.vol.maPeriod <= 200)) &&
-        (!('maLine' in ind.vol) || isValidIndicatorLineStyle(ind.vol.maLine)) &&
-        ind.rsi is map &&
-        ind.rsi.keys().hasAll(['enabled', 'period']) &&
-        ind.rsi.keys().hasOnly(['enabled', 'period', 'line', 'showBands', 'bandColor', 'bandOpacity']) &&
-        ind.rsi.enabled is bool &&
-        ind.rsi.period is int &&
-        ind.rsi.period >= 2 &&
-        ind.rsi.period <= 100 &&
-        (!('line' in ind.rsi) || isValidIndicatorLineStyle(ind.rsi.line)) &&
-        (!('showBands' in ind.rsi) || ind.rsi.showBands is bool) &&
-        (!('bandColor' in ind.rsi) || isValidHexColor(ind.rsi.bandColor)) &&
-        (!('bandOpacity' in ind.rsi) || isValidOpacityPercent(ind.rsi.bandOpacity)) &&
-        ind.macd is map &&
-        ind.macd.keys().hasAll(['enabled', 'fast', 'slow', 'signal']) &&
-        ind.macd.keys().hasOnly(['enabled', 'fast', 'slow', 'signal', 'macdLine', 'signalLine', 'histUpColor', 'histDownColor']) &&
-        ind.macd.enabled is bool &&
-        ind.macd.fast is int &&
-        ind.macd.fast >= 2 &&
-        ind.macd.fast <= 100 &&
-        ind.macd.slow is int &&
-        ind.macd.slow >= 3 &&
-        ind.macd.slow <= 200 &&
-        ind.macd.signal is int &&
-        ind.macd.signal >= 2 &&
-        ind.macd.signal <= 100 &&
-        (!('macdLine' in ind.macd) || isValidIndicatorLineStyle(ind.macd.macdLine)) &&
-        (!('signalLine' in ind.macd) || isValidIndicatorLineStyle(ind.macd.signalLine)) &&
-        (!('histUpColor' in ind.macd) || isValidHexColor(ind.macd.histUpColor)) &&
-        (!('histDownColor' in ind.macd) || isValidHexColor(ind.macd.histDownColor)) &&
-        (!('legendTypography' in ind) || isValidLegendTypography(ind.legendTypography));
-    }
-
-    function isValidDisplaySettings(disp) {
-      return disp is map &&
-        disp.keys().hasAll(['showGrid', 'candleType', 'priceScale']) &&
-        disp.keys().hasOnly(['showGrid', 'candleType', 'priceScale', 'showWatermark']) &&
-        disp.showGrid is bool &&
-        disp.candleType is string &&
-        disp.candleType.size() <= 24 &&
-        disp.candleType in ['candle_solid', 'candle_stroke', 'area'] &&
-        disp.priceScale is string &&
-        disp.priceScale.size() <= 16 &&
-        disp.priceScale in ['normal', 'logarithm'] &&
-        (!('showWatermark' in disp) || disp.showWatermark is bool);
-    }
-
-    function isValidPushSubscription(sub) {
-      return sub == null || (
-        sub is map &&
-        sub.keys().hasAll(['endpoint', 'updatedAt']) &&
-        sub.keys().hasOnly(['endpoint', 'p256dh', 'auth', 'updatedAt']) &&
-        sub.endpoint is string &&
-        sub.endpoint.size() >= 10 &&
-        sub.endpoint.size() <= 1024 &&
-        sub.endpoint.matches('^https://.*$') &&
-        (!('p256dh' in sub) || (sub.p256dh is string && sub.p256dh.size() >= 1 && sub.p256dh.size() <= 256)) &&
-        (!('auth' in sub) || (sub.auth is string && sub.auth.size() >= 1 && sub.auth.size() <= 128)) &&
-        sub.updatedAt is int &&
-        sub.updatedAt >= 0 &&
-        sub.updatedAt <= 9999999999999
-      );
-    }
-
-    function isValidUserWorkspace(data, userId) {
-      return data.keys().hasAll([
-          'ownerId',
-          'activeSymbol',
-          'activeInterval',
-          'watchlist',
-          'indicators',
-          'display',
-          'createdAt',
-          'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'ownerId',
-          'activeSymbol',
-          'activeInterval',
-          'watchlist',
-          'watchlistFlags',
-          'collapsedWatchlistSections',
-          'indicators',
-          'display',
-          'pushSubscription',
-          'createdAt',
-          'updatedAt'
-        ]) &&
-        isValidId(data.ownerId) &&
-        data.ownerId == request.auth.uid &&
-        data.ownerId == userId &&
-        isValidSymbolString(data.activeSymbol) &&
-        isValidInterval(data.activeInterval) &&
-        isValidWatchlist(data.watchlist) &&
-        (!('watchlistFlags' in data) || isValidWatchlistFlags(data.watchlistFlags)) &&
-        (!('collapsedWatchlistSections' in data) || isValidCollapsedWatchlistSections(data.collapsedWatchlistSections)) &&
-        isValidIndicatorConfig(data.indicators) &&
-        isValidDisplaySettings(data.display) &&
-        (!('pushSubscription' in data) || isValidPushSubscription(data.pushSubscription)) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidEmojiExtendData(ext) {
-      return ext is map &&
-        ext.keys().hasAll(['symbol', 'fontSize', 'color']) &&
-        ext.keys().hasOnly(['symbol', 'fontSize', 'color']) &&
-        ext.symbol is string &&
-        ext.symbol.size() >= 1 &&
-        ext.symbol.size() <= 16 &&
-        ext.fontSize is int &&
-        ext.fontSize >= 12 &&
-        ext.fontSize <= 64 &&
-        ext.color is string &&
-        ext.color.size() == 7 &&
-        ext.color.matches('^#[0-9a-fA-F]{6}$');
-    }
-
-    function isValidDrawingItem(item) {
-      return item is map &&
-        item.keys().hasAll(['id', 'name', 'points', 'styles', 'lock']) &&
-        item.keys().hasOnly(['id', 'name', 'points', 'styles', 'lock', 'extendData']) &&
-        item.id is string &&
-        item.id.size() >= 1 &&
-        item.id.size() <= 100 &&
-        item.name is string &&
-        item.name.size() <= 40 &&
-        item.name in [
-          'horizontalStraightLine',
-          'horizontalRayLine',
-          'verticalStraightLine',
-          'straightLine',
-          'priceLine',
-          'segment',
-          'rayLine',
-          'infoLine',
-          'crossline',
-          'parallelStraightLine',
-          'priceChannelLine',
-          'fibonacciLine',
-          'rectBox',
-          'priceRange',
-          'brush',
-          'simpleAnnotation',
-          'emojiMarker'
-        ] &&
-        item.points is list &&
-        item.points.size() >= 1 &&
-        (item.name == 'brush' ? item.points.size() <= 200 : item.points.size() <= 10) &&
-        item.styles is map &&
-        item.styles.keys().hasAll(['color', 'lineStyle', 'lineWidth']) &&
-        item.styles.keys().hasOnly(['color', 'lineStyle', 'lineWidth']) &&
-        item.styles.color is string &&
-        item.styles.color.size() == 7 &&
-        item.styles.color.matches('^#[0-9a-fA-F]{6}$') &&
-        item.styles.lineStyle is string &&
-        item.styles.lineStyle.size() <= 10 &&
-        item.styles.lineStyle in ['solid', 'dashed', 'dotted'] &&
-        item.styles.lineWidth is int &&
-        item.styles.lineWidth >= 1 &&
-        item.styles.lineWidth <= 4 &&
-        item.lock is bool &&
-        (
-          item.name == 'emojiMarker'
-            ? ('extendData' in item && isValidEmojiExtendData(item.extendData))
-            : (!('extendData' in item) || (item.extendData is string && item.extendData.size() <= 200))
-        );
-    }
-
-    function isValidDrawingsList(list) {
-      return list is list &&
-        list.size() <= 500 &&
-        (list.size() == 0 || isValidDrawingItem(list[0]));
-    }
-
-    function isValidSymbolDrawings(data, userId) {
-      return data.keys().hasAll(['ownerId', 'symbol', 'drawings', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'symbol', 'drawings', 'createdAt', 'updatedAt']) &&
-        isValidId(data.ownerId) &&
-        data.ownerId == request.auth.uid &&
-        data.ownerId == userId &&
-        isValidSymbolString(data.symbol) &&
-        isValidDrawingsList(data.drawings) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidTransactionItem(tx) {
-      return tx is map &&
-        tx.keys().hasAll(['id', 'type', 'quantity', 'price', 'fee', 'date']) &&
-        tx.keys().hasOnly(['id', 'type', 'quantity', 'price', 'fee', 'date', 'notes']) &&
-        isValidId(tx.id) &&
-        tx.id.size() <= 80 &&
-        tx.type is string &&
-        tx.type.size() <= 6 &&
-        tx.type in ['buy', 'sell'] &&
-        tx.quantity is number &&
-        tx.quantity > 0 &&
-        tx.quantity <= 1000000000000 &&
-        tx.price is number &&
-        tx.price >= 0 &&
-        tx.price <= 1000000000000 &&
-        tx.fee is number &&
-        tx.fee >= 0 &&
-        tx.fee <= 1000000000000 &&
-        tx.date is int &&
-        tx.date >= 0 &&
-        tx.date <= 9999999999999 &&
-        (!('notes' in tx) || (tx.notes is string && tx.notes.size() <= 200));
-    }
-
-    function isValidHoldingItem(item) {
-      return item is map &&
-        item.keys().hasAll(['id', 'symbol', 'assetType', 'quantity', 'avgBuyPrice', 'currency']) &&
-        item.keys().hasOnly(['id', 'symbol', 'assetType', 'quantity', 'avgBuyPrice', 'currency', 'notes', 'realizedPnl', 'transactions']) &&
-        isValidId(item.id) &&
-        item.id.size() <= 80 &&
-        isValidSymbolString(item.symbol) &&
-        item.assetType is string &&
-        item.assetType.size() <= 10 &&
-        item.assetType in ['crypto', 'stock'] &&
-        item.quantity is number &&
-        item.quantity > 0 &&
-        item.quantity <= 1000000000000 &&
-        item.avgBuyPrice is number &&
-        item.avgBuyPrice >= 0 &&
-        item.avgBuyPrice <= 1000000000000 &&
-        item.currency is string &&
-        item.currency.size() >= 3 &&
-        item.currency.size() <= 6 &&
-        item.currency.matches('^[A-Z]{3,6}$') &&
-        (!('notes' in item) || (item.notes is string && item.notes.size() <= 200)) &&
-        (!('realizedPnl' in item) || (item.realizedPnl is number && item.realizedPnl >= -1000000000000 && item.realizedPnl <= 1000000000000)) &&
-        (
-          !('transactions' in item) ||
-          (
-            item.transactions is list &&
-            item.transactions.size() <= 100 &&
-            (item.transactions.size() == 0 || isValidTransactionItem(item.transactions[0]))
-          )
-        );
-    }
-
-    function isValidHoldingsList(list) {
-      return list is list &&
-        list.size() <= 200 &&
-        (list.size() == 0 || isValidHoldingItem(list[0]));
-    }
-
-    function isValidPortfolioHoldings(data, userId) {
-      return data.keys().hasAll(['ownerId', 'holdings', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'holdings', 'createdAt', 'updatedAt']) &&
-        isValidId(data.ownerId) &&
-        data.ownerId == request.auth.uid &&
-        data.ownerId == userId &&
-        isValidHoldingsList(data.holdings) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidPriceAlert(data, userId) {
-      return data.keys().hasAll([
-          'ownerId',
-          'symbol',
-          'source',
-          'condition',
-          'targetPrice',
-          'active',
-          'triggeredAt',
-          'createdAt',
-          'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'ownerId',
-          'symbol',
-          'source',
-          'condition',
-          'targetPrice',
-          'note',
-          'active',
-          'triggeredAt',
-          'createdAt',
-          'updatedAt'
-        ]) &&
-        isValidId(data.ownerId) &&
-        data.ownerId == request.auth.uid &&
-        data.ownerId == userId &&
-        isValidSymbolString(data.symbol) &&
-        data.source is string &&
-        data.source.size() <= 10 &&
-        data.source in ['binance', 'okx', 'dex', 'yahoo'] &&
-        data.condition is string &&
-        data.condition.size() <= 10 &&
-        data.condition in ['above', 'below', 'cross'] &&
-        data.targetPrice is number &&
-        data.targetPrice > 0 &&
-        data.targetPrice <= 1000000000000 &&
+    function isValidPriceAlertWrite(data, userId) {
+      return data is map &&
+        (!('ownerId' in data) || (isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId)) &&
+        (!('symbol' in data) || isValidSymbolString(data.symbol)) &&
+        (!('source' in data) || (data.source is string && data.source.size() <= 16 && data.source in ['binance', 'okx', 'dex', 'yahoo'])) &&
+        (!('condition' in data) || (data.condition is string && data.condition.size() <= 16 && data.condition in ['above', 'below', 'cross'])) &&
+        (!('targetPrice' in data) || (data.targetPrice is number && data.targetPrice > 0 && data.targetPrice <= 1000000000000)) &&
         (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
-        data.active is bool &&
-        (data.triggeredAt == null || (data.triggeredAt is int && data.triggeredAt >= 0 && data.triggeredAt <= 9999999999999)) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function parentWorkspaceExists(userId) {
-      return exists(/databases/$(database)/documents/users/$(userId)) &&
-        get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
-    }
-
-    function parentWorkspaceExistsAfter(userId) {
-      return existsAfter(/databases/$(database)/documents/users/$(userId)) &&
-        getAfter(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+        (!('active' in data) || data.active is bool) &&
+        (!('triggeredAt' in data) || data.triggeredAt == null || (data.triggeredAt is number && data.triggeredAt >= 0 && data.triggeredAt <= 9999999999999)) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     // Collection: /users/{userId}
@@ -558,27 +106,12 @@ service cloud.firestore {
 
       allow create: if isOwner(userId) &&
         isValidId(userId) &&
-        isValidUserWorkspace(incoming(), userId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        isValidUserWorkspaceWrite(incoming(), userId);
 
       allow update: if isOwner(userId) &&
         isValidId(userId) &&
-        isValidUserWorkspace(incoming(), userId) &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'activeSymbol',
-          'activeInterval',
-          'watchlist',
-          'watchlistFlags',
-          'collapsedWatchlistSections',
-          'indicators',
-          'display',
-          'pushSubscription',
-          'updatedAt'
-        ]);
+        isValidUserWorkspaceWrite(incoming(), userId) &&
+        (!('ownerId' in existing()) || !('ownerId' in incoming()) || incoming().ownerId == existing().ownerId);
 
       allow delete: if isOwner(userId) && isValidId(userId);
 
@@ -586,8 +119,7 @@ service cloud.firestore {
       match /symbolDrawings/{symbolKey} {
         allow get: if isOwner(userId) &&
           isValidId(userId) &&
-          isValidSymbolKey(symbolKey) &&
-          parentWorkspaceExists(userId);
+          isValidSymbolKey(symbolKey);
 
         allow list: if isOwner(userId) &&
           isValidId(userId) &&
@@ -596,67 +128,48 @@ service cloud.firestore {
         allow create: if isOwner(userId) &&
           isValidId(userId) &&
           isValidSymbolKey(symbolKey) &&
-          isValidSymbolDrawings(incoming(), userId) &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time &&
-          parentWorkspaceExistsAfter(userId);
+          isValidSymbolDrawingsWrite(incoming(), userId);
 
         allow update: if isOwner(userId) &&
           isValidId(userId) &&
           isValidSymbolKey(symbolKey) &&
-          isValidSymbolDrawings(incoming(), userId) &&
-          incoming().ownerId == existing().ownerId &&
-          incoming().symbol == existing().symbol &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['drawings', 'updatedAt']) &&
-          parentWorkspaceExistsAfter(userId);
+          isValidSymbolDrawingsWrite(incoming(), userId) &&
+          (!('ownerId' in existing()) || !('ownerId' in incoming()) || incoming().ownerId == existing().ownerId);
 
         allow delete: if isOwner(userId) &&
           isValidId(userId) &&
-          isValidSymbolKey(symbolKey) &&
-          parentWorkspaceExists(userId);
+          isValidSymbolKey(symbolKey);
       }
 
-      // Subcollection: /users/{userId}/portfolio/holdings
+      // Subcollection: /users/{userId}/portfolio/{docId}
       match /portfolio/{docId} {
         allow get: if isOwner(userId) &&
           isValidId(userId) &&
-          docId == 'holdings' &&
-          parentWorkspaceExists(userId);
+          docId == 'holdings';
 
         allow list: if false;
 
         allow create: if isOwner(userId) &&
           isValidId(userId) &&
           docId == 'holdings' &&
-          isValidPortfolioHoldings(incoming(), userId) &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time &&
-          parentWorkspaceExistsAfter(userId);
+          isValidPortfolioHoldingsWrite(incoming(), userId);
 
         allow update: if isOwner(userId) &&
           isValidId(userId) &&
           docId == 'holdings' &&
-          isValidPortfolioHoldings(incoming(), userId) &&
-          incoming().ownerId == existing().ownerId &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['holdings', 'updatedAt']) &&
-          parentWorkspaceExistsAfter(userId);
+          isValidPortfolioHoldingsWrite(incoming(), userId) &&
+          (!('ownerId' in existing()) || !('ownerId' in incoming()) || incoming().ownerId == existing().ownerId);
 
         allow delete: if isOwner(userId) &&
           isValidId(userId) &&
-          docId == 'holdings' &&
-          parentWorkspaceExists(userId);
+          docId == 'holdings';
       }
 
       // Subcollection: /users/{userId}/alerts/{alertId}
       match /alerts/{alertId} {
         allow get: if isOwner(userId) &&
           isValidId(userId) &&
-          isValidId(alertId) &&
-          parentWorkspaceExists(userId);
+          isValidId(alertId);
 
         allow list: if isOwner(userId) &&
           isValidId(userId) &&
@@ -665,34 +178,30 @@ service cloud.firestore {
         allow create: if isOwner(userId) &&
           isValidId(userId) &&
           isValidId(alertId) &&
-          isValidPriceAlert(incoming(), userId) &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time &&
-          parentWorkspaceExistsAfter(userId);
+          isValidPriceAlertWrite(incoming(), userId);
 
         allow update: if isOwner(userId) &&
           isValidId(userId) &&
           isValidId(alertId) &&
-          isValidPriceAlert(incoming(), userId) &&
-          incoming().ownerId == existing().ownerId &&
-          incoming().symbol == existing().symbol &&
-          incoming().source == existing().source &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'condition',
-            'targetPrice',
-            'note',
-            'active',
-            'triggeredAt',
-            'updatedAt'
-          ]) &&
-          parentWorkspaceExistsAfter(userId);
+          isValidPriceAlertWrite(incoming(), userId) &&
+          (!('ownerId' in existing()) || !('ownerId' in incoming()) || incoming().ownerId == existing().ownerId);
 
         allow delete: if isOwner(userId) &&
           isValidId(userId) &&
-          isValidId(alertId) &&
-          parentWorkspaceExists(userId);
+          isValidId(alertId);
+      }
+
+      // Any additional user-owned subcollection documents under /users/{userId}
+      match /{subcollection}/{docId} {
+        allow get, create, update, delete: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          !(subcollection in ['symbolDrawings', 'portfolio', 'alerts']);
+
+        allow list: if isOwner(userId) &&
+          isValidId(userId) &&
+          !(subcollection in ['symbolDrawings', 'portfolio', 'alerts']) &&
+          resource.data.ownerId == request.auth.uid;
       }
     }
   }

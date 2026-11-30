@@ -835,8 +835,8 @@ export function PortfolioView({
                             onClick={() => onOpenChart(h.symbol)}
                             className="cursor-pointer transition-colors hover:bg-[#1e222d]"
                           >
-                            <td className="px-4 py-3">
-                              <div className="flex items-center gap-2.5">
+                            <td className="px-4 py-[var(--vv-portfolio-table-py)]">
+                              <div className="flex min-w-0 items-center gap-2.5">
                                 <AssetIcon
                                   symbol={h.symbol}
                                   assetType={h.assetType}
@@ -844,11 +844,11 @@ export function PortfolioView({
                                   size={24}
                                 />
                                 <div className="min-w-0">
-                                  <div className="flex items-center gap-2">
-                                    <span className="font-mono text-xs font-semibold text-white">
+                                  <div className="flex min-w-0 items-center gap-2">
+                                    <span className="max-w-[150px] lg:max-w-[190px] truncate font-mono font-semibold leading-tight text-white text-[length:var(--vv-ticker-size)]">
                                       {displayLabel}
                                     </span>
-                                    <span className="text-[11px] text-[#787b86]">{sourceLabel}</span>
+                                    <span className="shrink-0 text-[11px] text-[#787b86]">{sourceLabel}</span>
                                   </div>
                                   {(stockInfo?.name || row.quote?.name || h.notes) && (
                                     <div className="mt-0.5 max-w-[200px] truncate text-[11px] text-[#5d606b]">
@@ -859,7 +859,7 @@ export function PortfolioView({
                               </div>
                             </td>
 
-                            <td className="px-2.5 py-3 text-right font-mono text-white tabular-nums">
+                            <td className="px-2.5 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight text-white tabular-nums text-[length:var(--vv-price-size)]">
                               {val.livePrice !== null ? (
                                 formatCurrencyAmount(val.livePrice, h.currency, pricePrec)
                               ) : (
@@ -867,43 +867,43 @@ export function PortfolioView({
                               )}
                             </td>
 
-                            <td className="px-2 py-3 text-right font-mono text-[11px] tabular-nums">
+                            <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
                               {formatDeltaCell(row.change1h)}
                             </td>
 
-                            <td className="px-2 py-3 text-right font-mono text-[11px] tabular-nums">
+                            <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
                               {formatDeltaCell(row.change24h)}
                             </td>
 
-                            <td className="px-2 py-3 text-right font-mono text-[11px] tabular-nums">
+                            <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
                               {formatDeltaCell(row.change7d)}
                             </td>
 
-                            <td className="px-2 py-3 text-right font-mono text-[11px] tabular-nums">
+                            <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
                               {formatDeltaCell(row.change30d)}
                             </td>
 
-                            <td className="px-3 py-3 text-right font-mono tabular-nums">
-                              <div className="font-semibold text-white">
+                            <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono tabular-nums">
+                              <div className="font-semibold leading-tight text-white text-[length:var(--vv-price-size)]">
                                 {mask(formatCurrencyAmount(row.valueUsd, 'USD', 2))}
                               </div>
-                              <div className="text-[11px] text-[#787b86]">
+                              <div className="mt-0.5 text-[11px] text-[#787b86]">
                                 {mask(formatQuantity(h.quantity))} {displayLabel.split('/')[0]}
                               </div>
                             </td>
 
-                            <td className="px-3 py-3 text-right font-mono text-[#d1d4dc] tabular-nums">
+                            <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight text-[#d1d4dc] tabular-nums text-[length:var(--vv-price-size)]">
                               {formatCurrencyAmount(h.avgBuyPrice, h.currency, pricePrec)}
                             </td>
 
-                            <td className="px-3 py-3 text-right font-mono tabular-nums">
+                            <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono tabular-nums">
                               {val.totalPnlUsd !== null ? (
                                 <div className={pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}>
-                                  <div className="font-semibold">
+                                  <div className="font-semibold leading-tight text-[length:var(--vv-price-size)]">
                                     {mask(formatCurrencyAmount(val.totalPnlUsd, 'USD', 2, true))}
                                   </div>
                                   {val.totalPnlPct !== null && (
-                                    <div className="text-[11px]">
+                                    <div className="mt-0.5 leading-tight text-[length:var(--vv-pct-size)]">
                                       {formatPercent(val.totalPnlPct)}
                                     </div>
                                   )}
@@ -914,7 +914,7 @@ export function PortfolioView({
                             </td>
 
                             <td
-                              className="px-4 py-3 text-right"
+                              className="px-4 py-[var(--vv-portfolio-table-py)] text-right"
                               onClick={(e) => e.stopPropagation()}
                             >
                               <div className="relative inline-flex items-center gap-1">
@@ -1003,22 +1003,22 @@ export function PortfolioView({
                       <div
                         key={h.id}
                         onClick={() => onOpenChart(h.symbol)}
-                        className="rounded border border-[#2a2e39] bg-[#0b0e11] p-3.5"
+                        className="rounded border border-[#2a2e39] bg-[#0b0e11] p-[var(--vv-portfolio-card-p)]"
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2.5">
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
                             <AssetIcon
                               symbol={h.symbol}
                               assetType={h.assetType}
                               logoUrl={dexPairs[h.symbol]?.logoUrl}
                               size={24}
                             />
-                            <div>
-                              <div className="flex items-center gap-2">
-                                <span className="font-mono text-sm font-semibold text-white">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="truncate font-mono font-semibold leading-tight text-white text-[length:var(--vv-ticker-size)]">
                                   {displayLabel}
                                 </span>
-                                <span className="text-[11px] text-[#787b86]">
+                                <span className="shrink-0 text-[11px] text-[#787b86]">
                                   {h.assetType === 'stock'
                                     ? isFuturesSymbol(h.symbol) ||
                                       stockMeta[h.symbol]?.quoteType === 'FUTURE'
@@ -1031,7 +1031,7 @@ export function PortfolioView({
                                       : getSymbolSourceLabel(h.symbol)}
                                 </span>
                               </div>
-                              <div className="font-mono text-[11px] text-[#787b86] tabular-nums">
+                              <div className="mt-0.5 truncate font-mono leading-snug text-[#787b86] tabular-nums text-[length:var(--vv-pct-size)]">
                                 {val.livePrice !== null
                                   ? formatCurrencyAmount(val.livePrice, h.currency, pricePrec)
                                   : '…'}{' '}
@@ -1040,13 +1040,13 @@ export function PortfolioView({
                             </div>
                           </div>
 
-                          <div className="text-right font-mono tabular-nums">
-                            <div className="text-sm font-semibold text-white">
+                          <div className="shrink-0 text-right font-mono tabular-nums">
+                            <div className="font-semibold leading-tight text-white text-[length:var(--vv-price-size)]">
                               {mask(formatCurrencyAmount(row.valueUsd, 'USD', 2))}
                             </div>
                             {val.totalPnlUsd !== null && (
                               <div
-                                className={`text-xs ${pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}`}
+                                className={`mt-0.5 leading-tight text-[length:var(--vv-pct-size)] ${pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}`}
                               >
                                 {mask(formatCurrencyAmount(val.totalPnlUsd, 'USD', 2, true))}
                                 {val.totalPnlPct !== null && ` (${formatPercent(val.totalPnlPct)})`}

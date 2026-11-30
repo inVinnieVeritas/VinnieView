@@ -42,7 +42,7 @@
         },
         "display": {
           "type": "object",
-          "description": "Chart visual display settings (showGrid, candleType, priceScale, showWatermark)."
+          "description": "Chart and typography display settings (showGrid, candleType, priceScale, showWatermark, tickerFontSize: int 12-18, rowDensity: 'compact' | 'comfortable')."
         },
         "pushSubscription": {
           "type": "object",

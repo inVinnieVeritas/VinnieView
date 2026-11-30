@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth, signInWithGoogle, signOutUser } from './firebase';
+import { auth, extractFirestoreErrorCode, signInWithGoogle, signOutUser } from './firebase';
 import {
   addCloudWatchlistSymbol,
   createCloudAlert,
@@ -9,6 +9,7 @@ import {
   loadCloudPortfolio,
   loadCloudPushSubscription,
   loadCloudWorkspace,
+  saveCloudDisplaySettings,
   saveCloudPortfolioHoldings,
   saveCloudPushSubscription,
   saveCloudSymbolDrawings,
@@ -93,6 +94,9 @@ import {
   mergeWorkspaces,
   normalizeWatchlistSymbol,
   reconcileRemoteWatchlist,
+  resolveRowDensity,
+  resolveTickerFontSize,
+  sanitizeDisplay,
   sanitizeWatchlistFlags,
   saveLocalWorkspace,
 } from './utils/storage';
@@ -186,12 +190,19 @@ function VinnieViewApp() {
   const prevQuotePricesRef = useRef<Record<string, number>>({});
   const toastTimerRef = useRef<number | null>(null);
   const metaSaveTimerRef = useRef<number | null>(null);
+  const displaySaveTimerRef = useRef<number | null>(null);
   const inFlightMetaWritesRef = useRef(0);
   const pendingWatchlistAddsRef = useRef<Set<string>>(new Set());
   const pendingWatchlistRemovalsRef = useRef<Set<string>>(new Set());
+  const pendingMetaSyncRef = useRef(false);
+  const pendingDisplaySyncRef = useRef<ChartDisplaySettings | null>(null);
   const portfolioSaveTimerRef = useRef<number | null>(null);
   const userRef = useRef<User | null>(null);
   userRef.current = user;
+  const authReadyRef = useRef(false);
+  authReadyRef.current = authReady;
+  const cloudReadyUidRef = useRef<string | null>(null);
+  cloudReadyUidRef.current = cloudReadyUid;
 
   // Responsive viewport listener (< 768px mobile layout vs >= 768px desktop layout)
   useEffect(() => {
@@ -450,6 +461,8 @@ function VinnieViewApp() {
   // Firebase Auth listener & initial Cloud Sync bootstrap
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      userRef.current = nextUser;
+      authReadyRef.current = true;
       setUser(nextUser);
       setAuthReady(true);
       setAuthError(null);
@@ -459,9 +472,16 @@ function VinnieViewApp() {
           window.clearTimeout(metaSaveTimerRef.current);
           metaSaveTimerRef.current = null;
         }
+        if (displaySaveTimerRef.current !== null) {
+          window.clearTimeout(displaySaveTimerRef.current);
+          displaySaveTimerRef.current = null;
+        }
         inFlightMetaWritesRef.current = 0;
+        pendingMetaSyncRef.current = false;
+        pendingDisplaySyncRef.current = null;
         pendingWatchlistAddsRef.current.clear();
         pendingWatchlistRemovalsRef.current.clear();
+        cloudReadyUidRef.current = null;
         setCloudReadyUid(null);
         setPendingLocalMerge(null);
         setPushSubscription(null);
@@ -474,16 +494,18 @@ function VinnieViewApp() {
       const localAlertsSnapshot = loadLocalAlerts();
       setSaveStatus('saving');
       try {
-        const [cloud, cloudPortfolio, cloudAlerts, cloudPushSub] = await Promise.all([
-          loadCloudWorkspace(nextUser.uid),
-          loadCloudPortfolio(nextUser.uid),
-          loadCloudAlerts(nextUser.uid),
-          loadCloudPushSubscription(nextUser.uid),
-        ]);
-
-        setPushSubscription(cloudPushSub);
+        // Load parent /users/{uid} FIRST so subcollection reads never race against
+        // parentWorkspaceExists(userId) on brand-new or deleted accounts.
+        const cloud = await loadCloudWorkspace(nextUser.uid);
 
         if (cloud.exists) {
+          const [cloudPortfolio, cloudAlerts, cloudPushSub] = await Promise.all([
+            loadCloudPortfolio(nextUser.uid),
+            loadCloudAlerts(nextUser.uid),
+            loadCloudPushSubscription(nextUser.uid),
+          ]);
+
+          setPushSubscription(cloudPushSub);
           setWorkspace(cloud.workspace);
           setDrawingsRevision((r) => r + 1);
 
@@ -531,7 +553,8 @@ function VinnieViewApp() {
             setPendingLocalMerge(null);
           }
         } else {
-          // Brand new cloud account: seed cloud from current local workspace + portfolio + alerts seamlessly
+          // Brand new cloud account: seed parent workspace first, then subcollections seamlessly.
+          setPushSubscription(null);
           await saveFullCloudWorkspace(nextUser.uid, localSnapshot);
           if (localPortfolioSnapshot.length > 0) {
             await saveCloudPortfolioHoldings(nextUser.uid, localPortfolioSnapshot, localSnapshot);
@@ -545,10 +568,40 @@ function VinnieViewApp() {
           setPendingLocalMerge(null);
           setSaveStatus('synced');
         }
+        cloudReadyUidRef.current = nextUser.uid;
         setCloudReadyUid(nextUser.uid);
+
+        // Flush any display or workspace edits made before auth bootstrap completed.
+        const queuedDisplay = pendingDisplaySyncRef.current;
+        const queuedMeta = pendingMetaSyncRef.current;
+        pendingDisplaySyncRef.current = null;
+        pendingMetaSyncRef.current = false;
+        if (queuedMeta) {
+          void saveCloudWorkspaceMeta(nextUser.uid, workspaceRef.current).catch((err) => {
+            console.error(
+              `Failed to flush deferred workspace sync [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${nextUser.uid}):`,
+              err
+            );
+            setSaveStatus('error');
+          });
+        } else if (queuedDisplay) {
+          void saveCloudDisplaySettings(nextUser.uid, queuedDisplay, workspaceRef.current).catch(
+            (err) => {
+              console.error(
+                `Failed to flush deferred display sync [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${nextUser.uid}):`,
+                err
+              );
+              setSaveStatus('error');
+            }
+          );
+        }
       } catch (err) {
-        console.error('Cloud workspace load failed:', err);
+        console.error(
+          `Cloud workspace load failed [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${nextUser.uid}):`,
+          err
+        );
         setSaveStatus('error');
+        cloudReadyUidRef.current = nextUser.uid;
         setCloudReadyUid(nextUser.uid);
       }
     });
@@ -563,8 +616,12 @@ function VinnieViewApp() {
     const unsubscribe = subscribeToWorkspaceMeta(
       user.uid,
       (remoteMeta) => {
-        // Ignore stale Firestore snapshots while a local metadata or watchlist write is debounced or in-flight.
-        if (metaSaveTimerRef.current !== null || inFlightMetaWritesRef.current > 0) {
+        // Ignore stale Firestore snapshots while a local metadata, display, or watchlist write is debounced or in-flight.
+        if (
+          metaSaveTimerRef.current !== null ||
+          displaySaveTimerRef.current !== null ||
+          inFlightMetaWritesRef.current > 0
+        ) {
           return;
         }
 
@@ -739,6 +796,12 @@ function VinnieViewApp() {
       return;
     }
 
+    // Wait for Firebase Auth & initial cloud bootstrap before writing to Firestore.
+    if (!authReadyRef.current || cloudReadyUidRef.current !== currentUser.uid) {
+      pendingMetaSyncRef.current = true;
+      return;
+    }
+
     setSaveStatus('saving');
     if (metaSaveTimerRef.current !== null) {
       window.clearTimeout(metaSaveTimerRef.current);
@@ -746,12 +809,13 @@ function VinnieViewApp() {
     metaSaveTimerRef.current = window.setTimeout(async () => {
       metaSaveTimerRef.current = null;
       const activeUser = userRef.current;
-      if (!activeUser) return;
+      if (!activeUser || cloudReadyUidRef.current !== activeUser.uid) return;
       inFlightMetaWritesRef.current += 1;
       try {
         await saveCloudWorkspaceMeta(activeUser.uid, workspaceRef.current);
         if (
           metaSaveTimerRef.current === null &&
+          displaySaveTimerRef.current === null &&
           inFlightMetaWritesRef.current === 1 &&
           pendingWatchlistAddsRef.current.size === 0 &&
           pendingWatchlistRemovalsRef.current.size === 0
@@ -759,12 +823,65 @@ function VinnieViewApp() {
           setSaveStatus('synced');
         }
       } catch (err) {
-        console.error('Failed to sync workspace metadata:', err);
+        console.error(
+          `Failed to sync workspace metadata [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${activeUser.uid}):`,
+          err
+        );
         setSaveStatus('error');
       } finally {
         inFlightMetaWritesRef.current = Math.max(0, inFlightMetaWritesRef.current - 1);
       }
     }, 400);
+  }, []);
+
+  // Dedicated debounced cloud sync for Display & Typography preferences so font-size
+  // slider updates only write sanitized display fields and never break localStorage on failure.
+  const scheduleCloudDisplaySave = useCallback((nextDisplay: ChartDisplaySettings) => {
+    const currentUser = userRef.current;
+    if (!currentUser) {
+      setSaveStatus('local');
+      return;
+    }
+
+    if (!authReadyRef.current || cloudReadyUidRef.current !== currentUser.uid) {
+      pendingDisplaySyncRef.current = nextDisplay;
+      return;
+    }
+
+    setSaveStatus('saving');
+    if (displaySaveTimerRef.current !== null) {
+      window.clearTimeout(displaySaveTimerRef.current);
+    }
+    displaySaveTimerRef.current = window.setTimeout(async () => {
+      displaySaveTimerRef.current = null;
+      const activeUser = userRef.current;
+      if (!activeUser || cloudReadyUidRef.current !== activeUser.uid) return;
+      inFlightMetaWritesRef.current += 1;
+      try {
+        await saveCloudDisplaySettings(
+          activeUser.uid,
+          workspaceRef.current.display,
+          workspaceRef.current
+        );
+        if (
+          metaSaveTimerRef.current === null &&
+          displaySaveTimerRef.current === null &&
+          inFlightMetaWritesRef.current === 1 &&
+          pendingWatchlistAddsRef.current.size === 0 &&
+          pendingWatchlistRemovalsRef.current.size === 0
+        ) {
+          setSaveStatus('synced');
+        }
+      } catch (err) {
+        console.error(
+          `Failed to sync display preferences [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${activeUser.uid}):`,
+          err
+        );
+        setSaveStatus('error');
+      } finally {
+        inFlightMetaWritesRef.current = Math.max(0, inFlightMetaWritesRef.current - 1);
+      }
+    }, 300);
   }, []);
 
   // Debounced cloud sync for portfolio holdings
@@ -1075,20 +1192,36 @@ function VinnieViewApp() {
 
   const handleDisplayChange = useCallback(
     (display: ChartDisplaySettings) => {
-      updateWorkspaceMeta((prev) => ({ ...prev, display }));
+      const cleanDisplay = sanitizeDisplay(display);
+      const next: WorkspaceState = {
+        ...workspaceRef.current,
+        display: cleanDisplay,
+        updatedAt: Date.now(),
+      };
+      workspaceRef.current = next;
+      saveLocalWorkspace(next);
+      setWorkspace(next);
+      scheduleCloudDisplaySave(cleanDisplay);
     },
-    [updateWorkspaceMeta]
+    [scheduleCloudDisplaySave]
   );
 
   const handleTogglePriceScale = useCallback(() => {
-    updateWorkspaceMeta((prev) => ({
+    const prev = workspaceRef.current;
+    const cleanDisplay = sanitizeDisplay({
+      ...prev.display,
+      priceScale: prev.display.priceScale === 'logarithm' ? 'normal' : 'logarithm',
+    });
+    const next: WorkspaceState = {
       ...prev,
-      display: {
-        ...prev.display,
-        priceScale: prev.display.priceScale === 'logarithm' ? 'normal' : 'logarithm',
-      },
-    }));
-  }, [updateWorkspaceMeta]);
+      display: cleanDisplay,
+      updatedAt: Date.now(),
+    };
+    workspaceRef.current = next;
+    saveLocalWorkspace(next);
+    setWorkspace(next);
+    scheduleCloudDisplaySave(cleanDisplay);
+  }, [scheduleCloudDisplaySave]);
 
   const persistImmediateWatchlistChange = useCallback(
     (next: WorkspaceState, onSuccess?: () => void, label = 'update watchlist') => {
@@ -1622,8 +1755,20 @@ function VinnieViewApp() {
     ? mobileTab === 'portfolio'
     : portfolioOpen;
 
+  const resolvedTickerFontSize = resolveTickerFontSize(workspace.display);
+  const resolvedRowDensity = resolveRowDensity(workspace.display);
+
+  useEffect(() => {
+    document.documentElement.dataset.tickerSize = String(resolvedTickerFontSize);
+    document.documentElement.dataset.rowDensity = resolvedRowDensity;
+  }, [resolvedTickerFontSize, resolvedRowDensity]);
+
   return (
-    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#131722] text-[#d1d4dc]">
+    <div
+      data-ticker-size={resolvedTickerFontSize}
+      data-row-density={resolvedRowDensity}
+      className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#131722] text-[#d1d4dc]"
+    >
       <TopBar
         activeSymbol={workspace.activeSymbol}
         activePairLogoUrl={activePair?.logoUrl}

@@ -14,7 +14,13 @@ import {
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
+  auth,
+  db,
+  extractFirestoreErrorCode,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
 import type {
   ChartDisplaySettings,
   IndicatorSettings,
@@ -46,8 +52,13 @@ import {
   sanitizeWatchlist,
   sanitizeWatchlistFlags,
   sanitizeWorkspace,
+  stripUndefinedDeep,
   symbolToDocKey,
 } from '../utils/storage';
+
+function isAuthenticatedOwner(uid: string): boolean {
+  return Boolean(uid && auth.currentUser && auth.currentUser.uid === uid);
+}
 
 export interface CloudWorkspaceLoadResult {
   exists: boolean;
@@ -68,7 +79,7 @@ export interface RemoteWorkspaceMeta {
 
 function buildWorkspaceCreatePayload(uid: string, workspace: WorkspaceState) {
   const clean = sanitizeWorkspace(workspace);
-  return {
+  return stripUndefinedDeep({
     ownerId: uid,
     activeSymbol: clean.activeSymbol,
     activeInterval: clean.activeInterval,
@@ -82,12 +93,12 @@ function buildWorkspaceCreatePayload(uid: string, workspace: WorkspaceState) {
     display: clean.display,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-  };
+  });
 }
 
 function buildWorkspaceUpdatePayload(workspace: WorkspaceState) {
   const clean = sanitizeWorkspace(workspace);
-  return {
+  return stripUndefinedDeep({
     activeSymbol: clean.activeSymbol,
     activeInterval: clean.activeInterval,
     watchlist: clean.watchlist,
@@ -99,7 +110,7 @@ function buildWorkspaceUpdatePayload(workspace: WorkspaceState) {
     indicators: clean.indicators,
     display: clean.display,
     updatedAt: serverTimestamp(),
-  };
+  });
 }
 
 function cleanDrawingsForFirestore(drawings: SerializedDrawing[]): SerializedDrawing[] {
@@ -131,12 +142,6 @@ function enqueueUserWorkspaceWrite<T>(uid: string, task: () => Promise<T>): Prom
   );
   userWorkspaceWriteQueues.set(uid, tail);
   return run;
-}
-
-function isFirestoreNotFoundError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const code = (error as { code?: unknown }).code;
-  return code === 'not-found';
 }
 
 export async function loadCloudWorkspace(uid: string): Promise<CloudWorkspaceLoadResult> {
@@ -303,54 +308,29 @@ async function upsertUserWorkspaceFields(
   fields: Record<string, unknown>,
   workspaceFallback: WorkspaceState
 ): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) {
+    console.warn(
+      `[cloudSync] Skipping workspace write for users/${uid}: Firebase Auth is not ready or UID mismatch.`
+    );
+    return;
+  }
+
   const userDocPath = `users/${uid}`;
-  const userRef = doc(db, 'users', uid);
+  const userDocRef = doc(db, 'users', uid);
 
-  if (knownUserDocs.has(uid)) {
-    try {
-      await setDoc(userRef, fields, { merge: true });
-      return;
-    } catch (error) {
-      // If the document was externally deleted, fall through to create it with full required fields.
-      try {
-        const checkSnap = await getDoc(userRef);
-        if (!checkSnap.exists()) {
-          knownUserDocs.delete(uid);
-          await setDoc(userRef, buildWorkspaceCreatePayload(uid, workspaceFallback));
-          knownUserDocs.add(uid);
-          return;
-        }
-      } catch {
-        // Report the original write error below
-      }
-      if (isFirestoreNotFoundError(error)) {
-        knownUserDocs.delete(uid);
-      }
-      handleFirestoreError(error, OperationType.UPDATE, userDocPath);
-    }
-  }
+  // Strip undefined recursively and always include ownerId so both initial creation
+  // and subsequent updates succeed atomically via setDoc(..., { merge: true }).
+  const sanitizedFields = stripUndefinedDeep({
+    ...(knownUserDocs.has(uid) ? {} : buildWorkspaceCreatePayload(uid, workspaceFallback)),
+    ownerId: uid,
+    ...fields,
+  });
 
-  let existingSnap;
   try {
-    existingSnap = await getDoc(userRef);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, userDocPath);
-  }
-
-  if (existingSnap.exists()) {
+    await setDoc(userDocRef, sanitizedFields, { merge: true });
     knownUserDocs.add(uid);
-    try {
-      await setDoc(userRef, fields, { merge: true });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, userDocPath);
-    }
-  } else {
-    try {
-      await setDoc(userRef, buildWorkspaceCreatePayload(uid, workspaceFallback));
-      knownUserDocs.add(uid);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, userDocPath);
-    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, userDocPath);
   }
 }
 
@@ -358,14 +338,42 @@ export async function saveCloudWorkspaceMeta(
   uid: string,
   workspace: WorkspaceState
 ): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
   return enqueueUserWorkspaceWrite(uid, async () => {
     await upsertUserWorkspaceFields(uid, buildWorkspaceUpdatePayload(workspace), workspace);
   });
 }
 
 /**
+ * Persists only the sanitized ChartDisplaySettings (including Display & Typography
+ * tickerFontSize and rowDensity) to /users/{uid}, stripping any undefined fields.
+ */
+export async function saveCloudDisplaySettings(
+  uid: string,
+  display: ChartDisplaySettings,
+  workspaceFallback: WorkspaceState
+): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
+  const cleanDisplay = stripUndefinedDeep(sanitizeDisplay(display));
+  const fallbackWithDisplay: WorkspaceState = {
+    ...workspaceFallback,
+    display: cleanDisplay,
+  };
+  return enqueueUserWorkspaceWrite(uid, async () => {
+    await upsertUserWorkspaceFields(
+      uid,
+      stripUndefinedDeep({
+        display: cleanDisplay,
+        updatedAt: serverTimestamp(),
+      }),
+      fallbackWithDisplay
+    );
+  });
+}
+
+/**
  * Atomically appends a normalized symbol to the user's Firestore watchlist using
- * setDoc(..., { merge: true }) + arrayUnion so concurrent device edits or pending
+ * updateDoc / setDoc + arrayUnion so concurrent device edits or pending
  * metadata saves cannot drop the newly added ticker.
  */
 export async function addCloudWatchlistSymbol(
@@ -373,6 +381,7 @@ export async function addCloudWatchlistSymbol(
   symbol: string,
   workspaceFallback: WorkspaceState
 ): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
   const normalized = normalizeWatchlistSymbol(symbol);
   if (!normalized) {
     console.error('[cloudSync] Refusing to persist invalid watchlist symbol:', symbol);
@@ -382,10 +391,10 @@ export async function addCloudWatchlistSymbol(
   return enqueueUserWorkspaceWrite(uid, async () => {
     await upsertUserWorkspaceFields(
       uid,
-      {
+      stripUndefinedDeep({
         watchlist: arrayUnion(normalized),
         updatedAt: serverTimestamp(),
-      },
+      }),
       workspaceFallback
     );
   });
@@ -393,21 +402,22 @@ export async function addCloudWatchlistSymbol(
 
 /**
  * Immediately persists Watchlist removals, reordering, or flag changes via
- * serialized setDoc(..., { merge: true }).
+ * serialized top-level field update.
  */
 export async function saveCloudWatchlistUpdate(
   uid: string,
   workspace: WorkspaceState
 ): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
   const clean = sanitizeWorkspace(workspace);
   return enqueueUserWorkspaceWrite(uid, async () => {
     await upsertUserWorkspaceFields(
       uid,
-      {
+      stripUndefinedDeep({
         watchlist: clean.watchlist,
         watchlistFlags: clean.watchlistFlags ?? {},
         updatedAt: serverTimestamp(),
-      },
+      }),
       clean
     );
   });
@@ -419,6 +429,7 @@ export async function saveCloudSymbolDrawings(
   drawings: SerializedDrawing[],
   workspaceFallback: WorkspaceState
 ): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
   const normalizedSymbol = migrateLegacySymbol(symbol);
   if (!normalizedSymbol) return;
   const key = symbolToDocKey(normalizedSymbol);
@@ -427,7 +438,7 @@ export async function saveCloudSymbolDrawings(
   const userRef = doc(db, 'users', uid);
   const drawingPath = `users/${uid}/symbolDrawings/${key}`;
   const drawingRef = doc(db, 'users', uid, 'symbolDrawings', key);
-  const cleaned = cleanDrawingsForFirestore(drawings);
+  const cleaned = stripUndefinedDeep(cleanDrawingsForFirestore(drawings));
 
   let userSnap;
   try {
@@ -441,16 +452,20 @@ export async function saveCloudSymbolDrawings(
     const batch = writeBatch(db);
     batch.set(userRef, buildWorkspaceCreatePayload(uid, workspaceFallback));
     if (cleaned.length > 0) {
-      batch.set(drawingRef, {
-        ownerId: uid,
-        symbol: normalizedSymbol,
-        drawings: cleaned,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      batch.set(
+        drawingRef,
+        stripUndefinedDeep({
+          ownerId: uid,
+          symbol: normalizedSymbol,
+          drawings: cleaned,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
     }
     try {
       await batch.commit();
+      knownUserDocs.add(uid);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, drawingPath);
     }
@@ -477,22 +492,28 @@ export async function saveCloudSymbolDrawings(
 
   if (existingDrawingSnap.exists()) {
     try {
-      await updateDoc(drawingRef, {
-        drawings: cleaned,
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(
+        drawingRef,
+        stripUndefinedDeep({
+          drawings: cleaned,
+          updatedAt: serverTimestamp(),
+        })
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, drawingPath);
     }
   } else {
     try {
-      await setDoc(drawingRef, {
-        ownerId: uid,
-        symbol: normalizedSymbol,
-        drawings: cleaned,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(
+        drawingRef,
+        stripUndefinedDeep({
+          ownerId: uid,
+          symbol: normalizedSymbol,
+          drawings: cleaned,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, drawingPath);
     }
@@ -607,10 +628,11 @@ export async function saveCloudPortfolioHoldings(
   holdings: PortfolioHolding[],
   workspaceFallback: WorkspaceState
 ): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
   const userRef = doc(db, 'users', uid);
   const portfolioPath = `users/${uid}/portfolio/holdings`;
   const portfolioRef = doc(db, 'users', uid, 'portfolio', 'holdings');
-  const cleaned = sanitizeHoldingsList(holdings);
+  const cleaned = stripUndefinedDeep(sanitizeHoldingsList(holdings));
 
   let userSnap;
   try {
@@ -623,14 +645,18 @@ export async function saveCloudPortfolioHoldings(
     // Atomically create parent workspace + portfolio holdings doc (satisfies parentWorkspaceExistsAfter Master Gate)
     const batch = writeBatch(db);
     batch.set(userRef, buildWorkspaceCreatePayload(uid, workspaceFallback));
-    batch.set(portfolioRef, {
-      ownerId: uid,
-      holdings: cleaned,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    batch.set(
+      portfolioRef,
+      stripUndefinedDeep({
+        ownerId: uid,
+        holdings: cleaned,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
     try {
       await batch.commit();
+      knownUserDocs.add(uid);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, portfolioPath);
     }
@@ -646,21 +672,27 @@ export async function saveCloudPortfolioHoldings(
 
   if (existingSnap.exists()) {
     try {
-      await updateDoc(portfolioRef, {
-        holdings: cleaned,
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(
+        portfolioRef,
+        stripUndefinedDeep({
+          holdings: cleaned,
+          updatedAt: serverTimestamp(),
+        })
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, portfolioPath);
     }
   } else {
     try {
-      await setDoc(portfolioRef, {
-        ownerId: uid,
-        holdings: cleaned,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(
+        portfolioRef,
+        stripUndefinedDeep({
+          ownerId: uid,
+          holdings: cleaned,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, portfolioPath);
     }
@@ -776,6 +808,7 @@ export async function createCloudAlert(
   alert: PriceAlert,
   workspaceFallback: WorkspaceState
 ): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
   const clean = sanitizePriceAlert(alert);
   if (!clean) return;
 
@@ -783,7 +816,7 @@ export async function createCloudAlert(
   const alertPath = `users/${uid}/alerts/${clean.id}`;
   const alertRef = doc(db, 'users', uid, 'alerts', clean.id);
 
-  const payload = {
+  const payload = stripUndefinedDeep({
     ownerId: uid,
     symbol: clean.symbol,
     source: resolveAlertSource(clean.symbol),
@@ -794,7 +827,7 @@ export async function createCloudAlert(
     triggeredAt: clean.triggeredAt,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-  };
+  });
 
   let userSnap;
   try {
@@ -809,6 +842,7 @@ export async function createCloudAlert(
     batch.set(alertRef, payload);
     try {
       await batch.commit();
+      knownUserDocs.add(uid);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, alertPath);
     }
@@ -823,6 +857,7 @@ export async function createCloudAlert(
 }
 
 export async function updateCloudAlert(uid: string, alert: PriceAlert): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
   const clean = sanitizePriceAlert(alert);
   if (!clean) return;
 
@@ -830,20 +865,24 @@ export async function updateCloudAlert(uid: string, alert: PriceAlert): Promise<
   const alertRef = doc(db, 'users', uid, 'alerts', clean.id);
 
   try {
-    await updateDoc(alertRef, {
-      condition: clean.condition,
-      targetPrice: clean.targetPrice,
-      note: clean.note ?? '',
-      active: clean.active,
-      triggeredAt: clean.triggeredAt,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(
+      alertRef,
+      stripUndefinedDeep({
+        condition: clean.condition,
+        targetPrice: clean.targetPrice,
+        note: clean.note ?? '',
+        active: clean.active,
+        triggeredAt: clean.triggeredAt,
+        updatedAt: serverTimestamp(),
+      })
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, alertPath);
   }
 }
 
 export async function deleteCloudAlert(uid: string, alertId: string): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
   const alertPath = `users/${uid}/alerts/${alertId}`;
   const alertRef = doc(db, 'users', uid, 'alerts', alertId);
   try {
@@ -856,12 +895,15 @@ export async function deleteCloudAlert(uid: string, alertId: string): Promise<vo
 export async function loadCloudPushSubscription(
   uid: string
 ): Promise<PushSubscriptionRecord | null> {
+  const userDocPath = `users/${uid}`;
   const userRef = doc(db, 'users', uid);
   try {
     const snap = await getDoc(userRef);
     if (!snap.exists()) return null;
     return parsePushSubscriptionRecord(snap.data().pushSubscription);
-  } catch {
+  } catch (error) {
+    const code = extractFirestoreErrorCode(error) ?? 'unknown';
+    console.error(`[cloudSync] Failed to load push subscription [${code}] (${userDocPath}):`, error);
     return null;
   }
 }
@@ -871,14 +913,15 @@ export async function saveCloudPushSubscription(
   subscription: PushSubscriptionRecord | null,
   workspaceFallback: WorkspaceState
 ): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
   const cleanSub = subscription ? parsePushSubscriptionRecord(subscription) : null;
   return enqueueUserWorkspaceWrite(uid, async () => {
     await upsertUserWorkspaceFields(
       uid,
-      {
+      stripUndefinedDeep({
         pushSubscription: cleanSub,
         updatedAt: serverTimestamp(),
-      },
+      }),
       workspaceFallback
     );
   });

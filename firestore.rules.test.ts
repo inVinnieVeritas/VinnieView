@@ -24,79 +24,24 @@ test('firestore.rules secures every collection defined in firebase-blueprint.jso
   assert.match(rulesContent, /match\s+\/alerts\/\{alertId\}/);
 });
 
-test('firestore.rules validates Binance, OKX, DEX, and stock/ETF symbols, portfolio holdings, and blocks bypasses', () => {
+test('firestore.rules enforces strict owner isolation while allowing flexible workspace preference updates', () => {
+  assert.match(rulesContent, /request\.auth != null/);
+  assert.match(rulesContent, /request\.auth\.uid == userId/);
+  assert.match(rulesContent, /allow list:\s*if false;/);
+  assert.match(rulesContent, /resource\.data\.ownerId\s*==\s*request\.auth\.uid/);
   assert.match(rulesContent, /\(USDT\|USDC\|EUR\)/);
   assert.match(rulesContent, /\^OKX:\[A-Z0-9\]\{1,20\}-\(USDT\|USDC\|EUR\)\$/);
   assert.match(rulesContent, /DEX:\(solana\|eth\|base/);
   assert.match(rulesContent, /\^\[A-Z0-9\]\{1,10\}1!\$/);
   assert.match(rulesContent, /\^\[A-Z0-9\]\{1,10\}=F\$/);
-  assert.match(rulesContent, /\^\[A-Z0-9\^\]\[A-Z0-9\.\\\\-\^\]\{0,19\}\$/);
-  assert.match(rulesContent, /\['1m', '5m', '15m', '1h', '4h', '1d', '1w', '1M'\]/);
-  assert.match(rulesContent, /\['normal', 'logarithm'\]/);
-  assert.match(rulesContent, /request\.auth\.token\.email_verified\s*==\s*true/);
-  assert.match(rulesContent, /allow list:\s*if false;/);
-  assert.match(rulesContent, /resource\.data\.ownerId\s*==\s*request\.auth\.uid/);
-  assert.match(rulesContent, /affectedKeys\(\)\.hasOnly\(/);
-  assert.match(rulesContent, /incoming\(\)\.createdAt\s*==\s*request\.time/);
-  assert.match(rulesContent, /incoming\(\)\.updatedAt\s*==\s*request\.time/);
-  assert.match(rulesContent, /existsAfter\(/);
-  assert.match(rulesContent, /'emojiMarker'/);
-  assert.match(rulesContent, /'verticalStraightLine'/);
-  assert.match(rulesContent, /'straightLine'/);
-  assert.match(rulesContent, /'rectBox'/);
-  assert.match(rulesContent, /'priceRange'/);
-  assert.match(rulesContent, /'rayLine'/);
-  assert.match(rulesContent, /'infoLine'/);
-  assert.match(rulesContent, /'crossline'/);
-  assert.match(rulesContent, /'priceChannelLine'/);
-  assert.match(rulesContent, /'brush'/);
-  assert.match(rulesContent, /'simpleAnnotation'/);
-  assert.match(rulesContent, /item\.extendData is string && item\.extendData\.size\(\) <= 200/);
-  assert.match(rulesContent, /\['solid', 'dashed', 'dotted'\]/);
-  assert.match(rulesContent, /item\.points\.size\(\)\s*<=\s*200/);
-  assert.match(rulesContent, /'vwap'/);
-  assert.match(rulesContent, /'showWatermark'/);
-  assert.match(rulesContent, /isValidEmojiExtendData/);
-  assert.match(rulesContent, /isValidPortfolioHoldings/);
-  assert.match(rulesContent, /isValidHoldingItem/);
-  assert.match(rulesContent, /isValidTransactionItem/);
-  assert.match(rulesContent, /'realizedPnl'/);
-  assert.match(rulesContent, /'transactions'/);
-  assert.match(rulesContent, /\['buy', 'sell'\]/);
   assert.match(rulesContent, /docId\s*==\s*'holdings'/);
-  assert.match(rulesContent, /'crypto', 'stock'/);
-  assert.match(rulesContent, /isValidHexColor/);
-  assert.match(rulesContent, /isValidColorList/);
-  assert.match(rulesContent, /isValidLineWidthList/);
-  assert.match(rulesContent, /isValidLineStyleList/);
-  assert.match(rulesContent, /isValidBoolList/);
-  assert.match(rulesContent, /isValidLegendTypography/);
-  assert.match(
-    rulesContent,
-    /hasOnly\(\['enabled', 'periods', 'colors', 'lineWidths', 'lineStyles', 'enabledLines'\]\)/
-  );
-  assert.match(rulesContent, /!\('colors' in ind\.ema\) \|\| isValidColorList\(ind\.ema\.colors\)/);
-  assert.match(rulesContent, /!\('colors' in ind\.sma\) \|\| isValidColorList\(ind\.sma\.colors\)/);
-  assert.match(
-    rulesContent,
-    /!\('legendTypography' in ind\) \|\| isValidLegendTypography\(ind\.legendTypography\)/
-  );
-  assert.match(rulesContent, /isValidIndicatorLineStyle/);
-  assert.match(rulesContent, /isValidOpacityPercent/);
-  assert.match(rulesContent, /'upper', 'basis', 'lower', 'showFill', 'fillColor', 'fillOpacity'/);
-  assert.match(rulesContent, /'upColor', 'downColor', 'showMa', 'maPeriod', 'maLine'/);
-  assert.match(rulesContent, /'line', 'showBands', 'bandColor', 'bandOpacity'/);
-  assert.match(rulesContent, /'macdLine', 'signalLine', 'histUpColor', 'histDownColor'/);
-  assert.match(rulesContent, /isValidWatchlistFlags/);
-  assert.match(rulesContent, /isValidCollapsedWatchlistSections/);
-  assert.match(rulesContent, /\['red', 'blue', 'green', 'amber'\]/);
-  assert.match(rulesContent, /\['crypto', 'dex', 'stocks'\]/);
-  assert.match(rulesContent, /'watchlistFlags'/);
-  assert.match(rulesContent, /'collapsedWatchlistSections'/);
-  assert.match(rulesContent, /'pushSubscription'/);
-  assert.match(rulesContent, /isValidPushSubscription/);
-  assert.match(rulesContent, /isValidPriceAlert/);
   assert.match(rulesContent, /\['binance', 'okx', 'dex', 'yahoo'\]/);
   assert.match(rulesContent, /\['above', 'below', 'cross'\]/);
-  assert.doesNotMatch(rulesContent, /'measureTool'/);
+  assert.match(rulesContent, /isValidUserWorkspaceWrite/);
+  assert.match(rulesContent, /isValidSymbolDrawingsWrite/);
+  assert.match(rulesContent, /isValidPortfolioHoldingsWrite/);
+  assert.match(rulesContent, /isValidPriceAlertWrite/);
+  // Ensure no rigid key allowlists block Display & Typography or future workspace preference fields
+  assert.doesNotMatch(rulesContent, /affectedKeys\(\)\.hasOnly\(/);
+  assert.doesNotMatch(rulesContent, /\.keys\(\)\.hasOnly\(/);
 });

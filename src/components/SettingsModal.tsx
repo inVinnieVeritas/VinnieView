@@ -1,13 +1,24 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Cloud, Download, LogOut, Merge, Upload, X } from 'lucide-react';
+import { Cloud, Download, LogOut, Merge, RotateCcw, Upload, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
   CandleStyleType,
   ChartDisplaySettings,
+  DisplayRowDensity,
   PortfolioHolding,
   WorkspaceState,
 } from '../types/trading';
-import { buildWorkspaceBackup, validateWorkspaceBackup } from '../utils/storage';
+import {
+  buildWorkspaceBackup,
+  DEFAULT_ROW_DENSITY,
+  DEFAULT_TICKER_FONT_SIZE,
+  MAX_TICKER_FONT_SIZE,
+  MIN_TICKER_FONT_SIZE,
+  resolveRowDensity,
+  resolveTickerFontSize,
+  TICKER_FONT_SIZE_PRESETS,
+  validateWorkspaceBackup,
+} from '../utils/storage';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsModalProps {
@@ -113,18 +124,23 @@ export function SettingsModal({
     }
   };
 
+  const tickerFontSize = resolveTickerFontSize(workspace.display);
+  const rowDensity = resolveRowDensity(workspace.display);
+  const isTypographyModified =
+    tickerFontSize !== DEFAULT_TICKER_FONT_SIZE || rowDensity !== DEFAULT_ROW_DENSITY;
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Workspace Settings"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 pt-14 px-3 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 pt-8 sm:pt-12 px-3 pb-6 backdrop-blur-[1px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-md rounded border border-[#2a2e39] bg-[#131722] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[#2a2e39] px-4 py-3">
+      <div className="flex max-h-[86vh] w-full max-w-md flex-col overflow-hidden rounded border border-[#2a2e39] bg-[#131722] shadow-2xl">
+        <div className="flex shrink-0 items-center justify-between border-b border-[#2a2e39] px-4 py-3">
           <h2 className="text-sm font-semibold text-white">Settings</h2>
           <button
             type="button"
@@ -136,7 +152,7 @@ export function SettingsModal({
           </button>
         </div>
 
-        <div className="divide-y divide-[#1e222d] px-4 py-2">
+        <div className="min-h-0 flex-1 divide-y divide-[#1e222d] overflow-y-auto px-4 py-2">
           {/* Cloud Sync Section */}
           <section className="py-3">
             <h3 className="text-xs font-semibold text-white">Cloud Sync (Firebase)</h3>
@@ -316,6 +332,173 @@ export function SettingsModal({
                     }`}
                   />
                 </button>
+              </div>
+            </div>
+          </section>
+
+          {/* Display & Typography */}
+          <section className="py-3" data-testid="display-typography-section">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-white">Display &amp; Typography</h3>
+              <button
+                type="button"
+                data-testid="reset-display-settings-btn"
+                onClick={() =>
+                  onUpdateDisplay({
+                    ...workspace.display,
+                    tickerFontSize: DEFAULT_TICKER_FONT_SIZE,
+                    rowDensity: DEFAULT_ROW_DENSITY,
+                  })
+                }
+                disabled={!isTypographyModified}
+                className="inline-flex items-center gap-1 rounded border border-[#2a2e39] px-2 py-0.5 text-[11px] font-medium text-[#868993] transition-colors hover:border-[#3b4150] hover:text-white disabled:cursor-default disabled:opacity-45"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>Reset Display Settings</span>
+              </button>
+            </div>
+
+            <div className="mt-2.5 space-y-3">
+              {/* Ticker & Price Font Size Presets + Fine-Tune Slider */}
+              <div>
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="ticker-font-size-slider"
+                    className="text-xs text-[#868993]"
+                  >
+                    Ticker &amp; Price Font Size
+                  </label>
+                  <span
+                    data-testid="ticker-font-size-value"
+                    className="font-mono text-xs font-semibold text-[#5b8cff] tabular-nums"
+                  >
+                    {tickerFontSize}px
+                  </span>
+                </div>
+
+                <div
+                  role="group"
+                  aria-label="Ticker and price font size presets"
+                  className="mt-2 grid grid-cols-4 gap-1 rounded border border-[#2a2e39] bg-[#0b0e11] p-0.5"
+                >
+                  {TICKER_FONT_SIZE_PRESETS.map((preset) => {
+                    const active = tickerFontSize === preset.size;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`ticker-size-preset-${preset.id}`}
+                        aria-pressed={active}
+                        onClick={() =>
+                          onUpdateDisplay({
+                            ...workspace.display,
+                            tickerFontSize: preset.size,
+                          })
+                        }
+                        className={`flex flex-col items-center justify-center rounded px-1.5 py-1 text-center transition-colors ${
+                          active
+                            ? 'bg-[#2962ff]/25 text-[#5b8cff]'
+                            : 'text-[#868993] hover:text-white'
+                        }`}
+                      >
+                        <span className="text-[11px] font-medium leading-tight">
+                          {preset.label}
+                        </span>
+                        <span className="font-mono text-[10px] leading-tight opacity-75 tabular-nums">
+                          {preset.size}px
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-2.5">
+                  <input
+                    id="ticker-font-size-slider"
+                    data-testid="ticker-font-size-slider"
+                    type="range"
+                    min={MIN_TICKER_FONT_SIZE}
+                    max={MAX_TICKER_FONT_SIZE}
+                    step={1}
+                    value={tickerFontSize}
+                    onChange={(e) =>
+                      onUpdateDisplay({
+                        ...workspace.display,
+                        tickerFontSize: Number(e.target.value),
+                      })
+                    }
+                    className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-[#2a2e39] accent-[#2962ff]"
+                  />
+                  <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[#5d606b] tabular-nums">
+                    <span>{MIN_TICKER_FONT_SIZE}px</span>
+                    <span>15px</span>
+                    <span>{MAX_TICKER_FONT_SIZE}px</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Row Density / Padding Toggle */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs text-[#868993]">Row Density / Padding</div>
+                  <div className="text-[10px] text-[#5d606b]">
+                    Extra breathing room for larger fonts
+                  </div>
+                </div>
+                <div
+                  role="group"
+                  aria-label="Row density"
+                  className="flex shrink-0 items-center gap-1 rounded border border-[#2a2e39] bg-[#0b0e11] p-0.5"
+                >
+                  {(
+                    [
+                      { id: 'compact', label: 'Compact' },
+                      { id: 'comfortable', label: 'Comfortable' },
+                    ] as Array<{ id: DisplayRowDensity; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`row-density-${opt.id}`}
+                      aria-pressed={rowDensity === opt.id}
+                      onClick={() =>
+                        onUpdateDisplay({
+                          ...workspace.display,
+                          rowDensity: opt.id,
+                        })
+                      }
+                      className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                        rowDensity === opt.id
+                          ? 'bg-[#2962ff]/25 text-[#5b8cff]'
+                          : 'text-[#868993] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Live Typography & Density Preview */}
+              <div className="overflow-hidden rounded border border-[#2a2e39] bg-[#0b0e11]">
+                <div className="flex items-center justify-between gap-2 px-3 py-[var(--vv-watchlist-row-py)]">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-mono font-semibold leading-tight text-white text-[length:var(--vv-ticker-size)]">
+                      BTCUSDT
+                    </div>
+                    <div className="truncate font-mono text-[9px] text-[#787b86]">
+                      Binance Spot · Live Preview
+                    </div>
+                  </div>
+                  <div className="shrink-0 text-right font-mono tabular-nums">
+                    <div className="font-medium leading-tight text-white text-[length:var(--vv-price-size)]">
+                      92,450.00
+                    </div>
+                    <div className="leading-tight text-[#089981] text-[length:var(--vv-pct-size)]">
+                      +2.45%
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </section>

@@ -102,7 +102,7 @@ export function TopBar({
   const stockCurrencyPrefix = isStock ? getCurrencySymbol(liveQuote?.currency) : '';
 
   return (
-    <header className="z-40 flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[#2a2e39] bg-[#131722] px-2.5 select-none">
+    <header className="z-40 flex min-h-10 shrink-0 items-center justify-between gap-2 border-b border-[#2a2e39] bg-[#131722] px-2.5 py-1 select-none">
       {/* Left: Brand, Symbol Search & Timeframes */}
       <div className="flex min-w-0 items-center gap-1.5">
         <button
@@ -127,7 +127,7 @@ export function TopBar({
           data-testid="symbol-search-btn"
           onClick={onOpenSymbolSearch}
           aria-label={`Search symbol, currently ${displaySymbol}`}
-          className="flex h-7 items-center gap-1.5 rounded px-2 text-xs font-semibold text-white hover:bg-[#1e222d] transition-colors whitespace-nowrap shrink-0"
+          className="flex min-h-7 min-w-0 max-w-[165px] sm:max-w-[230px] items-center gap-1.5 rounded px-2 py-0.5 font-semibold text-white hover:bg-[#1e222d] transition-colors whitespace-nowrap shrink-0"
         >
           <AssetIcon
             symbol={activeSymbol}
@@ -135,21 +135,23 @@ export function TopBar({
             logoUrl={activePairLogoUrl}
             size={18}
           />
-          <span className="font-mono tracking-tight">{displaySymbol}</span>
-          <Search className="h-3 w-3 text-[#787b86]" />
+          <span className="truncate font-mono leading-none tracking-tight text-[length:var(--vv-header-ticker-size)]">
+            {displaySymbol}
+          </span>
+          <Search className="h-3 w-3 shrink-0 text-[#787b86]" />
           {chainBadge && (
-            <span className="font-mono text-[10px] font-medium text-[#5b8cff]">
+            <span className="shrink-0 font-mono text-[10px] font-medium text-[#5b8cff]">
               {chainBadge}
             </span>
           )}
           {isOkx && (
-            <span className="font-mono text-[10px] font-medium text-[#f59e0b]">
+            <span className="shrink-0 font-mono text-[10px] font-medium text-[#f59e0b]">
               OKX
             </span>
           )}
           {isStock && (
             <span
-              className={`font-mono text-[10px] font-medium ${
+              className={`shrink-0 font-mono text-[10px] font-medium ${
                 isFuturesSymbol(activeSymbol) ? 'text-[#f59e0b]' : 'text-[#868993]'
               }`}
             >
@@ -159,12 +161,16 @@ export function TopBar({
         </button>
 
         {liveQuote && (
-          <div className="hidden items-center gap-2 px-1 font-mono text-xs tabular-nums sm:flex whitespace-nowrap shrink-0">
-            <span className="font-medium text-white">
+          <div className="hidden items-baseline gap-2 px-1 font-mono tabular-nums sm:flex whitespace-nowrap shrink-0">
+            <span className="font-medium leading-none text-white text-[length:var(--vv-header-quote-size)]">
               {stockCurrencyPrefix}
               {formatPrice(liveQuote.price, pricePrecision)}
             </span>
-            <span className={isUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+            <span
+              className={`leading-none text-[length:var(--vv-pct-size)] ${
+                isUp ? 'text-[#089981]' : 'text-[#f23645]'
+              }`}
+            >
               {formatPercent(liveQuote.changePct)}
             </span>
           </div>

@@ -280,11 +280,15 @@ export type CandleStyleType = 'candle_solid' | 'candle_stroke' | 'area';
 
 export type PriceScaleMode = 'normal' | 'logarithm';
 
+export type DisplayRowDensity = 'compact' | 'comfortable';
+
 export interface ChartDisplaySettings {
   showGrid: boolean;
   candleType: CandleStyleType;
   priceScale: PriceScaleMode;
   showWatermark: boolean;
+  tickerFontSize?: number;
+  rowDensity?: DisplayRowDensity;
 }
 
 export type WatchlistFlagColor = 'red' | 'blue' | 'green' | 'amber';

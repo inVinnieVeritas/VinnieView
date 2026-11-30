@@ -46,3 +46,87 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+/* Display & Typography scale tokens (driven by data-ticker-size & data-row-density) */
+:root {
+  --vv-ticker-size: 13px;
+  --vv-price-size: 13px;
+  --vv-pct-size: 11px;
+  --vv-header-ticker-size: 13px;
+  --vv-header-quote-size: 13px;
+  --vv-watchlist-row-py: 0.375rem;
+  --vv-portfolio-sidebar-py: 0.5rem;
+  --vv-portfolio-table-py: 0.75rem;
+  --vv-portfolio-card-p: 0.875rem;
+}
+
+[data-ticker-size="12"] {
+  --vv-ticker-size: 12px;
+  --vv-price-size: 12px;
+  --vv-pct-size: 11px;
+  --vv-header-ticker-size: 12px;
+  --vv-header-quote-size: 12px;
+}
+
+[data-ticker-size="13"] {
+  --vv-ticker-size: 13px;
+  --vv-price-size: 13px;
+  --vv-pct-size: 11px;
+  --vv-header-ticker-size: 13px;
+  --vv-header-quote-size: 13px;
+}
+
+[data-ticker-size="14"] {
+  --vv-ticker-size: 14px;
+  --vv-price-size: 14px;
+  --vv-pct-size: 12px;
+  --vv-header-ticker-size: 14px;
+  --vv-header-quote-size: 14px;
+}
+
+[data-ticker-size="15"] {
+  --vv-ticker-size: 15px;
+  --vv-price-size: 15px;
+  --vv-pct-size: 13px;
+  --vv-header-ticker-size: 15px;
+  --vv-header-quote-size: 15px;
+}
+
+[data-ticker-size="16"] {
+  --vv-ticker-size: 16px;
+  --vv-price-size: 16px;
+  --vv-pct-size: 13px;
+  --vv-header-ticker-size: 16px;
+  --vv-header-quote-size: 16px;
+}
+
+[data-ticker-size="17"] {
+  --vv-ticker-size: 17px;
+  --vv-price-size: 17px;
+  --vv-pct-size: 14px;
+  --vv-header-ticker-size: 17px;
+  --vv-header-quote-size: 17px;
+}
+
+[data-ticker-size="18"] {
+  --vv-ticker-size: 18px;
+  --vv-price-size: 18px;
+  --vv-pct-size: 15px;
+  --vv-header-ticker-size: 18px;
+  --vv-header-quote-size: 18px;
+}
+
+[data-row-density="compact"] {
+  --vv-watchlist-row-py: 0.375rem;
+  --vv-portfolio-sidebar-py: 0.5rem;
+  --vv-portfolio-table-py: 0.75rem;
+  --vv-portfolio-card-p: 0.875rem;
+}
+
+[data-row-density="comfortable"] {
+  --vv-watchlist-row-py: 0.625rem;
+  --vv-portfolio-sidebar-py: 0.75rem;
+  --vv-portfolio-table-py: 1rem;
+  --vv-portfolio-card-p: 1.125rem;
+}
+

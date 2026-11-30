@@ -16,6 +16,7 @@ import type {
   BollIndicatorConfig,
   CandleStyleType,
   ChartDisplaySettings,
+  DisplayRowDensity,
   EmojiMarkerExtendData,
   IndicatorFontFamily,
   IndicatorFontWeight,
@@ -352,12 +353,40 @@ export function createDefaultIndicators(): IndicatorSettings {
   };
 }
 
+export const DEFAULT_TICKER_FONT_SIZE = 13;
+export const MIN_TICKER_FONT_SIZE = 12;
+export const MAX_TICKER_FONT_SIZE = 18;
+export const DEFAULT_ROW_DENSITY: DisplayRowDensity = 'compact';
+
+export const TICKER_FONT_SIZE_PRESETS: readonly {
+  id: 'compact' | 'default' | 'large' | 'xlarge';
+  label: string;
+  size: number;
+}[] = [
+  { id: 'compact', label: 'Compact', size: 12 },
+  { id: 'default', label: 'Default', size: 13 },
+  { id: 'large', label: 'Large', size: 15 },
+  { id: 'xlarge', label: 'Extra Large', size: 17 },
+] as const;
+
+export function resolveTickerFontSize(display?: ChartDisplaySettings): number {
+  const raw = Number(display?.tickerFontSize);
+  if (!Number.isFinite(raw)) return DEFAULT_TICKER_FONT_SIZE;
+  return Math.max(MIN_TICKER_FONT_SIZE, Math.min(MAX_TICKER_FONT_SIZE, Math.round(raw)));
+}
+
+export function resolveRowDensity(display?: ChartDisplaySettings): DisplayRowDensity {
+  return display?.rowDensity === 'comfortable' ? 'comfortable' : DEFAULT_ROW_DENSITY;
+}
+
 export function createDefaultDisplay(): ChartDisplaySettings {
   return {
     showGrid: true,
     candleType: 'candle_solid',
     priceScale: 'normal',
     showWatermark: true,
+    tickerFontSize: DEFAULT_TICKER_FONT_SIZE,
+    rowDensity: DEFAULT_ROW_DENSITY,
   };
 }
 
@@ -901,13 +930,50 @@ export function sanitizeDisplay(raw: unknown): ChartDisplaySettings {
       ? (obj.candleType as CandleStyleType)
       : defaults.candleType;
   const priceScale: PriceScaleMode = obj.priceScale === 'logarithm' ? 'logarithm' : 'normal';
+  const rawTickerSize = Number(obj.tickerFontSize);
+  const tickerFontSize = Number.isFinite(rawTickerSize)
+    ? Math.max(MIN_TICKER_FONT_SIZE, Math.min(MAX_TICKER_FONT_SIZE, Math.round(rawTickerSize)))
+    : DEFAULT_TICKER_FONT_SIZE;
+  const rowDensity: DisplayRowDensity =
+    obj.rowDensity === 'comfortable' ? 'comfortable' : DEFAULT_ROW_DENSITY;
   return {
     showGrid: typeof obj.showGrid === 'boolean' ? obj.showGrid : defaults.showGrid,
     candleType,
     priceScale,
     showWatermark:
       typeof obj.showWatermark === 'boolean' ? obj.showWatermark : defaults.showWatermark,
+    tickerFontSize,
+    rowDensity,
   };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Recursively removes `undefined` properties from plain objects and `undefined`
+ * elements from arrays while preserving `null`, primitives, Dates, and non-plain
+ * class instances (such as Firestore `FieldValue` sentinels like `serverTimestamp()`
+ * and `arrayUnion()`).
+ */
+export function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      out[k] = stripUndefinedDeep(v);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 export function sanitizeWatchlist(raw: unknown): string[] {

@@ -22,15 +22,19 @@ import {
   resolveMacdStyle,
   resolveMovingAverageColors,
   resolveMovingAverageLines,
+  resolveRowDensity,
   resolveRsiStyle,
+  resolveTickerFontSize,
   resolveVolStyle,
   resolveVwapStyle,
   sanitizeCollapsedWatchlistSections,
+  sanitizeDisplay,
   sanitizeDrawing,
   sanitizeIndicatorColors,
   sanitizeIndicators,
   sanitizeWatchlistFlags,
   sanitizeWorkspace,
+  stripUndefinedDeep,
   symbolToDocKey,
   validateWorkspaceBackup,
 } from './storage';
@@ -690,6 +694,74 @@ describe('Workspace migration, sanitization, and backup validation', () => {
     if (restored.ok) {
       assert.deepEqual(restored.workspace.indicators, sanitized);
     }
+  });
+
+  it('sanitizes, clamps, and round-trips Display & Typography tickerFontSize and rowDensity settings', () => {
+    // Legacy display object without typography fields defaults to 13px + compact
+    const legacy = sanitizeDisplay({
+      showGrid: true,
+      candleType: 'candle_solid',
+      priceScale: 'normal',
+      showWatermark: true,
+    });
+    assert.equal(legacy.tickerFontSize, 13);
+    assert.equal(legacy.rowDensity, 'compact');
+    assert.equal(resolveTickerFontSize(legacy), 13);
+    assert.equal(resolveRowDensity(legacy), 'compact');
+
+    // Clamps out-of-range font sizes to 12..18 integer px and rejects invalid density strings
+    const clampedHigh = sanitizeDisplay({ tickerFontSize: 28.4, rowDensity: 'comfortable' });
+    assert.equal(clampedHigh.tickerFontSize, 18);
+    assert.equal(clampedHigh.rowDensity, 'comfortable');
+
+    const clampedLow = sanitizeDisplay({ tickerFontSize: 8, rowDensity: 'gigantic' });
+    assert.equal(clampedLow.tickerFontSize, 12);
+    assert.equal(clampedLow.rowDensity, 'compact');
+
+    // Valid preset value (17px + comfortable) round-trips cleanly through workspace & JSON backup
+    const ws = createDefaultWorkspace();
+    ws.display = sanitizeDisplay({
+      ...ws.display,
+      tickerFontSize: 17,
+      rowDensity: 'comfortable',
+    });
+    const backup = buildWorkspaceBackup(ws, []);
+    const restored = validateWorkspaceBackup(JSON.stringify(backup));
+    assert.equal(restored.ok, true);
+    if (restored.ok) {
+      assert.equal(restored.workspace.display.tickerFontSize, 17);
+      assert.equal(restored.workspace.display.rowDensity, 'comfortable');
+    }
+  });
+
+  it('recursively strips undefined keys while preserving null and Firestore FieldValue-like sentinels', () => {
+    class MockSentinel {
+      readonly kind = 'serverTimestamp';
+    }
+    const sentinel = new MockSentinel();
+    const input = {
+      display: {
+        showGrid: true,
+        tickerFontSize: 15,
+        rowDensity: 'comfortable',
+        unused: undefined,
+      },
+      note: undefined,
+      triggeredAt: null,
+      items: ['ES1!', undefined, { a: 1, b: undefined }],
+      updatedAt: sentinel,
+    };
+
+    const cleaned = stripUndefinedDeep(input) as Record<string, unknown>;
+    assert.equal('note' in cleaned, false);
+    assert.equal(cleaned.triggeredAt, null);
+    assert.equal(cleaned.updatedAt, sentinel);
+    assert.deepEqual(cleaned.display, {
+      showGrid: true,
+      tickerFontSize: 15,
+      rowDensity: 'comfortable',
+    });
+    assert.deepEqual(cleaned.items, ['ES1!', { a: 1 }]);
   });
 });
 
