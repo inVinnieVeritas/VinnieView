@@ -38,7 +38,7 @@
         },
         "indicators": {
           "type": "object",
-          "description": "Active indicator toggles, periods, optional per-period #rrggbb hex colors, lineWidths (1-4), lineStyles ('solid' | 'dashed' | 'dotted'), and enabledLines booleans (1-6 entries) for EMA and SMA, plus optional legendTypography ({ fontSize: 10-14, fontWeight: 'normal' | 'bold', fontFamily: 'sans' | 'mono' | 'inter' }) across EMA, SMA, BOLL, VWAP, VOL, RSI, MACD."
+          "description": "Active indicator toggles, periods, and optional per-indicator visual overrides across EMA, SMA, BOLL (upper/basis/lower line styles + showFill/fillColor/fillOpacity 0-50%), VWAP (line style), VOL (upColor/downColor/showMa/maPeriod/maLine), RSI (line style + showBands/bandColor/bandOpacity 0-50%), and MACD (macdLine/signalLine styles + histUpColor/histDownColor), plus optional legendTypography ({ fontSize: 10-14, fontWeight: 'normal' | 'bold', fontFamily: 'sans' | 'mono' | 'inter' })."
         },
         "display": {
           "type": "object",

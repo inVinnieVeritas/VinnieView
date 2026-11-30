@@ -13,21 +13,27 @@ import {
   YAHOO_FUTURES_REGEX,
 } from './market';
 import type {
+  BollIndicatorConfig,
   CandleStyleType,
   ChartDisplaySettings,
   EmojiMarkerExtendData,
   IndicatorFontFamily,
   IndicatorFontWeight,
   IndicatorLegendTypography,
+  IndicatorLineStyle,
   IndicatorSettings,
   LineStyleType,
+  MacdIndicatorConfig,
   MovingAverageIndicatorConfig,
   PersistedDrawingToolId,
   PortfolioHolding,
   PriceScaleMode,
+  RsiIndicatorConfig,
   SerializedDrawing,
   SerializedPoint,
   TimeframeInterval,
+  VolIndicatorConfig,
+  VwapIndicatorConfig,
   WatchlistCollapsedSections,
   WatchlistFlagColor,
   WatchlistSectionKey,
@@ -113,6 +119,76 @@ export const DEFAULT_INDICATOR_LEGEND_TYPOGRAPHY: IndicatorLegendTypography = {
   fontFamily: 'mono',
 };
 
+export interface ResolvedBollStyle {
+  upper: IndicatorLineStyle;
+  basis: IndicatorLineStyle;
+  lower: IndicatorLineStyle;
+  showFill: boolean;
+  fillColor: string;
+  fillOpacity: number;
+}
+
+export interface ResolvedVwapStyle {
+  line: IndicatorLineStyle;
+}
+
+export interface ResolvedVolStyle {
+  upColor: string;
+  downColor: string;
+  showMa: boolean;
+  maPeriod: number;
+  maLine: IndicatorLineStyle;
+}
+
+export interface ResolvedRsiStyle {
+  line: IndicatorLineStyle;
+  showBands: boolean;
+  bandColor: string;
+  bandOpacity: number;
+}
+
+export interface ResolvedMacdStyle {
+  macdLine: IndicatorLineStyle;
+  signalLine: IndicatorLineStyle;
+  histUpColor: string;
+  histDownColor: string;
+}
+
+export const DEFAULT_BOLL_STYLE: ResolvedBollStyle = {
+  upper: { color: '#26a69a', lineWidth: 2, lineStyle: 'solid' },
+  basis: { color: '#f59e0b', lineWidth: 2, lineStyle: 'dashed' },
+  lower: { color: '#26a69a', lineWidth: 2, lineStyle: 'solid' },
+  showFill: true,
+  fillColor: '#26a69a',
+  fillOpacity: 12,
+};
+
+export const DEFAULT_VWAP_STYLE: ResolvedVwapStyle = {
+  line: { color: '#06b6d4', lineWidth: 2, lineStyle: 'solid' },
+};
+
+export const DEFAULT_VOL_STYLE: ResolvedVolStyle = {
+  upColor: '#089981',
+  downColor: '#f23645',
+  showMa: false,
+  maPeriod: 20,
+  maLine: { color: '#f59e0b', lineWidth: 1, lineStyle: 'solid' },
+};
+
+export const DEFAULT_RSI_STYLE: ResolvedRsiStyle = {
+  line: { color: '#a855f7', lineWidth: 2, lineStyle: 'solid' },
+  showBands: true,
+  bandColor: '#a855f7',
+  bandOpacity: 8,
+};
+
+export const DEFAULT_MACD_STYLE: ResolvedMacdStyle = {
+  macdLine: { color: '#2962ff', lineWidth: 2, lineStyle: 'solid' },
+  signalLine: { color: '#f59e0b', lineWidth: 2, lineStyle: 'solid' },
+  histUpColor: '#26a69a',
+  histDownColor: '#f23645',
+};
+
 export function getIndicatorFontFamilyCss(family: IndicatorFontFamily): string {
   switch (family) {
     case 'sans':
@@ -126,6 +202,17 @@ export function getIndicatorFontFamilyCss(family: IndicatorFontFamily): string {
 }
 
 const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
+
+export function hexToRgba(hex: string, alpha: number): string {
+  const safeAlpha = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
+  if (!HEX_COLOR_REGEX.test(hex)) {
+    return `rgba(41, 98, 255, ${safeAlpha})`;
+  }
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return `rgba(${r}, ${g}, ${b}, ${safeAlpha})`;
+}
 
 export const WATCHLIST_FLAG_COLORS: readonly WatchlistFlagColor[] = [
   'red',
@@ -480,6 +567,81 @@ export function resolveMovingAverageLines(
   });
 }
 
+export function sanitizeHexColor(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return HEX_COLOR_REGEX.test(trimmed) ? trimmed.toLowerCase() : undefined;
+}
+
+export function sanitizeOpacityPercent(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  return Math.max(0, Math.min(50, Math.round(raw)));
+}
+
+export function sanitizeIndicatorLineStyle(raw: unknown): IndicatorLineStyle | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const color = sanitizeHexColor(obj.color);
+  if (!color) return undefined;
+  const rawWidth = typeof obj.lineWidth === 'number' ? Math.round(obj.lineWidth) : Number.NaN;
+  const lineWidth =
+    Number.isFinite(rawWidth) && rawWidth >= 1 && rawWidth <= 4 ? rawWidth : DEFAULT_MA_LINE_WIDTH;
+  const lineStyle: LineStyleType =
+    obj.lineStyle === 'dashed' || obj.lineStyle === 'dotted' ? obj.lineStyle : 'solid';
+  return { color, lineWidth, lineStyle };
+}
+
+export function resolveBollStyle(config: BollIndicatorConfig): ResolvedBollStyle {
+  return {
+    upper: sanitizeIndicatorLineStyle(config.upper) ?? { ...DEFAULT_BOLL_STYLE.upper },
+    basis: sanitizeIndicatorLineStyle(config.basis) ?? { ...DEFAULT_BOLL_STYLE.basis },
+    lower: sanitizeIndicatorLineStyle(config.lower) ?? { ...DEFAULT_BOLL_STYLE.lower },
+    showFill: typeof config.showFill === 'boolean' ? config.showFill : DEFAULT_BOLL_STYLE.showFill,
+    fillColor: sanitizeHexColor(config.fillColor) ?? DEFAULT_BOLL_STYLE.fillColor,
+    fillOpacity: sanitizeOpacityPercent(config.fillOpacity) ?? DEFAULT_BOLL_STYLE.fillOpacity,
+  };
+}
+
+export function resolveVwapStyle(config: VwapIndicatorConfig): ResolvedVwapStyle {
+  return {
+    line: sanitizeIndicatorLineStyle(config.line) ?? { ...DEFAULT_VWAP_STYLE.line },
+  };
+}
+
+export function resolveVolStyle(config: VolIndicatorConfig): ResolvedVolStyle {
+  const rawPeriod = typeof config.maPeriod === 'number' ? Math.trunc(config.maPeriod) : Number.NaN;
+  return {
+    upColor: sanitizeHexColor(config.upColor) ?? DEFAULT_VOL_STYLE.upColor,
+    downColor: sanitizeHexColor(config.downColor) ?? DEFAULT_VOL_STYLE.downColor,
+    showMa: typeof config.showMa === 'boolean' ? config.showMa : DEFAULT_VOL_STYLE.showMa,
+    maPeriod:
+      Number.isFinite(rawPeriod) && rawPeriod >= 2 && rawPeriod <= 200
+        ? rawPeriod
+        : DEFAULT_VOL_STYLE.maPeriod,
+    maLine: sanitizeIndicatorLineStyle(config.maLine) ?? { ...DEFAULT_VOL_STYLE.maLine },
+  };
+}
+
+export function resolveRsiStyle(config: RsiIndicatorConfig): ResolvedRsiStyle {
+  return {
+    line: sanitizeIndicatorLineStyle(config.line) ?? { ...DEFAULT_RSI_STYLE.line },
+    showBands: typeof config.showBands === 'boolean' ? config.showBands : DEFAULT_RSI_STYLE.showBands,
+    bandColor: sanitizeHexColor(config.bandColor) ?? DEFAULT_RSI_STYLE.bandColor,
+    bandOpacity: sanitizeOpacityPercent(config.bandOpacity) ?? DEFAULT_RSI_STYLE.bandOpacity,
+  };
+}
+
+export function resolveMacdStyle(config: MacdIndicatorConfig): ResolvedMacdStyle {
+  return {
+    macdLine: sanitizeIndicatorLineStyle(config.macdLine) ?? { ...DEFAULT_MACD_STYLE.macdLine },
+    signalLine: sanitizeIndicatorLineStyle(config.signalLine) ?? {
+      ...DEFAULT_MACD_STYLE.signalLine,
+    },
+    histUpColor: sanitizeHexColor(config.histUpColor) ?? DEFAULT_MACD_STYLE.histUpColor,
+    histDownColor: sanitizeHexColor(config.histDownColor) ?? DEFAULT_MACD_STYLE.histDownColor,
+  };
+}
+
 export function sanitizeEmojiExtendData(raw: unknown): EmojiMarkerExtendData | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -619,6 +781,34 @@ export function sanitizeIndicators(raw: unknown): IndicatorSettings {
   const smaLineStyles = sanitizeIndicatorLineStyles(obj.sma?.lineStyles, smaPeriods.length);
   const smaEnabledLines = sanitizeIndicatorEnabledLines(obj.sma?.enabledLines, smaPeriods.length);
 
+  const bollUpper = sanitizeIndicatorLineStyle(obj.boll?.upper);
+  const bollBasis = sanitizeIndicatorLineStyle(obj.boll?.basis);
+  const bollLower = sanitizeIndicatorLineStyle(obj.boll?.lower);
+  const bollShowFill = typeof obj.boll?.showFill === 'boolean' ? obj.boll.showFill : undefined;
+  const bollFillColor = sanitizeHexColor(obj.boll?.fillColor);
+  const bollFillOpacity = sanitizeOpacityPercent(obj.boll?.fillOpacity);
+
+  const vwapLine = sanitizeIndicatorLineStyle(obj.vwap?.line);
+
+  const volUpColor = sanitizeHexColor(obj.vol?.upColor);
+  const volDownColor = sanitizeHexColor(obj.vol?.downColor);
+  const volShowMa = typeof obj.vol?.showMa === 'boolean' ? obj.vol.showMa : undefined;
+  const volMaPeriod =
+    typeof obj.vol?.maPeriod === 'number' && obj.vol.maPeriod >= 2 && obj.vol.maPeriod <= 200
+      ? Math.trunc(obj.vol.maPeriod)
+      : undefined;
+  const volMaLine = sanitizeIndicatorLineStyle(obj.vol?.maLine);
+
+  const rsiLine = sanitizeIndicatorLineStyle(obj.rsi?.line);
+  const rsiShowBands = typeof obj.rsi?.showBands === 'boolean' ? obj.rsi.showBands : undefined;
+  const rsiBandColor = sanitizeHexColor(obj.rsi?.bandColor);
+  const rsiBandOpacity = sanitizeOpacityPercent(obj.rsi?.bandOpacity);
+
+  const macdLine = sanitizeIndicatorLineStyle(obj.macd?.macdLine);
+  const macdSignalLine = sanitizeIndicatorLineStyle(obj.macd?.signalLine);
+  const macdHistUpColor = sanitizeHexColor(obj.macd?.histUpColor);
+  const macdHistDownColor = sanitizeHexColor(obj.macd?.histDownColor);
+
   const legendTypography = sanitizeIndicatorLegendTypography(obj.legendTypography);
 
   return {
@@ -645,15 +835,27 @@ export function sanitizeIndicators(raw: unknown): IndicatorSettings {
           ? Math.trunc(obj.boll.period)
           : defaults.boll.period,
       stdDev:
-        typeof obj.boll?.stdDev === 'number' && obj.boll.stdDev >= 1 && obj.boll.stdDev <= 5
-          ? Number(obj.boll.stdDev)
+        typeof obj.boll?.stdDev === 'number' && obj.boll.stdDev >= 0.5 && obj.boll.stdDev <= 5
+          ? Math.round(Number(obj.boll.stdDev) * 10) / 10
           : defaults.boll.stdDev,
+      ...(bollUpper ? { upper: bollUpper } : {}),
+      ...(bollBasis ? { basis: bollBasis } : {}),
+      ...(bollLower ? { lower: bollLower } : {}),
+      ...(bollShowFill !== undefined ? { showFill: bollShowFill } : {}),
+      ...(bollFillColor ? { fillColor: bollFillColor } : {}),
+      ...(bollFillOpacity !== undefined ? { fillOpacity: bollFillOpacity } : {}),
     },
     vwap: {
       enabled: typeof obj.vwap?.enabled === 'boolean' ? obj.vwap.enabled : defaults.vwap.enabled,
+      ...(vwapLine ? { line: vwapLine } : {}),
     },
     vol: {
       enabled: typeof obj.vol?.enabled === 'boolean' ? obj.vol.enabled : defaults.vol.enabled,
+      ...(volUpColor ? { upColor: volUpColor } : {}),
+      ...(volDownColor ? { downColor: volDownColor } : {}),
+      ...(volShowMa !== undefined ? { showMa: volShowMa } : {}),
+      ...(volMaPeriod !== undefined ? { maPeriod: volMaPeriod } : {}),
+      ...(volMaLine ? { maLine: volMaLine } : {}),
     },
     rsi: {
       enabled: typeof obj.rsi?.enabled === 'boolean' ? obj.rsi.enabled : defaults.rsi.enabled,
@@ -661,6 +863,10 @@ export function sanitizeIndicators(raw: unknown): IndicatorSettings {
         typeof obj.rsi?.period === 'number' && obj.rsi.period >= 2 && obj.rsi.period <= 100
           ? Math.trunc(obj.rsi.period)
           : defaults.rsi.period,
+      ...(rsiLine ? { line: rsiLine } : {}),
+      ...(rsiShowBands !== undefined ? { showBands: rsiShowBands } : {}),
+      ...(rsiBandColor ? { bandColor: rsiBandColor } : {}),
+      ...(rsiBandOpacity !== undefined ? { bandOpacity: rsiBandOpacity } : {}),
     },
     macd: {
       enabled: typeof obj.macd?.enabled === 'boolean' ? obj.macd.enabled : defaults.macd.enabled,
@@ -676,6 +882,10 @@ export function sanitizeIndicators(raw: unknown): IndicatorSettings {
         typeof obj.macd?.signal === 'number' && obj.macd.signal >= 2 && obj.macd.signal <= 100
           ? Math.trunc(obj.macd.signal)
           : defaults.macd.signal,
+      ...(macdLine ? { macdLine } : {}),
+      ...(macdSignalLine ? { signalLine: macdSignalLine } : {}),
+      ...(macdHistUpColor ? { histUpColor: macdHistUpColor } : {}),
+      ...(macdHistDownColor ? { histDownColor: macdHistDownColor } : {}),
     },
     ...(legendTypography ? { legendTypography } : {}),
   };

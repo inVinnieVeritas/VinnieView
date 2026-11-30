@@ -1,13 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import { RotateCcw, Settings, X } from 'lucide-react';
-import type { IndicatorSettings } from '../types/trading';
+import type { IndicatorKey, IndicatorSettings } from '../types/trading';
 import {
   DEFAULT_EMA_COLORS,
   DEFAULT_MA_LINE_STYLE,
   DEFAULT_MA_LINE_WIDTH,
   DEFAULT_SMA_COLORS,
+  resolveBollStyle,
+  resolveMacdStyle,
   resolveMovingAverageColors,
   resolveMovingAverageLines,
+  resolveRsiStyle,
+  resolveVolStyle,
+  resolveVwapStyle,
   sanitizePeriods,
 } from '../utils/storage';
 
@@ -15,7 +20,7 @@ interface IndicatorMenuProps {
   isOpen: boolean;
   indicators: IndicatorSettings;
   onChange: (next: IndicatorSettings) => void;
-  onOpenSettings?: (key: 'ema' | 'sma') => void;
+  onOpenSettings?: (key: IndicatorKey) => void;
   onClose: () => void;
 }
 
@@ -109,6 +114,11 @@ export function IndicatorMenu({
   const smaHasCustomColors = smaResolvedColors.some(
     (c, idx) => c.toLowerCase() !== DEFAULT_SMA_COLORS[idx % DEFAULT_SMA_COLORS.length]
   );
+  const bollStyle = resolveBollStyle(indicators.boll);
+  const vwapStyle = resolveVwapStyle(indicators.vwap);
+  const volStyle = resolveVolStyle(indicators.vol);
+  const rsiStyle = resolveRsiStyle(indicators.rsi);
+  const macdStyle = resolveMacdStyle(indicators.macd);
 
   const remapMaForPeriods = (
     target: 'ema' | 'sma',
@@ -292,24 +302,41 @@ export function IndicatorMenu({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <span className="h-2 w-2 rounded-full bg-[#26a69a]" aria-hidden="true" />
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: bollStyle.upper.color }}
+                      aria-hidden="true"
+                    />
                     <span>Bollinger Bands (Shaded)</span>
                   </div>
                   <div className="text-[11px] text-[#787b86]">
                     Upper / Lower bands with translucent cloud &amp; dashed basis
                   </div>
                 </div>
-                <ToggleSwitch
-                  testId="toggle-boll"
-                  label="Toggle BOLL indicator"
-                  checked={indicators.boll.enabled}
-                  onToggle={() =>
-                    onChange({
-                      ...indicators,
-                      boll: { ...indicators.boll, enabled: !indicators.boll.enabled },
-                    })
-                  }
-                />
+                <div className="flex items-center gap-1.5">
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSettings('boll')}
+                      title="Bollinger Bands Style &amp; Inputs Settings"
+                      aria-label="Open BOLL Settings"
+                      className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <ToggleSwitch
+                    testId="toggle-boll"
+                    label="Toggle BOLL indicator"
+                    checked={indicators.boll.enabled}
+                    onToggle={() =>
+                      onChange({
+                        ...indicators,
+                        boll: { ...indicators.boll, enabled: !indicators.boll.enabled },
+                      })
+                    }
+                  />
+                </div>
               </div>
               <div className="mt-2 flex items-center gap-2">
                 <label htmlFor="boll-period-input" className="text-[11px] text-[#868993]">
@@ -585,24 +612,41 @@ export function IndicatorMenu({
             <div className="flex items-center justify-between gap-2 py-2.5">
               <div>
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                  <span className="h-2 w-2 rounded-full bg-[#06b6d4]" aria-hidden="true" />
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: vwapStyle.line.color }}
+                    aria-hidden="true"
+                  />
                   <span>VWAP</span>
                 </div>
                 <div className="text-[11px] text-[#787b86]">
                   Volume Weighted Average Price (resets daily on intraday)
                 </div>
               </div>
-              <ToggleSwitch
-                testId="toggle-vwap"
-                label="Toggle VWAP indicator"
-                checked={indicators.vwap.enabled}
-                onToggle={() =>
-                  onChange({
-                    ...indicators,
-                    vwap: { enabled: !indicators.vwap.enabled },
-                  })
-                }
-              />
+              <div className="flex items-center gap-1.5">
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSettings('vwap')}
+                    title="VWAP Style Settings"
+                    aria-label="Open VWAP Settings"
+                    className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <ToggleSwitch
+                  testId="toggle-vwap"
+                  label="Toggle VWAP indicator"
+                  checked={indicators.vwap.enabled}
+                  onToggle={() =>
+                    onChange({
+                      ...indicators,
+                      vwap: { ...indicators.vwap, enabled: !indicators.vwap.enabled },
+                    })
+                  }
+                />
+              </div>
             </div>
           </div>
 
@@ -616,22 +660,39 @@ export function IndicatorMenu({
             <div className="flex items-center justify-between gap-2 py-2.5">
               <div>
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                  <span className="h-2 w-2 rounded-full bg-[#089981]" aria-hidden="true" />
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: volStyle.upColor }}
+                    aria-hidden="true"
+                  />
                   <span>Volume</span>
                 </div>
                 <div className="text-[11px] text-[#787b86]">Volume histogram (sub-pane)</div>
               </div>
-              <ToggleSwitch
-                testId="toggle-vol"
-                label="Toggle VOL indicator"
-                checked={indicators.vol.enabled}
-                onToggle={() =>
-                  onChange({
-                    ...indicators,
-                    vol: { enabled: !indicators.vol.enabled },
-                  })
-                }
-              />
+              <div className="flex items-center gap-1.5">
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSettings('vol')}
+                    title="Volume Style &amp; MA Settings"
+                    aria-label="Open Volume Settings"
+                    className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <ToggleSwitch
+                  testId="toggle-vol"
+                  label="Toggle VOL indicator"
+                  checked={indicators.vol.enabled}
+                  onToggle={() =>
+                    onChange({
+                      ...indicators,
+                      vol: { ...indicators.vol, enabled: !indicators.vol.enabled },
+                    })
+                  }
+                />
+              </div>
             </div>
 
             {/* RSI */}
@@ -639,24 +700,41 @@ export function IndicatorMenu({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <span className="h-2 w-2 rounded-full bg-[#a855f7]" aria-hidden="true" />
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: rsiStyle.line.color }}
+                      aria-hidden="true"
+                    />
                     <span>RSI</span>
                   </div>
                   <div className="text-[11px] text-[#787b86]">
                     Wilder&apos;s RSI ({indicators.rsi.period}) · 70/30 bands
                   </div>
                 </div>
-                <ToggleSwitch
-                  testId="toggle-rsi"
-                  label="Toggle RSI indicator"
-                  checked={indicators.rsi.enabled}
-                  onToggle={() =>
-                    onChange({
-                      ...indicators,
-                      rsi: { ...indicators.rsi, enabled: !indicators.rsi.enabled },
-                    })
-                  }
-                />
+                <div className="flex items-center gap-1.5">
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSettings('rsi')}
+                      title="RSI Style &amp; Inputs Settings"
+                      aria-label="Open RSI Settings"
+                      className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <ToggleSwitch
+                    testId="toggle-rsi"
+                    label="Toggle RSI indicator"
+                    checked={indicators.rsi.enabled}
+                    onToggle={() =>
+                      onChange({
+                        ...indicators,
+                        rsi: { ...indicators.rsi, enabled: !indicators.rsi.enabled },
+                      })
+                    }
+                  />
+                </div>
               </div>
               <div className="mt-2 flex items-center gap-2">
                 <label htmlFor="rsi-period-input" className="text-[11px] text-[#868993]">
@@ -690,7 +768,11 @@ export function IndicatorMenu({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <span className="h-2 w-2 rounded-full bg-[#f59e0b]" aria-hidden="true" />
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: macdStyle.macdLine.color }}
+                      aria-hidden="true"
+                    />
                     <span>MACD</span>
                   </div>
                   <div className="text-[11px] text-[#787b86]">
@@ -698,17 +780,30 @@ export function IndicatorMenu({
                     {indicators.macd.slow}, {indicators.macd.signal})
                   </div>
                 </div>
-                <ToggleSwitch
-                  testId="toggle-macd"
-                  label="Toggle MACD indicator"
-                  checked={indicators.macd.enabled}
-                  onToggle={() =>
-                    onChange({
-                      ...indicators,
-                      macd: { ...indicators.macd, enabled: !indicators.macd.enabled },
-                    })
-                  }
-                />
+                <div className="flex items-center gap-1.5">
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSettings('macd')}
+                      title="MACD Style &amp; Inputs Settings"
+                      aria-label="Open MACD Settings"
+                      className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <ToggleSwitch
+                    testId="toggle-macd"
+                    label="Toggle MACD indicator"
+                    checked={indicators.macd.enabled}
+                    onToggle={() =>
+                      onChange({
+                        ...indicators,
+                        macd: { ...indicators.macd, enabled: !indicators.macd.enabled },
+                      })
+                    }
+                  />
+                </div>
               </div>
               <div className="mt-2 flex items-center gap-2">
                 <input

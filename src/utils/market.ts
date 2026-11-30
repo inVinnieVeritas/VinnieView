@@ -3,6 +3,7 @@ import type {
   MarketPair,
   OhlcBar,
   QuoteAsset,
+  StockSearchResult,
   TickerQuote,
   TimeframeInterval,
   TimeframeOption,
@@ -386,6 +387,162 @@ export function toYahooFinanceSymbol(symbol: string): string {
   return upper;
 }
 
+const PARTIAL_FUTURES_QUERY_REGEX = /^([A-Z0-9]{1,10})(1|=)$/;
+const FUTURES_KEYWORD_REGEX =
+  /\b(future|futures|e-mini|emini|micro|crude|wti|brent|natural gas|treasury|comex|nymex|cbot|cme|vix|euro fx)\b/i;
+
+function makeFuturesSearchResult(
+  symbol: string,
+  root: string
+): StockSearchResult {
+  const known = KNOWN_FUTURES_CONTRACTS[root];
+  return {
+    symbol,
+    name: known?.name ?? `${root} Continuous Futures`,
+    exchange: known?.exchange ?? 'Futures',
+    quoteType: 'FUTURE',
+    assetType: 'stock',
+  };
+}
+
+/**
+ * Builds instant local continuous-futures search matches for TradingView (`ES1!`, `NQ1!`, `GC1!`, ...)
+ * and Yahoo (`ES=F`, `GC=F`, ...) queries so autocomplete works immediately even before Yahoo responds
+ * or if Yahoo's autocomplete endpoint expects `=F` or transiently errors.
+ */
+export function buildLocalFuturesSearchMatches(query: string): StockSearchResult[] {
+  const trimmed = (query || '').trim();
+  if (!trimmed) return [];
+
+  const upper = trimmed.toUpperCase();
+  const matches: StockSearchResult[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (item: StockSearchResult) => {
+    const key = item.symbol.toUpperCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    matches.push(item);
+  };
+
+  // 1. Exact TradingView continuous futures (e.g. ES1!, nq1!, GC1!, BTC1!, or any valid {ROOT}1!)
+  const tvMatch = TRADINGVIEW_FUTURES_REGEX.exec(upper);
+  if (tvMatch) {
+    const root = tvMatch[1];
+    pushUnique(makeFuturesSearchResult(`${root}1!`, root));
+    return matches;
+  }
+
+  // 2. Exact Yahoo Finance futures (e.g. ES=F, gc=f, CL=F)
+  const yahooMatch = YAHOO_FUTURES_REGEX.exec(upper);
+  if (yahooMatch) {
+    const root = yahooMatch[1];
+    pushUnique(makeFuturesSearchResult(`${root}=F`, root));
+    return matches;
+  }
+
+  // 3. Partial futures suffix (e.g. ES1, NQ1, YM1, RTY1, ZB1, BTC1, ES=)
+  const partialMatch = PARTIAL_FUTURES_QUERY_REGEX.exec(upper);
+  if (partialMatch) {
+    const [, rootPrefix, suffix] = partialMatch;
+    const targetSuffix = suffix === '=' ? '=F' : '1!';
+    const knownExact = KNOWN_FUTURES_CONTRACTS[rootPrefix];
+    if (knownExact) {
+      pushUnique(makeFuturesSearchResult(`${knownExact.root}${targetSuffix}`, knownExact.root));
+    }
+    for (const info of Object.values(KNOWN_FUTURES_CONTRACTS)) {
+      if (info.root.startsWith(rootPrefix)) {
+        pushUnique(makeFuturesSearchResult(`${info.root}${targetSuffix}`, info.root));
+        if (matches.length >= 6) break;
+      }
+    }
+    return matches;
+  }
+
+  // 4. Descriptive futures / commodity keyword queries (e.g. "gold futures", "crude oil", "e-mini")
+  if (trimmed.length >= 3 && FUTURES_KEYWORD_REGEX.test(trimmed)) {
+    const tokens = upper
+      .replace(/FUTURES?/g, '')
+      .trim()
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
+    for (const info of Object.values(KNOWN_FUTURES_CONTRACTS)) {
+      const haystack = `${info.root} ${info.name} ${info.exchange}`.toUpperCase();
+      if (tokens.length === 0 || tokens.every((tok) => haystack.includes(tok))) {
+        pushUnique(makeFuturesSearchResult(`${info.root}1!`, info.root));
+        if (matches.length >= 6) break;
+      }
+    }
+  }
+
+  return matches;
+}
+
+/**
+ * Merges instant local futures matches with live Yahoo `/api/stocks/search` results,
+ * preserving the user's preferred futures notation (`ES1!` or `ES=F`), upgrading
+ * metadata with live Yahoo names/exchanges when available, and deduplicating by symbol.
+ */
+export function mergeStockAndFuturesResults(
+  query: string,
+  remoteResults: readonly StockSearchResult[]
+): StockSearchResult[] {
+  const trimmed = (query || '').trim();
+  const localFutures = buildLocalFuturesSearchMatches(trimmed);
+  if (localFutures.length === 0) {
+    return [...remoteResults];
+  }
+
+  const remoteBySym = new Map<string, StockSearchResult>();
+  for (const item of remoteResults) {
+    if (!item?.symbol) continue;
+    remoteBySym.set(item.symbol.toUpperCase(), item);
+  }
+
+  const merged: StockSearchResult[] = [];
+  const seen = new Set<string>();
+  const prioritizeLocal =
+    isFuturesSymbol(trimmed) || PARTIAL_FUTURES_QUERY_REGEX.test(trimmed.toUpperCase());
+
+  const pushItem = (item: StockSearchResult) => {
+    const key = item.symbol.toUpperCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(item);
+  };
+
+  const resolveLocalWithRemoteMeta = (local: StockSearchResult): StockSearchResult => {
+    const remoteExact = remoteBySym.get(local.symbol.toUpperCase());
+    if (remoteExact) {
+      return {
+        ...remoteExact,
+        symbol: local.symbol,
+        quoteType: 'FUTURE',
+        assetType: 'stock',
+      };
+    }
+    return local;
+  };
+
+  if (prioritizeLocal) {
+    for (const local of localFutures) {
+      pushItem(resolveLocalWithRemoteMeta(local));
+    }
+    for (const remote of remoteResults) {
+      pushItem(remote);
+    }
+  } else {
+    for (const remote of remoteResults) {
+      pushItem(remote);
+    }
+    for (const local of localFutures) {
+      pushItem(resolveLocalWithRemoteMeta(local));
+    }
+  }
+
+  return merged;
+}
+
 export function isDexSymbol(symbol: string): boolean {
   return DEX_SYMBOL_REGEX.test(symbol);
 }
@@ -437,11 +594,7 @@ export function isBinanceSymbol(symbol: string): boolean {
 export function isStockSymbol(symbol: string): boolean {
   if (!symbol || symbol.startsWith('DEX:') || symbol.startsWith('OKX:')) return false;
   if (BINANCE_SYMBOL_REGEX.test(symbol) || normalizeBinanceSymbol(symbol) !== null) return false;
-  return (
-    STOCK_SYMBOL_REGEX.test(symbol) ||
-    TRADINGVIEW_FUTURES_REGEX.test(symbol) ||
-    YAHOO_FUTURES_REGEX.test(symbol)
-  );
+  return STOCK_SYMBOL_REGEX.test(symbol) || isFuturesSymbol(symbol);
 }
 
 export function getAssetType(symbol: string): AssetType {

@@ -8,6 +8,7 @@ import {
   DEFAULT_SMA_COLORS,
   getWatchlistSectionKey,
   hasUnmergedLocalDifferences,
+  hexToRgba,
   isValidSymbol,
   MAX_BRUSH_POINTS,
   mergeWorkspaces,
@@ -16,9 +17,14 @@ import {
   nextWatchlistFlagColor,
   normalizeWatchlistSymbol,
   reconcileRemoteWatchlist,
+  resolveBollStyle,
   resolveIndicatorLegendTypography,
+  resolveMacdStyle,
   resolveMovingAverageColors,
   resolveMovingAverageLines,
+  resolveRsiStyle,
+  resolveVolStyle,
+  resolveVwapStyle,
   sanitizeCollapsedWatchlistSections,
   sanitizeDrawing,
   sanitizeIndicatorColors,
@@ -576,6 +582,114 @@ describe('Workspace migration, sanitization, and backup validation', () => {
       removals: new Set(),
     });
     assert.deepEqual(reconciledAfterConfirm, ['BTCUSDT', 'ETHUSDT', 'HYPEUSDT', 'SPY']);
+  });
+
+  it('sanitizes, resolves, and round-trips universal indicator styles for BOLL, VWAP, VOL, RSI, and MACD', () => {
+    assert.equal(hexToRgba('#26a69a', 0.25), 'rgba(38, 166, 154, 0.25)');
+    assert.equal(hexToRgba('invalid', 0.5), 'rgba(41, 98, 255, 0.5)');
+
+    const sanitized = sanitizeIndicators({
+      boll: {
+        enabled: true,
+        period: 21,
+        stdDev: 0.5,
+        upper: { color: '#FF00AA', lineWidth: 3, lineStyle: 'dashed' },
+        basis: { color: '#FFFFFF', lineWidth: 99, lineStyle: 'dotted' },
+        lower: { color: '#00FFCC', lineWidth: 1, lineStyle: 'solid' },
+        showFill: true,
+        fillColor: '#2962FF',
+        fillOpacity: 85, // clamped to 50
+      },
+      vwap: {
+        enabled: true,
+        line: { color: '#38BDF8', lineWidth: 4, lineStyle: 'dotted' },
+      },
+      vol: {
+        enabled: true,
+        upColor: '#10B981',
+        downColor: '#EF4444',
+        showMa: true,
+        maPeriod: 25,
+        maLine: { color: '#F59E0B', lineWidth: 2, lineStyle: 'dashed' },
+      },
+      rsi: {
+        enabled: true,
+        period: 9,
+        line: { color: '#EC4899', lineWidth: 3, lineStyle: 'solid' },
+        showBands: false,
+        bandColor: '#A855F7',
+        bandOpacity: -10, // clamped to 0
+      },
+      macd: {
+        enabled: true,
+        fast: 8,
+        slow: 17,
+        signal: 9,
+        macdLine: { color: '#2962FF', lineWidth: 2, lineStyle: 'solid' },
+        signalLine: { color: '#F97316', lineWidth: 2, lineStyle: 'dashed' },
+        histUpColor: '#26A69A',
+        histDownColor: '#F23645',
+      },
+    });
+
+    assert.equal(sanitized.boll.period, 21);
+    assert.equal(sanitized.boll.stdDev, 0.5);
+    assert.deepEqual(sanitized.boll.upper, { color: '#ff00aa', lineWidth: 3, lineStyle: 'dashed' });
+    // Out-of-range width falls back cleanly to default width (2)
+    assert.deepEqual(sanitized.boll.basis, { color: '#ffffff', lineWidth: 2, lineStyle: 'dotted' });
+    assert.deepEqual(sanitized.boll.lower, { color: '#00ffcc', lineWidth: 1, lineStyle: 'solid' });
+    assert.equal(sanitized.boll.showFill, true);
+    assert.equal(sanitized.boll.fillColor, '#2962ff');
+    assert.equal(sanitized.boll.fillOpacity, 50);
+
+    assert.deepEqual(sanitized.vwap.line, { color: '#38bdf8', lineWidth: 4, lineStyle: 'dotted' });
+
+    assert.equal(sanitized.vol.upColor, '#10b981');
+    assert.equal(sanitized.vol.downColor, '#ef4444');
+    assert.equal(sanitized.vol.showMa, true);
+    assert.equal(sanitized.vol.maPeriod, 25);
+    assert.deepEqual(sanitized.vol.maLine, { color: '#f59e0b', lineWidth: 2, lineStyle: 'dashed' });
+
+    assert.equal(sanitized.rsi.period, 9);
+    assert.deepEqual(sanitized.rsi.line, { color: '#ec4899', lineWidth: 3, lineStyle: 'solid' });
+    assert.equal(sanitized.rsi.showBands, false);
+    assert.equal(sanitized.rsi.bandColor, '#a855f7');
+    assert.equal(sanitized.rsi.bandOpacity, 0);
+
+    assert.deepEqual(sanitized.macd.macdLine, {
+      color: '#2962ff',
+      lineWidth: 2,
+      lineStyle: 'solid',
+    });
+    assert.deepEqual(sanitized.macd.signalLine, {
+      color: '#f97316',
+      lineWidth: 2,
+      lineStyle: 'dashed',
+    });
+    assert.equal(sanitized.macd.histUpColor, '#26a69a');
+    assert.equal(sanitized.macd.histDownColor, '#f23645');
+
+    // Resolvers provide clean defaults when optional style keys are absent (legacy workspace)
+    const legacy = sanitizeIndicators({});
+    const resolvedBoll = resolveBollStyle(legacy.boll);
+    assert.equal(resolvedBoll.upper.color, '#26a69a');
+    assert.equal(resolvedBoll.basis.lineStyle, 'dashed');
+    assert.equal(resolvedBoll.showFill, true);
+    assert.equal(resolvedBoll.fillOpacity, 12);
+    assert.equal(resolveVwapStyle(legacy.vwap).line.color, '#06b6d4');
+    assert.equal(resolveVolStyle(legacy.vol).showMa, false);
+    assert.equal(resolveRsiStyle(legacy.rsi).bandOpacity, 8);
+    assert.equal(resolveMacdStyle(legacy.macd).macdLine.color, '#2962ff');
+
+    // Round-trip through JSON workspace backup preserves all universal indicator style overrides
+    const ws = createDefaultWorkspace();
+    ws.indicators = sanitized;
+    const backup = buildWorkspaceBackup(ws, []);
+    const restored = validateWorkspaceBackup(JSON.stringify(backup));
+    assert.equal(restored.ok, true);
+    if (restored.ok) {
+      assert.deepEqual(restored.workspace.indicators, sanitized);
+    }
   });
 });
 

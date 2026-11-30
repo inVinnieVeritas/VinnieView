@@ -144,6 +144,19 @@ service cloud.firestore {
         (list.size() < 6 || list[5] is bool);
     }
 
+    function isValidIndicatorLineStyle(line) {
+      return line is map &&
+        line.keys().hasAll(['color', 'lineWidth', 'lineStyle']) &&
+        line.keys().hasOnly(['color', 'lineWidth', 'lineStyle']) &&
+        isValidHexColor(line.color) &&
+        isValidLineWidth(line.lineWidth) &&
+        isValidLineStyle(line.lineStyle);
+    }
+
+    function isValidOpacityPercent(val) {
+      return val is int && val >= 0 && val <= 50;
+    }
+
     function isValidLegendTypography(typo) {
       return typo is map &&
         typo.keys().hasAll(['fontSize', 'fontWeight', 'fontFamily']) &&
@@ -193,37 +206,53 @@ service cloud.firestore {
         (!('enabledLines' in ind.sma) || isValidBoolList(ind.sma.enabledLines)) &&
         ind.boll is map &&
         ind.boll.keys().hasAll(['enabled', 'period', 'stdDev']) &&
-        ind.boll.keys().hasOnly(['enabled', 'period', 'stdDev']) &&
+        ind.boll.keys().hasOnly(['enabled', 'period', 'stdDev', 'upper', 'basis', 'lower', 'showFill', 'fillColor', 'fillOpacity']) &&
         ind.boll.enabled is bool &&
         ind.boll.period is int &&
         ind.boll.period >= 2 &&
         ind.boll.period <= 200 &&
         ind.boll.stdDev is number &&
-        ind.boll.stdDev >= 1 &&
+        ind.boll.stdDev >= 0.5 &&
         ind.boll.stdDev <= 5 &&
+        (!('upper' in ind.boll) || isValidIndicatorLineStyle(ind.boll.upper)) &&
+        (!('basis' in ind.boll) || isValidIndicatorLineStyle(ind.boll.basis)) &&
+        (!('lower' in ind.boll) || isValidIndicatorLineStyle(ind.boll.lower)) &&
+        (!('showFill' in ind.boll) || ind.boll.showFill is bool) &&
+        (!('fillColor' in ind.boll) || isValidHexColor(ind.boll.fillColor)) &&
+        (!('fillOpacity' in ind.boll) || isValidOpacityPercent(ind.boll.fillOpacity)) &&
         (
           !('vwap' in ind) ||
           (
             ind.vwap is map &&
             ind.vwap.keys().hasAll(['enabled']) &&
-            ind.vwap.keys().hasOnly(['enabled']) &&
-            ind.vwap.enabled is bool
+            ind.vwap.keys().hasOnly(['enabled', 'line']) &&
+            ind.vwap.enabled is bool &&
+            (!('line' in ind.vwap) || isValidIndicatorLineStyle(ind.vwap.line))
           )
         ) &&
         ind.vol is map &&
         ind.vol.keys().hasAll(['enabled']) &&
-        ind.vol.keys().hasOnly(['enabled']) &&
+        ind.vol.keys().hasOnly(['enabled', 'upColor', 'downColor', 'showMa', 'maPeriod', 'maLine']) &&
         ind.vol.enabled is bool &&
+        (!('upColor' in ind.vol) || isValidHexColor(ind.vol.upColor)) &&
+        (!('downColor' in ind.vol) || isValidHexColor(ind.vol.downColor)) &&
+        (!('showMa' in ind.vol) || ind.vol.showMa is bool) &&
+        (!('maPeriod' in ind.vol) || (ind.vol.maPeriod is int && ind.vol.maPeriod >= 2 && ind.vol.maPeriod <= 200)) &&
+        (!('maLine' in ind.vol) || isValidIndicatorLineStyle(ind.vol.maLine)) &&
         ind.rsi is map &&
         ind.rsi.keys().hasAll(['enabled', 'period']) &&
-        ind.rsi.keys().hasOnly(['enabled', 'period']) &&
+        ind.rsi.keys().hasOnly(['enabled', 'period', 'line', 'showBands', 'bandColor', 'bandOpacity']) &&
         ind.rsi.enabled is bool &&
         ind.rsi.period is int &&
         ind.rsi.period >= 2 &&
         ind.rsi.period <= 100 &&
+        (!('line' in ind.rsi) || isValidIndicatorLineStyle(ind.rsi.line)) &&
+        (!('showBands' in ind.rsi) || ind.rsi.showBands is bool) &&
+        (!('bandColor' in ind.rsi) || isValidHexColor(ind.rsi.bandColor)) &&
+        (!('bandOpacity' in ind.rsi) || isValidOpacityPercent(ind.rsi.bandOpacity)) &&
         ind.macd is map &&
         ind.macd.keys().hasAll(['enabled', 'fast', 'slow', 'signal']) &&
-        ind.macd.keys().hasOnly(['enabled', 'fast', 'slow', 'signal']) &&
+        ind.macd.keys().hasOnly(['enabled', 'fast', 'slow', 'signal', 'macdLine', 'signalLine', 'histUpColor', 'histDownColor']) &&
         ind.macd.enabled is bool &&
         ind.macd.fast is int &&
         ind.macd.fast >= 2 &&
@@ -234,6 +263,10 @@ service cloud.firestore {
         ind.macd.signal is int &&
         ind.macd.signal >= 2 &&
         ind.macd.signal <= 100 &&
+        (!('macdLine' in ind.macd) || isValidIndicatorLineStyle(ind.macd.macdLine)) &&
+        (!('signalLine' in ind.macd) || isValidIndicatorLineStyle(ind.macd.signalLine)) &&
+        (!('histUpColor' in ind.macd) || isValidHexColor(ind.macd.histUpColor)) &&
+        (!('histDownColor' in ind.macd) || isValidHexColor(ind.macd.histDownColor)) &&
         (!('legendTypography' in ind) || isValidLegendTypography(ind.legendTypography));
     }
 

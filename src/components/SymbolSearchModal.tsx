@@ -8,6 +8,7 @@ import {
   formatVolume,
   getCurrencySymbol,
   isFuturesSymbol,
+  mergeStockAndFuturesResults,
   shortenAddress,
 } from '../utils/market';
 import { AssetIcon } from './AssetIcon';
@@ -37,8 +38,14 @@ const POPULAR_STOCKS: StockSearchResult[] = [
   { symbol: 'IWDA.AS', name: 'iShares Core MSCI World UCITS ETF', exchange: 'Amsterdam', quoteType: 'ETF', assetType: 'stock' },
   { symbol: 'ES1!', name: 'E-Mini S&P 500 Futures', exchange: 'CME', quoteType: 'FUTURE', assetType: 'stock' },
   { symbol: 'NQ1!', name: 'E-Mini Nasdaq-100 Futures', exchange: 'CME', quoteType: 'FUTURE', assetType: 'stock' },
+  { symbol: 'YM1!', name: 'Mini Dow Jones Futures', exchange: 'CBOT', quoteType: 'FUTURE', assetType: 'stock' },
+  { symbol: 'RTY1!', name: 'E-Mini Russell 2000 Futures', exchange: 'CME', quoteType: 'FUTURE', assetType: 'stock' },
   { symbol: 'GC1!', name: 'Gold Futures', exchange: 'COMEX', quoteType: 'FUTURE', assetType: 'stock' },
+  { symbol: 'SI1!', name: 'Silver Futures', exchange: 'COMEX', quoteType: 'FUTURE', assetType: 'stock' },
   { symbol: 'CL1!', name: 'WTI Crude Oil Futures', exchange: 'NYMEX', quoteType: 'FUTURE', assetType: 'stock' },
+  { symbol: 'NG1!', name: 'Natural Gas Futures', exchange: 'NYMEX', quoteType: 'FUTURE', assetType: 'stock' },
+  { symbol: 'ZB1!', name: '30-Year U.S. Treasury Bond Futures', exchange: 'CBOT', quoteType: 'FUTURE', assetType: 'stock' },
+  { symbol: 'BTC1!', name: 'CME Bitcoin Futures', exchange: 'CME', quoteType: 'FUTURE', assetType: 'stock' },
 ];
 
 function isContractAddressQuery(q: string): boolean {
@@ -261,10 +268,19 @@ export function SymbolSearchModal({
     !(activeTab === 'ALL' && queryIsFutures);
   const showChainSelector = activeTab === 'DEX' || queryIsAddress;
 
+  const mergedStockResults = useMemo(() => {
+    const trimmed = query.trim();
+    if (trimmed.length === 0) {
+      return activeTab === 'STOCK' ? POPULAR_STOCKS : [];
+    }
+    if (queryIsAddress) return [];
+    return mergeStockAndFuturesResults(trimmed, stockResults);
+  }, [query, activeTab, queryIsAddress, stockResults]);
+
   const totalCount =
     (showBinanceSection ? filteredBinance.length : 0) +
     (showOkxSection ? filteredOkx.length : 0) +
-    (showStockSection ? stockResults.length : 0) +
+    (showStockSection ? mergedStockResults.length : 0) +
     (showDexSection ? dexResults.length : 0);
 
   if (!isOpen) return null;
@@ -306,6 +322,14 @@ export function SymbolSearchModal({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && queryIsFutures && mergedStockResults.length > 0) {
+                  e.preventDefault();
+                  const top = mergedStockResults[0];
+                  onSelectSymbol(top.symbol, undefined, top);
+                  onClose();
+                }
+              }}
               placeholder="Search ticker (BTC, LIT, AAPL, ES1!) or paste EVM (0x...) / Solana contract address..."
               className="w-full rounded border border-[#2a2e39] bg-[#0b0e11] py-2 pl-9 pr-3 text-sm text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
             />
@@ -588,13 +612,13 @@ export function SymbolSearchModal({
                     {stockLoading && <Loader2 className="h-3 w-3 animate-spin text-[#5b8cff]" />}
                   </div>
 
-                  {stockError ? (
+                  {stockError && mergedStockResults.length === 0 ? (
                     <div className="px-4 py-3 text-center text-xs text-[#f23645]">{stockError}</div>
-                  ) : stockLoading && stockResults.length === 0 ? (
+                  ) : stockLoading && mergedStockResults.length === 0 ? (
                     <div className="px-4 py-3 text-center text-xs text-[#868993]">
                       Searching stocks, ETFs &amp; futures...
                     </div>
-                  ) : stockResults.length === 0 ? (
+                  ) : mergedStockResults.length === 0 ? (
                     activeTab === 'STOCK' ? (
                       <div className="p-6 text-center text-xs text-[#868993]">
                         No matching stocks, ETFs, or futures found for &ldquo;{query.trim()}&rdquo;.
@@ -602,7 +626,7 @@ export function SymbolSearchModal({
                     ) : null
                   ) : (
                     <ul className="divide-y divide-[#1e222d]">
-                      {stockResults.map((item) => {
+                      {mergedStockResults.map((item) => {
                         const quote = quotes[item.symbol];
                         const inWatchlist = watchlistSet.has(item.symbol);
                         const isSelected = item.symbol === activeSymbol;

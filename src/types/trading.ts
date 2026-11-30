@@ -204,6 +204,12 @@ export interface IndicatorLegendTypography {
   fontFamily: IndicatorFontFamily;
 }
 
+export interface IndicatorLineStyle {
+  color: string;
+  lineWidth: number;
+  lineStyle: LineStyleType;
+}
+
 export interface MovingAverageIndicatorConfig {
   enabled: boolean;
   periods: number[];
@@ -213,30 +219,60 @@ export interface MovingAverageIndicatorConfig {
   enabledLines?: boolean[];
 }
 
+export interface BollIndicatorConfig {
+  enabled: boolean;
+  period: number;
+  stdDev: number;
+  upper?: IndicatorLineStyle;
+  basis?: IndicatorLineStyle;
+  lower?: IndicatorLineStyle;
+  showFill?: boolean;
+  fillColor?: string;
+  fillOpacity?: number; // 0..50 integer percent
+}
+
+export interface VwapIndicatorConfig {
+  enabled: boolean;
+  line?: IndicatorLineStyle;
+}
+
+export interface VolIndicatorConfig {
+  enabled: boolean;
+  upColor?: string;
+  downColor?: string;
+  showMa?: boolean;
+  maPeriod?: number;
+  maLine?: IndicatorLineStyle;
+}
+
+export interface RsiIndicatorConfig {
+  enabled: boolean;
+  period: number;
+  line?: IndicatorLineStyle;
+  showBands?: boolean;
+  bandColor?: string;
+  bandOpacity?: number; // 0..50 integer percent
+}
+
+export interface MacdIndicatorConfig {
+  enabled: boolean;
+  fast: number;
+  slow: number;
+  signal: number;
+  macdLine?: IndicatorLineStyle;
+  signalLine?: IndicatorLineStyle;
+  histUpColor?: string;
+  histDownColor?: string;
+}
+
 export interface IndicatorSettings {
   ema: MovingAverageIndicatorConfig;
   sma: MovingAverageIndicatorConfig;
-  boll: {
-    enabled: boolean;
-    period: number;
-    stdDev: number;
-  };
-  vwap: {
-    enabled: boolean;
-  };
-  vol: {
-    enabled: boolean;
-  };
-  rsi: {
-    enabled: boolean;
-    period: number;
-  };
-  macd: {
-    enabled: boolean;
-    fast: number;
-    slow: number;
-    signal: number;
-  };
+  boll: BollIndicatorConfig;
+  vwap: VwapIndicatorConfig;
+  vol: VolIndicatorConfig;
+  rsi: RsiIndicatorConfig;
+  macd: MacdIndicatorConfig;
   legendTypography?: IndicatorLegendTypography;
 }
 

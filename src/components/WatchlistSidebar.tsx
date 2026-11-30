@@ -32,6 +32,7 @@ import {
   isFuturesSymbol,
   isOkxSymbol,
   isStockSymbol,
+  mergeStockAndFuturesResults,
 } from '../utils/market';
 import {
   buildWatchlistHoldingsLookup,
@@ -156,7 +157,10 @@ export function WatchlistSidebar({
 
   const watchlistSet = useMemo(() => new Set(watchlist), [watchlist]);
 
+  const queryIsFutures = useMemo(() => isFuturesSymbol(searchQuery.trim()), [searchQuery]);
+
   const binanceSearchResults = useMemo(() => {
+    if (queryIsFutures) return [];
     const q = searchQuery.trim().toUpperCase().replace(/[/-]/g, '');
     if (!q) return [];
     return pairs
@@ -166,9 +170,10 @@ export function WatchlistSidebar({
           (p.symbol.includes(q) || p.base.includes(q) || p.quote.includes(q))
       )
       .slice(0, 5);
-  }, [pairs, searchQuery, watchlistSet]);
+  }, [pairs, searchQuery, watchlistSet, queryIsFutures]);
 
   const okxSearchResults = useMemo(() => {
+    if (queryIsFutures) return [];
     const q = searchQuery.trim().toUpperCase().replace(/[/-]/g, '');
     if (!q) return [];
     return okxPairs
@@ -178,7 +183,15 @@ export function WatchlistSidebar({
         return compact.includes(q) || p.base.includes(q) || p.quote.includes(q);
       })
       .slice(0, 5);
-  }, [okxPairs, searchQuery, watchlistSet]);
+  }, [okxPairs, searchQuery, watchlistSet, queryIsFutures]);
+
+  const mergedStockSearchResults = useMemo(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) return [];
+    return mergeStockAndFuturesResults(trimmed, stockSearchResults)
+      .filter((s) => !watchlistSet.has(s.symbol))
+      .slice(0, 6);
+  }, [searchQuery, stockSearchResults, watchlistSet]);
 
   // Debounced Yahoo Stocks/ETFs + On-Chain DEX lookup right from Watchlist search input
   useEffect(() => {
@@ -377,6 +390,14 @@ export function WatchlistSidebar({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && queryIsFutures && mergedStockSearchResults.length > 0) {
+                      e.preventDefault();
+                      const top = mergedStockSearchResults[0];
+                      onAddSymbol(top.symbol, undefined, top);
+                      setSearchQuery('');
+                    }
+                  }}
                   placeholder="Add crypto, AAPL, ES1!, or CA"
                   className="h-7 w-full rounded border border-[#2a2e39] bg-[#0b0e11] pl-7 pr-7 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
                 />
@@ -396,13 +417,13 @@ export function WatchlistSidebar({
                 <div className="absolute right-2 left-2 top-10 z-20 max-h-72 overflow-y-auto rounded border border-[#2a2e39] bg-[#0b0e11] shadow-2xl">
                   {binanceSearchResults.length === 0 &&
                   okxSearchResults.length === 0 &&
-                  stockSearchResults.length === 0 &&
+                  mergedStockSearchResults.length === 0 &&
                   dexSearchResults.length === 0 &&
                   !remoteSearching ? (
                     <div className="px-3 py-2 text-xs text-[#787b86]">No new symbols match</div>
                   ) : (
                     <ul className="divide-y divide-[#1e222d]">
-                      {stockSearchResults.map((st) => {
+                      {mergedStockSearchResults.map((st) => {
                         const isFuture = st.quoteType === 'FUTURE' || isFuturesSymbol(st.symbol);
                         return (
                           <li key={st.symbol}>

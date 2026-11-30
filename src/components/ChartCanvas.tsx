@@ -5,6 +5,7 @@ import {
   init,
   type Chart,
   type DeepPartial,
+  type IndicatorStyle,
   type Overlay,
   type OverlayCreate,
   type OverlayEvent,
@@ -19,6 +20,7 @@ import type {
   EmojiMarkerExtendData,
   IndicatorKey,
   IndicatorLegendTypography,
+  IndicatorLineStyle,
   IndicatorSettings,
   LineStyleType,
   MagnetMode,
@@ -77,11 +79,16 @@ import {
   DEFAULT_EMOJI_FONT_SIZE,
   DEFAULT_SMA_COLORS,
   getIndicatorFontFamilyCss,
+  hexToRgba,
+  resolveBollStyle,
   resolveIndicatorLegendTypography,
+  resolveMacdStyle,
   resolveMovingAverageLines,
+  resolveRsiStyle,
+  resolveVolStyle,
+  resolveVwapStyle,
   sanitizeDrawing,
   sanitizeEmojiExtendData,
-  type ResolvedMovingAverageLine,
 } from '../utils/storage';
 import { ChartIndicatorLegend } from './ChartIndicatorLegend';
 import { FloatingDrawingToolbar } from './FloatingDrawingToolbar';
@@ -153,7 +160,7 @@ interface ChartCanvasProps {
   onHistoryStateChange?: (state: { canUndo: boolean; canRedo: boolean }) => void;
   onToggleIndicatorVisible: (key: IndicatorKey) => void;
   onRemoveIndicator: (key: IndicatorKey) => void;
-  onOpenIndicatorSettings?: (key: 'ema' | 'sma') => void;
+  onOpenIndicatorSettings?: (key: IndicatorKey) => void;
   onTogglePriceScale: () => void;
   onSelectInterval: (interval: TimeframeInterval) => void;
   onLatestBar?: (bar: OhlcBar) => void;
@@ -1849,6 +1856,19 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
       const hidden = hiddenIndicatorsRef.current;
 
+      const toKlineLineStyle = (line: IndicatorLineStyle) => ({
+        style: line.lineStyle === 'solid' ? ('solid' as const) : ('dashed' as const),
+        smooth: false,
+        size: line.lineWidth,
+        dashedValue:
+          line.lineStyle === 'dotted'
+            ? [2, 3]
+            : line.lineStyle === 'dashed'
+              ? [6, 4]
+              : [0, 0],
+        color: line.color,
+      });
+
       const syncOverlayIndicator = (
         key: IndicatorKey,
         id: string,
@@ -1856,7 +1876,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         enabled: boolean,
         calcParams: number[],
         shortName?: string,
-        lineConfigs?: ResolvedMovingAverageLine[]
+        lineConfigs?: IndicatorLineStyle[],
+        extendData?: unknown
       ) => {
         const existing = chart.getIndicators({ id, paneId: 'candle_pane' })[0];
         if (!enabled || (lineConfigs && lineConfigs.length === 0)) {
@@ -1866,24 +1887,13 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           return;
         }
 
-        const styles = {
+        const styles: DeepPartial<IndicatorStyle> = {
           tooltip: {
             showRule: 'none' as const,
           },
           ...(lineConfigs && lineConfigs.length > 0
             ? {
-                lines: lineConfigs.map((line) => ({
-                  style: line.lineStyle === 'solid' ? ('solid' as const) : ('dashed' as const),
-                  smooth: false,
-                  size: line.lineWidth,
-                  dashedValue:
-                    line.lineStyle === 'dotted'
-                      ? [2, 3]
-                      : line.lineStyle === 'dashed'
-                        ? [6, 4]
-                        : [0, 0],
-                  color: line.color,
-                })),
+                lines: lineConfigs.map(toKlineLineStyle),
               }
             : {}),
         };
@@ -1897,6 +1907,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             calcParams,
             visible: !hidden[key],
             styles,
+            ...(extendData !== undefined ? { extendData } : {}),
           });
         } else {
           chart.createIndicator(
@@ -1908,6 +1919,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               calcParams,
               visible: !hidden[key],
               styles,
+              ...(extendData !== undefined ? { extendData } : {}),
             },
             true
           );
@@ -1915,7 +1927,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       };
 
       const typo = resolveIndicatorLegendTypography(indicators.legendTypography);
-      const subPaneTooltipStyles = {
+      const subPaneTooltipStyles: DeepPartial<IndicatorStyle> = {
         tooltip: {
           title: {
             size: typo.fontSize,
@@ -1937,7 +1949,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         name: string,
         enabled: boolean,
         calcParams: number[],
-        height: number
+        height: number,
+        extraStyles?: DeepPartial<IndicatorStyle>,
+        extendData?: unknown
       ) => {
         const existing = chart.getIndicators({ id, paneId })[0];
         if (!enabled) {
@@ -1947,6 +1961,11 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           return;
         }
 
+        const mergedStyles: DeepPartial<IndicatorStyle> = {
+          ...subPaneTooltipStyles,
+          ...extraStyles,
+        };
+
         if (existing) {
           chart.overrideIndicator({
             id,
@@ -1954,7 +1973,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             paneId,
             calcParams,
             visible: !hidden[key],
-            styles: subPaneTooltipStyles,
+            styles: mergedStyles,
+            ...(extendData !== undefined ? { extendData } : {}),
           });
         } else {
           chart.createIndicator(
@@ -1964,7 +1984,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               paneId,
               calcParams,
               visible: !hidden[key],
-              styles: subPaneTooltipStyles,
+              styles: mergedStyles,
+              ...(extendData !== undefined ? { extendData } : {}),
             },
             false
           );
@@ -1980,6 +2001,11 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         indicators.sma,
         DEFAULT_SMA_COLORS
       ).filter((line) => line.enabled);
+      const bollStyle = resolveBollStyle(indicators.boll);
+      const vwapStyle = resolveVwapStyle(indicators.vwap);
+      const volStyle = resolveVolStyle(indicators.vol);
+      const rsiStyle = resolveRsiStyle(indicators.rsi);
+      const macdStyle = resolveMacdStyle(indicators.macd);
 
       syncOverlayIndicator(
         'ema',
@@ -2005,9 +2031,17 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         'BOLL',
         indicators.boll.enabled,
         [indicators.boll.period, indicators.boll.stdDev],
-        'BOLL'
+        'BOLL',
+        [bollStyle.upper, bollStyle.basis, bollStyle.lower],
+        {
+          showFill: bollStyle.showFill,
+          fillColor: bollStyle.fillColor,
+          fillOpacity: bollStyle.fillOpacity,
+        }
       );
-      syncOverlayIndicator('vwap', 'ind_vwap', 'VWAP', indicators.vwap.enabled, [], 'VWAP');
+      syncOverlayIndicator('vwap', 'ind_vwap', 'VWAP', indicators.vwap.enabled, [], 'VWAP', [
+        vwapStyle.line,
+      ]);
 
       syncSubPaneIndicator(
         'vol',
@@ -2015,8 +2049,22 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         'pane_vol',
         'VOL',
         indicators.vol.enabled,
-        [5, 10, 20],
-        88
+        volStyle.showMa ? [volStyle.maPeriod] : [],
+        88,
+        {
+          bars: [
+            {
+              style: 'fill',
+              borderStyle: 'solid',
+              borderSize: 1,
+              borderDashedValue: [2, 2],
+              upColor: hexToRgba(volStyle.upColor, 0.72),
+              downColor: hexToRgba(volStyle.downColor, 0.72),
+              noChangeColor: '#868993',
+            },
+          ],
+          ...(volStyle.showMa ? { lines: [toKlineLineStyle(volStyle.maLine)] } : {}),
+        }
       );
       syncSubPaneIndicator(
         'rsi',
@@ -2025,7 +2073,15 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         'RSI',
         indicators.rsi.enabled,
         [indicators.rsi.period],
-        104
+        104,
+        {
+          lines: [toKlineLineStyle(rsiStyle.line)],
+        },
+        {
+          showBands: rsiStyle.showBands,
+          bandColor: rsiStyle.bandColor,
+          bandOpacity: rsiStyle.bandOpacity,
+        }
       );
       syncSubPaneIndicator(
         'macd',
@@ -2034,7 +2090,24 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         'MACD',
         indicators.macd.enabled,
         [indicators.macd.fast, indicators.macd.slow, indicators.macd.signal],
-        104
+        104,
+        {
+          lines: [
+            toKlineLineStyle(macdStyle.macdLine),
+            toKlineLineStyle(macdStyle.signalLine),
+          ],
+          bars: [
+            {
+              style: 'fill',
+              borderStyle: 'solid',
+              borderSize: 1,
+              borderDashedValue: [2, 2],
+              upColor: hexToRgba(macdStyle.histUpColor, 0.78),
+              downColor: hexToRgba(macdStyle.histDownColor, 0.78),
+              noChangeColor: '#868993',
+            },
+          ],
+        }
       );
     }, [indicators]);
 

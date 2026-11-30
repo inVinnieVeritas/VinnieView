@@ -4,6 +4,7 @@ import {
   aggregateDailyToMonthlyBars,
   aggregateDailyToWeeklyBars,
   aggregateHourlyTo4hBars,
+  buildLocalFuturesSearchMatches,
   computeAutoFitBarSpace,
   dedupeOlderBars,
   formatSymbolDisplay,
@@ -22,6 +23,7 @@ import {
   isStockSymbol,
   isTradingViewFuturesSymbol,
   isYahooFuturesSymbol,
+  mergeStockAndFuturesResults,
   normalizeBinanceKlines,
   normalizeBinancePairs,
   normalizeBinanceSymbol,
@@ -349,7 +351,9 @@ describe('Binance market utilities', () => {
 
     // Routed through Yahoo Finance feed & displays user's chosen symbol cleanly
     assert.equal(isStockSymbol('ES1!'), true);
+    assert.equal(isStockSymbol('es1!'), true);
     assert.equal(isStockSymbol('ES=F'), true);
+    assert.equal(isStockSymbol('gc=f'), true);
     assert.equal(getAssetType('ES1!'), 'stock');
     assert.equal(getSymbolSourceLabel('ES1!'), 'Futures');
     assert.equal(getSymbolSourceLabel('ES=F'), 'Futures');
@@ -357,6 +361,80 @@ describe('Binance market utilities', () => {
     assert.equal(getSymbolVenueLabel('NQ=F'), 'Yahoo');
     assert.equal(formatSymbolDisplay('ES1!'), 'ES1!');
     assert.equal(formatSymbolDisplay('ES=F'), 'ES=F');
+  });
+
+  it('builds instant local continuous futures search matches and merges live Yahoo results cleanly', () => {
+    const namedContracts = [
+      ['es1!', 'ES1!', 'ES=F'],
+      ['NQ1!', 'NQ1!', 'NQ=F'],
+      ['YM1!', 'YM1!', 'YM=F'],
+      ['RTY1!', 'RTY1!', 'RTY=F'],
+      ['GC1!', 'GC1!', 'GC=F'],
+      ['SI1!', 'SI1!', 'SI=F'],
+      ['CL1!', 'CL1!', 'CL=F'],
+      ['NG1!', 'NG1!', 'NG=F'],
+      ['ZB1!', 'ZB1!', 'ZB=F'],
+      ['BTC1!', 'BTC1!', 'BTC=F'],
+    ] as const;
+
+    for (const [input, expectedSymbol, expectedYahoo] of namedContracts) {
+      assert.equal(toYahooFinanceSymbol(input), expectedYahoo);
+      const matches = buildLocalFuturesSearchMatches(input);
+      assert.equal(matches.length, 1);
+      assert.equal(matches[0].symbol, expectedSymbol);
+      assert.equal(matches[0].quoteType, 'FUTURE');
+      assert.equal(matches[0].assetType, 'stock');
+    }
+
+    // Direct =F notation preserved
+    const directMatches = buildLocalFuturesSearchMatches('gc=f');
+    assert.equal(directMatches.length, 1);
+    assert.equal(directMatches[0].symbol, 'GC=F');
+    assert.equal(directMatches[0].name, 'Gold Futures');
+
+    // Arbitrary valid {ROOT}1! contract outside known table still resolves
+    const customMatches = buildLocalFuturesSearchMatches('le1!');
+    assert.equal(customMatches.length, 1);
+    assert.equal(customMatches[0].symbol, 'LE1!');
+    assert.equal(customMatches[0].quoteType, 'FUTURE');
+
+    // Partial suffix prefix (e.g., YM1, ZB1, ES=) surfaces instant matches
+    const partialYm = buildLocalFuturesSearchMatches('YM1');
+    assert.ok(partialYm.some((m) => m.symbol === 'YM1!'));
+    const partialEsEq = buildLocalFuturesSearchMatches('ES=');
+    assert.ok(partialEsEq.some((m) => m.symbol === 'ES=F'));
+
+    // Plain stock ticker does not inject false futures results ahead of equities
+    assert.deepEqual(buildLocalFuturesSearchMatches('AAPL'), []);
+    assert.deepEqual(buildLocalFuturesSearchMatches('CL'), []);
+
+    // Merging upgrades metadata from live Yahoo results while preserving user's 1! symbol and deduping
+    const merged = mergeStockAndFuturesResults('es1!', [
+      {
+        symbol: 'ES1!',
+        name: 'E-Mini S&P 500 Dec 26',
+        exchange: 'CME',
+        quoteType: 'FUTURE',
+        assetType: 'stock',
+      },
+      {
+        symbol: 'MES=F',
+        name: 'Micro E-mini S&P 500',
+        exchange: 'CME',
+        quoteType: 'FUTURE',
+        assetType: 'stock',
+      },
+    ]);
+    assert.equal(merged.length, 2);
+    assert.equal(merged[0].symbol, 'ES1!');
+    assert.equal(merged[0].name, 'E-Mini S&P 500 Dec 26');
+    assert.equal(merged[1].symbol, 'MES=F');
+
+    // Even when remote results are empty (e.g. transient error), local futures match still renders
+    const fallbackMerged = mergeStockAndFuturesResults('CL1!', []);
+    assert.equal(fallbackMerged.length, 1);
+    assert.equal(fallbackMerged[0].symbol, 'CL1!');
+    assert.equal(fallbackMerged[0].quoteType, 'FUTURE');
   });
 
   it('normalizes Binance slash pairs (HYPE/USDT -> HYPEUSDT) and accepts ETFs (SPY, QQQ) as Yahoo stocks', () => {

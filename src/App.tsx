@@ -160,7 +160,7 @@ function VinnieViewApp() {
 
   const [symbolSearchOpen, setSymbolSearchOpen] = useState(false);
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
-  const [indicatorSettingsTarget, setIndicatorSettingsTarget] = useState<'ema' | 'sma' | null>(
+  const [indicatorSettingsTarget, setIndicatorSettingsTarget] = useState<IndicatorKey | null>(
     null
   );
   const [settingsOpen, setSettingsOpen] = useState(false);

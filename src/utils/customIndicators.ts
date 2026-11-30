@@ -16,6 +16,29 @@ export interface RsiPoint {
   rsi?: number;
 }
 
+export interface BollExtendData {
+  showFill?: boolean;
+  fillColor?: string;
+  fillOpacity?: number; // 0..50 percent
+}
+
+export interface RsiExtendData {
+  showBands?: boolean;
+  bandColor?: string;
+  bandOpacity?: number; // 0..50 percent
+}
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function hexToRgbaSafe(hex: string, alpha: number, fallbackHex: string): string {
+  const safeHex = HEX_COLOR_RE.test(hex) ? hex : fallbackHex;
+  const safeAlpha = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 0.12));
+  const r = parseInt(safeHex.slice(1, 3), 16);
+  const g = parseInt(safeHex.slice(3, 5), 16);
+  const b = parseInt(safeHex.slice(5, 7), 16);
+  return `rgba(${r}, ${g}, ${b}, ${safeAlpha})`;
+}
+
 /**
  * Distinct per-period line colors for SMA (chosen to stay visually distinct from EMA's
  * amber / blue / purple palette when both moving average overlays are enabled together).
@@ -260,8 +283,8 @@ export function registerCustomIndicators(): void {
     calc: (dataList, indicator) => calculateSimpleMovingAverages(dataList, indicator.calcParams),
   });
 
-  // 2. TradingView-style Single-Line Wilder's RSI with 70/30 reference bands & translucent channel
-  registerIndicator<RsiPoint, number>({
+  // 2. TradingView-style Single-Line Wilder's RSI with configurable 70/30 reference bands & translucent channel
+  registerIndicator<RsiPoint, number, RsiExtendData>({
     name: 'RSI',
     shortName: 'RSI',
     series: 'normal',
@@ -274,11 +297,15 @@ export function registerCustomIndicators(): void {
         key: 'rsi',
         title: 'RSI: ',
         type: 'line',
-        styles: () => ({
-          color: '#a855f7',
-          size: 1.75,
-          style: 'solid',
-        }),
+        styles: ({ indicator }) => {
+          const lineStyle = indicator.styles?.lines?.[0];
+          return {
+            color: lineStyle?.color ?? '#a855f7',
+            size: lineStyle?.size ?? 2,
+            style: lineStyle?.style ?? 'solid',
+            ...(lineStyle?.dashedValue ? { dashedValue: lineStyle.dashedValue } : {}),
+          };
+        },
       },
     ],
     calc: (dataList, indicator) => {
@@ -287,6 +314,20 @@ export function registerCustomIndicators(): void {
     },
     draw: ({ ctx, indicator, bounding, yAxis }) => {
       if (!indicator.visible) return false;
+
+      const ext =
+        indicator.extendData && typeof indicator.extendData === 'object'
+          ? indicator.extendData
+          : ({} as RsiExtendData);
+      if (ext.showBands === false) return false;
+
+      const bandColor = typeof ext.bandColor === 'string' ? ext.bandColor : '#a855f7';
+      const rawOpacity =
+        typeof ext.bandOpacity === 'number' && Number.isFinite(ext.bandOpacity)
+          ? Math.max(0, Math.min(50, ext.bandOpacity))
+          : 8;
+      const fillAlpha = rawOpacity / 100;
+      const strokeAlpha = Math.max(0.28, Math.min(0.75, fillAlpha * 3.5 + 0.17));
 
       const y70 = yAxis.convertToPixel(70);
       const y50 = yAxis.convertToPixel(50);
@@ -306,12 +347,14 @@ export function registerCustomIndicators(): void {
       ctx.rect(bounding.left, bounding.top, bounding.width, bounding.height);
       ctx.clip();
 
-      // Translucent purple channel between 30 and 70
-      ctx.fillStyle = 'rgba(168, 85, 247, 0.08)';
-      ctx.fillRect(left, bandTop, bounding.width, bandHeight);
+      // Translucent channel between 30 and 70
+      if (fillAlpha > 0) {
+        ctx.fillStyle = hexToRgbaSafe(bandColor, fillAlpha, '#a855f7');
+        ctx.fillRect(left, bandTop, bounding.width, bandHeight);
+      }
 
       // Horizontal dashed reference lines at 70 (overbought) and 30 (oversold)
-      ctx.strokeStyle = 'rgba(168, 85, 247, 0.45)';
+      ctx.strokeStyle = hexToRgbaSafe(bandColor, strokeAlpha, '#a855f7');
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 4]);
 
@@ -343,8 +386,8 @@ export function registerCustomIndicators(): void {
     },
   });
 
-  // 3. Shaded Bollinger Bands (overrides built-in BOLL with TradingView-style translucent cloud)
-  registerIndicator<BollPoint, number>({
+  // 3. Shaded Bollinger Bands (overrides built-in BOLL with customizable Upper/Basis/Lower lines & translucent cloud)
+  registerIndicator<BollPoint, number, BollExtendData>({
     name: 'BOLL',
     shortName: 'BOLL',
     series: 'price',
@@ -355,32 +398,43 @@ export function registerCustomIndicators(): void {
         key: 'up',
         title: 'UP: ',
         type: 'line',
-        styles: () => ({
-          color: '#26a69a',
-          size: 1.5,
-          style: 'solid',
-        }),
+        styles: ({ indicator }) => {
+          const lineStyle = indicator.styles?.lines?.[0];
+          return {
+            color: lineStyle?.color ?? '#26a69a',
+            size: lineStyle?.size ?? 2,
+            style: lineStyle?.style ?? 'solid',
+            ...(lineStyle?.dashedValue ? { dashedValue: lineStyle.dashedValue } : {}),
+          };
+        },
       },
       {
         key: 'mid',
         title: 'MID: ',
         type: 'line',
-        styles: () => ({
-          color: '#f59e0b',
-          size: 1.5,
-          style: 'dashed',
-          dashedValue: [4, 4],
-        }),
+        styles: ({ indicator }) => {
+          const lineStyle = indicator.styles?.lines?.[1];
+          return {
+            color: lineStyle?.color ?? '#f59e0b',
+            size: lineStyle?.size ?? 2,
+            style: lineStyle?.style ?? 'dashed',
+            dashedValue: lineStyle?.dashedValue ?? [6, 4],
+          };
+        },
       },
       {
         key: 'dn',
         title: 'DN: ',
         type: 'line',
-        styles: () => ({
-          color: '#26a69a',
-          size: 1.5,
-          style: 'solid',
-        }),
+        styles: ({ indicator }) => {
+          const lineStyle = indicator.styles?.lines?.[2];
+          return {
+            color: lineStyle?.color ?? '#26a69a',
+            size: lineStyle?.size ?? 2,
+            style: lineStyle?.style ?? 'solid',
+            ...(lineStyle?.dashedValue ? { dashedValue: lineStyle.dashedValue } : {}),
+          };
+        },
       },
     ],
     calc: (dataList, indicator) => {
@@ -390,6 +444,22 @@ export function registerCustomIndicators(): void {
     },
     draw: ({ ctx, chart, indicator, xAxis, yAxis }) => {
       if (!indicator.visible) return false;
+      const ext =
+        indicator.extendData && typeof indicator.extendData === 'object'
+          ? indicator.extendData
+          : ({} as BollExtendData);
+      if (ext.showFill === false) return false;
+
+      const rawOpacity =
+        typeof ext.fillOpacity === 'number' && Number.isFinite(ext.fillOpacity)
+          ? Math.max(0, Math.min(50, ext.fillOpacity))
+          : 12;
+      const fillAlpha = rawOpacity / 100;
+      if (fillAlpha <= 0) return false;
+
+      const fillColor = typeof ext.fillColor === 'string' ? ext.fillColor : '#26a69a';
+      const fillStyle = hexToRgbaSafe(fillColor, fillAlpha, '#26a69a');
+
       const result = indicator.result;
       if (!result || result.length === 0) return false;
 
@@ -415,7 +485,7 @@ export function registerCustomIndicators(): void {
           ctx.lineTo(segment[k].x, segment[k].yDn);
         }
         ctx.closePath();
-        ctx.fillStyle = 'rgba(38, 166, 154, 0.12)';
+        ctx.fillStyle = fillStyle;
         ctx.fill();
         ctx.restore();
         segment.length = 0;
@@ -442,7 +512,7 @@ export function registerCustomIndicators(): void {
       }
       flushSegment();
 
-      // Return false so klinecharts draws the crisp upper, dashed basis, and lower lines on top
+      // Return false so klinecharts draws the crisp upper, basis, and lower lines on top
       return false;
     },
   });
@@ -459,11 +529,15 @@ export function registerCustomIndicators(): void {
         key: 'vwap',
         title: 'VWAP: ',
         type: 'line',
-        styles: () => ({
-          color: '#06b6d4',
-          size: 1.5,
-          style: 'solid',
-        }),
+        styles: ({ indicator }) => {
+          const lineStyle = indicator.styles?.lines?.[0];
+          return {
+            color: lineStyle?.color ?? '#06b6d4',
+            size: lineStyle?.size ?? 2,
+            style: lineStyle?.style ?? 'solid',
+            ...(lineStyle?.dashedValue ? { dashedValue: lineStyle.dashedValue } : {}),
+          };
+        },
       },
     ],
     calc: (dataList) => calculateVwap(dataList),

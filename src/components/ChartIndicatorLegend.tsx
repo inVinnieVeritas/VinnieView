@@ -5,8 +5,13 @@ import {
   DEFAULT_EMA_COLORS,
   DEFAULT_SMA_COLORS,
   getIndicatorFontFamilyCss,
+  resolveBollStyle,
   resolveIndicatorLegendTypography,
+  resolveMacdStyle,
   resolveMovingAverageLines,
+  resolveRsiStyle,
+  resolveVolStyle,
+  resolveVwapStyle,
 } from '../utils/storage';
 
 interface ChartIndicatorLegendProps {
@@ -14,7 +19,7 @@ interface ChartIndicatorLegendProps {
   hiddenIndicators: Partial<Record<IndicatorKey, boolean>>;
   onToggleVisible: (key: IndicatorKey) => void;
   onRemove: (key: IndicatorKey) => void;
-  onOpenSettings?: (key: 'ema' | 'sma') => void;
+  onOpenSettings?: (key: IndicatorKey) => void;
 }
 
 interface LegendRow {
@@ -22,7 +27,6 @@ interface LegendRow {
   label: string;
   params: string;
   color: string;
-  configurable?: boolean;
   periodBadges?: Array<{ period: number; color: string; enabled: boolean }>;
 }
 
@@ -42,7 +46,6 @@ export function ChartIndicatorLegend({
       label: 'EMA',
       params: indicators.ema.periods.join(', '),
       color: emaLines[0]?.color ?? DEFAULT_EMA_COLORS[0],
-      configurable: true,
       periodBadges: emaLines.map((line) => ({
         period: line.period,
         color: line.color,
@@ -57,7 +60,6 @@ export function ChartIndicatorLegend({
       label: 'MA',
       params: indicators.sma.periods.join(', '),
       color: smaLines[0]?.color ?? DEFAULT_SMA_COLORS[0],
-      configurable: true,
       periodBadges: smaLines.map((line) => ({
         period: line.period,
         color: line.color,
@@ -66,43 +68,48 @@ export function ChartIndicatorLegend({
     });
   }
   if (indicators.boll.enabled) {
+    const bollStyle = resolveBollStyle(indicators.boll);
     rows.push({
       key: 'boll',
       label: 'BOLL',
       params: `${indicators.boll.period}, ${indicators.boll.stdDev}`,
-      color: '#26a69a',
+      color: bollStyle.upper.color,
     });
   }
   if (indicators.vwap.enabled) {
+    const vwapStyle = resolveVwapStyle(indicators.vwap);
     rows.push({
       key: 'vwap',
       label: 'VWAP',
       params: '',
-      color: '#06b6d4',
+      color: vwapStyle.line.color,
     });
   }
   if (indicators.vol.enabled) {
+    const volStyle = resolveVolStyle(indicators.vol);
     rows.push({
       key: 'vol',
       label: 'Vol',
-      params: '',
-      color: '#089981',
+      params: volStyle.showMa ? `MA ${volStyle.maPeriod}` : '',
+      color: volStyle.upColor,
     });
   }
   if (indicators.rsi.enabled) {
+    const rsiStyle = resolveRsiStyle(indicators.rsi);
     rows.push({
       key: 'rsi',
       label: 'RSI',
       params: `${indicators.rsi.period}`,
-      color: '#a855f7',
+      color: rsiStyle.line.color,
     });
   }
   if (indicators.macd.enabled) {
+    const macdStyle = resolveMacdStyle(indicators.macd);
     rows.push({
       key: 'macd',
       label: 'MACD',
       params: `${indicators.macd.fast}, ${indicators.macd.slow}, ${indicators.macd.signal}`,
-      color: '#f59e0b',
+      color: macdStyle.macdLine.color,
     });
   }
 
@@ -126,8 +133,7 @@ export function ChartIndicatorLegend({
     >
       {rows.map((row) => {
         const isHidden = Boolean(hiddenIndicators[row.key]);
-        const isConfigurable = Boolean(row.configurable && onOpenSettings);
-        const settingsKey = row.key === 'ema' || row.key === 'sma' ? row.key : null;
+        const canConfigure = Boolean(onOpenSettings);
 
         return (
           <div
@@ -190,18 +196,18 @@ export function ChartIndicatorLegend({
 
             <div
               className={`ml-0.5 flex items-center gap-0.5 transition-opacity ${
-                isHidden || isConfigurable
+                isHidden || canConfigure
                   ? 'opacity-75 group-hover:opacity-100 focus-within:opacity-100'
                   : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
               }`}
             >
-              {isConfigurable && settingsKey && (
+              {canConfigure && (
                 <button
                   type="button"
-                  data-testid={`indicator-settings-${settingsKey}`}
+                  data-testid={`indicator-settings-${row.key}`}
                   title={`${row.label} Settings`}
                   aria-label={`${row.label} Settings`}
-                  onClick={() => onOpenSettings?.(settingsKey)}
+                  onClick={() => onOpenSettings?.(row.key)}
                   className="rounded p-0.5 text-[#868993] hover:bg-[#2a2e39] hover:text-white"
                 >
                   <Settings className="h-3 w-3" />
