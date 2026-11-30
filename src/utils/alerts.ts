@@ -194,3 +194,34 @@ export function inferDefaultAlertCondition(
   }
   return targetPrice < currentPrice ? 'below' : 'above';
 }
+
+/**
+ * Reconciles an incoming Firestore onSnapshot alerts list with any locally in-flight
+ * alert writes/deletes so cross-device updates apply immediately on the chart without
+ * snapping back an active local drag or edit before its Firestore write commits.
+ */
+export function reconcileRemoteAlerts(
+  remoteAlerts: PriceAlert[],
+  pendingUpdates: ReadonlyMap<string, PriceAlert>,
+  pendingDeletes: ReadonlySet<string>
+): PriceAlert[] {
+  const byId = new Map<string, PriceAlert>();
+
+  for (const remote of remoteAlerts) {
+    if (pendingDeletes.has(remote.id)) continue;
+    const pending = pendingUpdates.get(remote.id);
+    byId.set(remote.id, pending ?? remote);
+  }
+
+  for (const [id, pending] of pendingUpdates.entries()) {
+    if (pendingDeletes.has(id)) continue;
+    if (!byId.has(id)) {
+      byId.set(id, pending);
+    }
+  }
+
+  return Array.from(byId.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, MAX_ALERTS);
+}
+

@@ -1,8 +1,32 @@
 import { registerOverlay, type KLineData } from 'klinecharts';
-import type { EmojiMarkerExtendData } from '../types/trading';
+import type { EmojiMarkerExtendData, PriceAlertCondition } from '../types/trading';
 import { isLightHexColor, resolveHorizontalLineLabel } from './chartChrome';
 import { formatPrice } from './market';
 import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
+
+export interface PriceAlertOverlayData {
+  alertId: string;
+  condition: PriceAlertCondition;
+  active: boolean;
+  triggered: boolean;
+  note?: string;
+}
+
+export function formatChartAlertBadgeText(
+  data: Pick<PriceAlertOverlayData, 'condition' | 'active' | 'triggered' | 'note'>,
+  price: number,
+  precision = 2
+): string {
+  const symbol =
+    data.condition === 'above' ? '>' : data.condition === 'below' ? '<' : '×';
+  const formattedPrice = formatPrice(price, precision);
+  const prefix = data.active ? 'Alert' : data.triggered ? 'Triggered' : 'Paused';
+  const base = `${prefix} ${symbol} ${formattedPrice}`;
+  const cleanNote = typeof data.note === 'string' ? data.note.trim() : '';
+  if (!cleanNote) return base;
+  const snippet = cleanNote.length > 22 ? `${cleanNote.slice(0, 21)}…` : cleanNote;
+  return `${base} · ${snippet}`;
+}
 
 export interface EmojiCategory {
   id: string;
@@ -1170,6 +1194,138 @@ export function registerCustomOverlays(): void {
     },
     performEventMoveForDrawing: ({ currentStep, points, performPoint }) => {
       if (currentStep === 2 && points[0]) {
+        points[0].value = performPoint.value;
+      }
+    },
+  });
+
+  // 11. TradingView-style Visual Price Alert Horizontal Dashed Line + Inline Badge + Y-Axis Pill
+  registerOverlay<PriceAlertOverlayData>({
+    name: 'priceAlertLine',
+    totalStep: 2,
+    needDefaultPointFigure: false,
+    needDefaultXAxisFigure: false,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
+      if (coordinates.length === 0) return [];
+      const c0 = coordinates[0];
+      const val = overlay.points?.[0]?.value;
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return [];
+
+      const rawData = overlay.extendData as PriceAlertOverlayData | undefined;
+      const alertData: PriceAlertOverlayData = {
+        alertId: rawData?.alertId ?? '',
+        condition:
+          rawData?.condition === 'above' ||
+          rawData?.condition === 'below' ||
+          rawData?.condition === 'cross'
+            ? rawData.condition
+            : 'above',
+        active: rawData?.active !== false,
+        triggered: rawData?.triggered === true,
+        note: typeof rawData?.note === 'string' ? rawData.note : undefined,
+      };
+
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const isActive = alertData.active;
+      const accentColor = isActive ? '#f59e0b' : '#64748b';
+      const badgeText = formatChartAlertBadgeText(alertData, val, precision);
+      const badgeX = Math.max(12, bounding.width - 10);
+      const drawBadgeBelow = c0.y < 26;
+
+      return [
+        {
+          type: 'line',
+          attrs: {
+            coordinates: [
+              { x: 0, y: c0.y },
+              { x: bounding.width, y: c0.y },
+            ],
+          },
+          styles: {
+            style: 'dashed',
+            dashedValue: isActive ? [6, 4] : [3, 4],
+            color: accentColor,
+            size: isActive ? 1.5 : 1,
+          },
+        },
+        {
+          type: 'text',
+          attrs: {
+            x: badgeX,
+            y: drawBadgeBelow ? c0.y + 4 : c0.y - 4,
+            text: badgeText,
+            align: 'right',
+            baseline: drawBadgeBelow ? 'top' : 'bottom',
+          },
+          styles: {
+            color: isActive ? '#fde68a' : '#cbd5e1',
+            size: 11,
+            weight: '600',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: isActive
+              ? 'rgba(24, 28, 39, 0.94)'
+              : 'rgba(24, 28, 39, 0.82)',
+            borderColor: accentColor,
+            borderSize: 1,
+            borderRadius: 3,
+            paddingLeft: 6,
+            paddingRight: 6,
+            paddingTop: 2,
+            paddingBottom: 2,
+          },
+        },
+      ];
+    },
+    createYAxisFigures: ({ chart, overlay, coordinates, bounding, yAxis }) => {
+      if (coordinates.length === 0) return [];
+      const val = overlay.points?.[0]?.value;
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return [];
+
+      const rawData = overlay.extendData as PriceAlertOverlayData | undefined;
+      const isActive = rawData?.active !== false;
+      const bgColor = isActive ? '#f59e0b' : '#475569';
+      const textColor = isActive ? '#0b0e11' : '#e2e8f0';
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const isFromZero = yAxis?.isFromZero() ?? true;
+      const x = isFromZero ? 0 : bounding.width;
+      const align = isFromZero ? 'left' : 'right';
+
+      return [
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x,
+            y: coordinates[0].y,
+            text: formatPrice(val, precision),
+            align,
+            baseline: 'middle',
+          },
+          styles: {
+            color: textColor,
+            size: 11,
+            weight: '700',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: bgColor,
+            borderColor: bgColor,
+            borderSize: 1,
+            borderRadius: 2,
+            paddingLeft: 5,
+            paddingRight: 5,
+            paddingTop: 3,
+            paddingBottom: 3,
+          },
+        },
+      ];
+    },
+    performEventPressedMove: ({ points, performPoint }) => {
+      if (
+        points[0] &&
+        typeof performPoint.value === 'number' &&
+        Number.isFinite(performPoint.value) &&
+        performPoint.value > 0
+      ) {
         points[0].value = performPoint.value;
       }
     },

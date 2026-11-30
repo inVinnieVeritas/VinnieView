@@ -25,13 +25,15 @@ import type {
   LineStyleType,
   MagnetMode,
   OhlcBar,
+  PriceAlert,
+  PriceAlertCondition,
   SerializedDrawing,
   SerializedDrawingStyles,
   SerializedPoint,
   TimeframeInterval,
 } from '../types/trading';
 import { registerCustomIndicators } from '../utils/customIndicators';
-import { registerCustomOverlays } from '../utils/customOverlays';
+import { registerCustomOverlays, type PriceAlertOverlayData } from '../utils/customOverlays';
 import {
   arePointsEqual,
   cloneDrawing,
@@ -90,6 +92,7 @@ import {
   sanitizeDrawing,
   sanitizeEmojiExtendData,
 } from '../utils/storage';
+import { ChartAlertPopover } from './ChartAlertPopover';
 import { ChartIndicatorLegend } from './ChartIndicatorLegend';
 import { FloatingDrawingToolbar } from './FloatingDrawingToolbar';
 import type { ActiveBarsSummary } from './SymbolDetailsCard';
@@ -97,6 +100,7 @@ import { TextNotePopover } from './TextNotePopover';
 
 const USER_DRAWINGS_GROUP = 'user_drawings';
 const MEASURE_GROUP = 'temporary_measure';
+const PRICE_ALERTS_GROUP = 'price_alerts';
 const BINANCE_PAGE_LIMIT = 1000;
 
 function computeRecentBarsSummary(bars: OhlcBar[]): ActiveBarsSummary | null {
@@ -167,6 +171,14 @@ interface ChartCanvasProps {
   onActiveBarsSummary?: (summary: ActiveBarsSummary | null) => void;
   onResolvedPrecision?: (symbol: string, pricePrecision: number, volumePrecision: number) => void;
   onCreateAlertAtPrice?: (symbol: string, price: number, note?: string) => void;
+  symbolAlerts?: PriceAlert[];
+  onUpdateAlert?: (
+    alertId: string,
+    patch: { condition?: PriceAlertCondition; targetPrice?: number; note?: string }
+  ) => void;
+  onToggleAlert?: (alertId: string) => void;
+  onRearmAlert?: (alertId: string) => void;
+  onDeleteAlert?: (alertId: string) => void;
 }
 
 interface PendingCtrlDragClone {
@@ -632,6 +644,11 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       onActiveBarsSummary,
       onResolvedPrecision,
       onCreateAlertAtPrice,
+      symbolAlerts = [],
+      onUpdateAlert,
+      onToggleAlert,
+      onRearmAlert,
+      onDeleteAlert,
     },
     ref
   ) {
@@ -642,6 +659,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const [loadingOlderBars, setLoadingOlderBars] = useState(false);
     const [loadError, setLoadError] = useState<string | null>(null);
     const [selectedDrawing, setSelectedDrawing] = useState<SerializedDrawing | null>(null);
+    const [selectedAlertId, setSelectedAlertId] = useState<string | null>(null);
     const [textNoteEditor, setTextNoteEditor] = useState<TextNoteEditorState | null>(null);
     const [barCount, setBarCount] = useState(0);
     const [measureActive, setMeasureActive] = useState(false);
@@ -650,6 +668,12 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const [activeRangeId, setActiveRangeId] = useState<QuickRangeId | null>(null);
     const [clockText, setClockText] = useState(() => formatLiveClock(new Date()));
     const [priceAxisHover, setPriceAxisHover] = useState<PriceAxisHoverState | null>(null);
+
+    const onUpdateAlertRef = useRef(onUpdateAlert);
+    onUpdateAlertRef.current = onUpdateAlert;
+    const pricePrecisionRef = useRef(pricePrecision);
+    pricePrecisionRef.current = pricePrecision;
+    const draggingAlertIdRef = useRef<string | null>(null);
 
     // Refs to prevent stale closures inside klinecharts callbacks
     const symbolRef = useRef(symbol);
@@ -1009,13 +1033,19 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           if (event.overlay.id === pendingOverlayIdRef.current) return;
           if (textNoteEditorRef.current?.overlayId === event.overlay.id) return;
           const serialized = serializeOverlay(event.overlay);
-          if (serialized) setSelectedDrawing(serialized);
+          if (serialized) {
+            setSelectedAlertId(null);
+            setSelectedDrawing(serialized);
+          }
         },
         onClick: (event: OverlayEvent<unknown>) => {
           if (event.overlay.id === pendingOverlayIdRef.current) return;
           if (textNoteEditorRef.current?.overlayId === event.overlay.id) return;
           const serialized = serializeOverlay(event.overlay);
-          if (serialized) setSelectedDrawing(serialized);
+          if (serialized) {
+            setSelectedAlertId(null);
+            setSelectedDrawing(serialized);
+          }
         },
         onDoubleClick: (event: OverlayEvent<unknown>) => {
           if (event.overlay.id === pendingOverlayIdRef.current) return;
@@ -2314,6 +2344,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           if (selectedIdRef.current) {
             setSelectedDrawing(null);
           }
+          setSelectedAlertId(null);
           return;
         }
 
@@ -2380,6 +2411,85 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       [selectedDrawing, commitCurrentOverlays]
     );
 
+    // Clear selected alert popover on symbol change or if the selected alert disappears
+    useEffect(() => {
+      setSelectedAlertId(null);
+      draggingAlertIdRef.current = null;
+    }, [symbol]);
+
+    useEffect(() => {
+      if (selectedAlertId && !symbolAlerts.some((a) => a.id === selectedAlertId)) {
+        setSelectedAlertId(null);
+      }
+    }, [selectedAlertId, symbolAlerts]);
+
+    // Render TradingView-style horizontal dashed price alert lines in isolated PRICE_ALERTS_GROUP
+    useEffect(() => {
+      const chart = chartRef.current;
+      if (!chart || loadingBars || barCount === 0) return;
+      if (draggingAlertIdRef.current) return;
+
+      chart.removeOverlay({ groupId: PRICE_ALERTS_GROUP });
+
+      // Sort triggered alerts behind active alerts so active amber lines stay crisply on top
+      const ordered = [...symbolAlerts].sort((a, b) => Number(a.active) - Number(b.active));
+
+      for (const alert of ordered) {
+        if (!Number.isFinite(alert.targetPrice) || alert.targetPrice <= 0) continue;
+        const isTriggered = !alert.active && alert.triggeredAt !== null;
+        const extendData: PriceAlertOverlayData = {
+          alertId: alert.id,
+          condition: alert.condition,
+          active: alert.active,
+          triggered: isTriggered,
+          note: alert.note,
+        };
+
+        chart.createOverlay({
+          id: `price_alert_${alert.id}`,
+          name: 'priceAlertLine',
+          groupId: PRICE_ALERTS_GROUP,
+          lock: !alert.active,
+          visible: true,
+          points: [{ value: alert.targetPrice }],
+          extendData,
+          onClick: () => {
+            setSelectedDrawing(null);
+            setSelectedAlertId(alert.id);
+          },
+          onSelected: () => {
+            setSelectedDrawing(null);
+            setSelectedAlertId(alert.id);
+          },
+          onPressedMoveStart: () => {
+            if (!alert.active) return;
+            draggingAlertIdRef.current = alert.id;
+          },
+          onPressedMoveEnd: (event: OverlayEvent<unknown>) => {
+            draggingAlertIdRef.current = null;
+            if (!alert.active) return;
+            const rawVal = event.overlay.points?.[0]?.value;
+            if (typeof rawVal !== 'number' || !Number.isFinite(rawVal) || rawVal <= 0) return;
+            const decimals = Math.max(0, Math.min(8, pricePrecisionRef.current));
+            const rounded = Number(rawVal.toFixed(decimals));
+            if (rounded > 0 && Math.abs(rounded - alert.targetPrice) > 1e-10) {
+              onUpdateAlertRef.current?.(alert.id, { targetPrice: rounded });
+            }
+          },
+        });
+      }
+
+      return () => {
+        if (!draggingAlertIdRef.current) {
+          chart.removeOverlay({ groupId: PRICE_ALERTS_GROUP });
+        }
+      };
+    }, [symbolAlerts, symbol, barCount, loadingBars, pricePrecision]);
+
+    const selectedChartAlert = selectedAlertId
+      ? symbolAlerts.find((a) => a.id === selectedAlertId) ?? null
+      : null;
+
     const isLogScale = !percentageScale && display.priceScale === 'logarithm';
     const timeframeLabel =
       TIMEFRAMES.find((tf) => tf.interval === interval)?.label ?? interval.toUpperCase();
@@ -2426,7 +2536,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           />
 
           {/* Floating Drawing Properties Toolbar */}
-          {selectedDrawing && !textNoteEditor && (
+          {selectedDrawing && !textNoteEditor && !selectedChartAlert && (
             <FloatingDrawingToolbar
               drawing={selectedDrawing}
               onUpdate={handleUpdateSelected}
@@ -2438,6 +2548,19 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                   : undefined
               }
               onClose={() => setSelectedDrawing(null)}
+            />
+          )}
+
+          {/* Quick-Edit Popover for Clicked Price Alert Line/Badge on Chart */}
+          {selectedChartAlert && !textNoteEditor && onUpdateAlert && onDeleteAlert && (
+            <ChartAlertPopover
+              alert={selectedChartAlert}
+              pricePrecision={pricePrecision}
+              onSave={(alertId, patch) => onUpdateAlert(alertId, patch)}
+              onToggle={onToggleAlert}
+              onRearm={onRearmAlert}
+              onDelete={onDeleteAlert}
+              onClose={() => setSelectedAlertId(null)}
             />
           )}
 

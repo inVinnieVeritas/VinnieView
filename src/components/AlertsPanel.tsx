@@ -9,6 +9,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Send,
   Trash2,
   X,
 } from 'lucide-react';
@@ -60,6 +61,7 @@ interface AlertsPanelProps {
   isSignedIn: boolean;
   pushSubscription: PushSubscriptionRecord | null;
   onUpdatePushSubscription: (sub: PushSubscriptionRecord | null) => Promise<void>;
+  onSendTestTelegram?: () => Promise<{ ok: boolean; message: string }>;
   onOpenSignIn?: () => void;
 }
 
@@ -83,6 +85,7 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   isSignedIn,
   pushSubscription,
   onUpdatePushSubscription,
+  onSendTestTelegram,
   onOpenSignIn,
 }) => {
   const [symbol, setSymbol] = useState<string>(draft?.symbol || activeSymbol);
@@ -102,6 +105,11 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   );
   const [pushBusy, setPushBusy] = useState(false);
   const [pushStatusMessage, setPushStatusMessage] = useState<string | null>(null);
+  const [telegramBusy, setTelegramBusy] = useState(false);
+  const [telegramStatus, setTelegramStatus] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const vapidConfigured = Boolean(getVapidPublicKey());
 
   // Sync draft (e.g. from horizontal line click) into form fields
@@ -231,6 +239,23 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
       setPushStatusMessage('Web Push subscription removed for this device.');
     } finally {
       setPushBusy(false);
+    }
+  };
+
+  const handleTestTelegram = async () => {
+    if (!onSendTestTelegram || telegramBusy) return;
+    setTelegramBusy(true);
+    setTelegramStatus(null);
+    try {
+      const result = await onSendTestTelegram();
+      setTelegramStatus(result);
+    } catch (err) {
+      setTelegramStatus({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to send test Telegram alert.',
+      });
+    } finally {
+      setTelegramBusy(false);
     }
   };
 
@@ -494,6 +519,58 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
             <p className="mt-2 text-[11px] text-[#94a3b8]">{pushStatusMessage}</p>
           )}
         </div>
+
+        {/* Telegram Delivery Settings Card */}
+        {onSendTestTelegram && (
+          <div className="rounded-md border border-[#2a2e39] bg-[#181c27] p-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#f8fafc]">
+                  <Send className="h-3.5 w-3.5 text-[#38bdf8]" />
+                  <span>Telegram Alerts</span>
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-[#787b86]">
+                  Triggered alerts forward to your configured Telegram bot chat (server env{' '}
+                  <code className="text-[#94a3b8]">TELEGRAM_BOT_TOKEN</code> &amp;{' '}
+                  <code className="text-[#94a3b8]">TELEGRAM_CHAT_ID</code>) and run on{' '}
+                  <code className="text-[#94a3b8]">/api/cron/check-alerts</code>.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-2.5 flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="send-test-telegram-btn"
+                disabled={telegramBusy || !isSignedIn}
+                onClick={() => void handleTestTelegram()}
+                className="inline-flex h-7 items-center gap-1.5 rounded border border-[#38bdf8]/45 bg-[#38bdf8]/12 px-2.5 text-[11px] font-medium text-[#7dd3fc] transition-colors hover:bg-[#38bdf8]/22 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Send className="h-3 w-3" />
+                {telegramBusy ? 'Sending...' : 'Send Test Telegram Alert'}
+              </button>
+              {!isSignedIn && onOpenSignIn && (
+                <button
+                  type="button"
+                  onClick={onOpenSignIn}
+                  className="text-[11px] text-[#7aa7ff] hover:underline"
+                >
+                  Sign in first
+                </button>
+              )}
+            </div>
+
+            {telegramStatus && (
+              <p
+                className={`mt-2 text-[11px] leading-relaxed ${
+                  telegramStatus.ok ? 'text-[#26a69a]' : 'text-[#ff8a88]'
+                }`}
+              >
+                {telegramStatus.message}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* Alerts Filter & List */}
         <div className="space-y-2.5">

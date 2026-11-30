@@ -18,10 +18,14 @@ test('firestore.rules secures every collection defined in firebase-blueprint.jso
   assert.ok(blueprint.firestore['/users/{userId}/symbolDrawings/{symbolKey}']);
   assert.ok(blueprint.firestore['/users/{userId}/portfolio/{docId}']);
   assert.ok(blueprint.firestore['/users/{userId}/alerts/{alertId}']);
+  assert.ok(blueprint.firestore['/alertMirrors/{mirrorKey}']);
   assert.match(rulesContent, /match\s+\/users\/\{userId\}/);
   assert.match(rulesContent, /match\s+\/symbolDrawings\/\{symbolKey\}/);
   assert.match(rulesContent, /match\s+\/portfolio\/\{docId\}/);
   assert.match(rulesContent, /match\s+\/alerts\/\{alertId\}/);
+  assert.match(rulesContent, /match\s+\/alertMirrors\/\{mirrorKey\}/);
+  assert.match(rulesContent, /isValidMirrorKey/);
+  assert.match(rulesContent, /isValidAlertMirrorWrite/);
 });
 
 test('firestore.rules enforces strict owner isolation while allowing flexible workspace preference updates', () => {

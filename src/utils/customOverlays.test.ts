@@ -14,6 +14,7 @@ const {
   computeFibonacciLevels,
   computeMeasureMetrics,
   EMOJI_CATEGORIES,
+  formatChartAlertBadgeText,
   formatMeasureElapsed,
 } = await import('./customOverlays');
 
@@ -118,5 +119,24 @@ describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', (
     assert.equal(levels[3].price, 55000);
     assert.equal(levels[4].price, 53820);
     assert.equal(levels[6].price, 50000);
+  });
+
+  it('formats compact TradingView-style chart alert badges for active and triggered states', () => {
+    assert.equal(
+      formatChartAlertBadgeText({ condition: 'above', active: true, triggered: false }, 96000, 2),
+      'Alert > 96,000.00'
+    );
+    assert.equal(
+      formatChartAlertBadgeText(
+        { condition: 'below', active: true, triggered: false, note: 'Support retest' },
+        91250.5,
+        2
+      ),
+      'Alert < 91,250.50 · Support retest'
+    );
+    assert.equal(
+      formatChartAlertBadgeText({ condition: 'cross', active: false, triggered: true }, 100.25, 2),
+      'Triggered × 100.25'
+    );
   });
 });

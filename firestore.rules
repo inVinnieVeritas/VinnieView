@@ -28,6 +28,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidMirrorKey(key) {
+      return key is string && key.size() == 64 && key.matches('^[a-f0-9]{64}$');
+    }
+
     function isValidSymbolKey(key) {
       return key is string &&
         key.size() >= 1 &&
@@ -47,6 +51,24 @@ service cloud.firestore {
           (sym.size() <= 20 && sym.matches('^[A-Z0-9^][A-Z0-9.\\-^]{0,19}$')) ||
           (sym.size() <= 32 && sym.matches('^[a-zA-Z0-9._/\\-^=!$]+$'))
         );
+    }
+
+    function isValidAlertMirrorWrite(data) {
+      return data is map &&
+        data.keys().size() <= 3 &&
+        'alerts' in data &&
+        data.alerts is list &&
+        data.alerts.size() <= 100 &&
+        (data.alerts.size() == 0 || data.alerts[0] is map) &&
+        (!('triggered' in data) || (
+          data.triggered is list &&
+          data.triggered.size() <= 100 &&
+          (data.triggered.size() == 0 || data.triggered[0] is map)
+        )) &&
+        'updatedAt' in data &&
+        data.updatedAt is number &&
+        data.updatedAt >= 0 &&
+        data.updatedAt <= 9999999999999;
     }
 
     // Flexible, non-blocking workspace validation for /users/{userId}.
@@ -94,9 +116,20 @@ service cloud.firestore {
         (!('targetPrice' in data) || (data.targetPrice is number && data.targetPrice > 0 && data.targetPrice <= 1000000000000)) &&
         (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
         (!('active' in data) || data.active is bool) &&
-        (!('triggeredAt' in data) || data.triggeredAt == null || (data.triggeredAt is number && data.triggeredAt >= 0 && data.triggeredAt <= 9999999999999)) &&
+        (!('triggered' in data) || data.triggered is bool) &&
+        (!('triggeredAt' in data) || data.triggeredAt == null || data.triggeredAt is timestamp || (data.triggeredAt is number && data.triggeredAt >= 0 && data.triggeredAt <= 9999999999999)) &&
         (!('createdAt' in data) || data.createdAt is timestamp) &&
         (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    // Minimal, non-sensitive active-alerts mirror keyed by a server-only 256-bit SHA-256 capability ID
+    // derived from CRON_SECRET for Starter-Tier cold-start background cron recovery.
+    // Contains only { id, symbol, source, condition, targetPrice, createdAt } — zero PII or user workspace data.
+    match /alertMirrors/{mirrorKey} {
+      allow list: if false;
+      allow delete: if false;
+      allow get: if isValidMirrorKey(mirrorKey);
+      allow create, update: if isValidMirrorKey(mirrorKey) && isValidAlertMirrorWrite(incoming());
     }
 
     // Collection: /users/{userId}

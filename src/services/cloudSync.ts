@@ -736,6 +736,19 @@ function parseFirestoreAlertDoc(docId: string, data: Record<string, unknown>): P
       ? (data.updatedAt as { toMillis: () => number }).toMillis()
       : createdAt;
 
+  let triggeredAt: number | null = null;
+  if (
+    data.triggeredAt &&
+    typeof (data.triggeredAt as { toMillis?: () => number }).toMillis === 'function'
+  ) {
+    triggeredAt = (data.triggeredAt as { toMillis: () => number }).toMillis();
+  } else if (typeof data.triggeredAt === 'number' && Number.isFinite(data.triggeredAt) && data.triggeredAt >= 0) {
+    triggeredAt = Math.trunc(data.triggeredAt);
+  }
+
+  const isMarkedTriggered = data.triggered === true || triggeredAt !== null;
+  const active = isMarkedTriggered ? false : data.active;
+
   return sanitizePriceAlert({
     id: docId,
     symbol: data.symbol,
@@ -743,8 +756,8 @@ function parseFirestoreAlertDoc(docId: string, data: Record<string, unknown>): P
     condition: data.condition,
     targetPrice: data.targetPrice,
     note: data.note,
-    active: data.active,
-    triggeredAt: data.triggeredAt ?? null,
+    active,
+    triggeredAt: triggeredAt ?? (data.triggered === true ? updatedAt : null),
     createdAt,
     updatedAt,
   });
@@ -824,6 +837,7 @@ export async function createCloudAlert(
     targetPrice: clean.targetPrice,
     ...(clean.note ? { note: clean.note } : {}),
     active: clean.active,
+    triggered: clean.triggeredAt !== null,
     triggeredAt: clean.triggeredAt,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -865,19 +879,24 @@ export async function updateCloudAlert(uid: string, alert: PriceAlert): Promise<
   const alertRef = doc(db, 'users', uid, 'alerts', clean.id);
 
   try {
-    await updateDoc(
+    await setDoc(
       alertRef,
       stripUndefinedDeep({
+        ownerId: uid,
+        symbol: clean.symbol,
+        source: resolveAlertSource(clean.symbol),
         condition: clean.condition,
         targetPrice: clean.targetPrice,
         note: clean.note ?? '',
         active: clean.active,
+        triggered: clean.triggeredAt !== null,
         triggeredAt: clean.triggeredAt,
         updatedAt: serverTimestamp(),
-      })
+      }),
+      { merge: true }
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, alertPath);
+    handleFirestoreError(error, OperationType.WRITE, alertPath);
   }
 }
 

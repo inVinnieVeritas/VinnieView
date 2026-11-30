@@ -1,7 +1,16 @@
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import {
+  evaluateServerAlertTrigger,
+  formatTelegramAlertMessage,
+  formatTelegramTestMessage,
+  resolveServerAlertSource,
+  type CronAlertCondition,
+  type CronAlertSource,
+} from './src/utils/cronAlerts.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2086,6 +2095,818 @@ function sanitizeAnalyticsHoldingsBody(raw: unknown): PortfolioAnalyticsHoldingI
   return cleaned;
 }
 
+// ============================================================================
+// Background Price Alert Checker (Starter-Tier Zero-IAM) & Telegram Delivery
+// ============================================================================
+
+interface FirebaseAppletClientConfig {
+  projectId: string;
+  apiKey: string;
+  firestoreDatabaseId: string;
+}
+
+interface VerifiedFirebaseUser {
+  uid: string;
+  email: string | null;
+  idToken: string;
+}
+
+interface ServerAlertRecord {
+  id: string;
+  ownerId: string;
+  symbol: string;
+  source: CronAlertSource;
+  condition: CronAlertCondition;
+  targetPrice: number;
+  note?: string;
+  active: boolean;
+  triggeredAt: number | null;
+  createdAt?: number;
+  fromFirestoreRest?: boolean;
+  fromMirror?: boolean;
+  idToken?: string;
+}
+
+interface ServerTriggeredRecord {
+  id: string;
+  triggeredAt: number;
+  triggeredPrice: number;
+}
+
+interface MirrorAlertEntry {
+  id: string;
+  symbol: string;
+  source: CronAlertSource;
+  condition: CronAlertCondition;
+  targetPrice: number;
+  createdAt: number;
+}
+
+const ALERT_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const ALERT_SYMBOL_FALLBACK_REGEX = /^[a-zA-Z0-9._/\-^=!$]{1,32}$/;
+const MAX_SYNCED_USERS = 500;
+const MAX_ALERTS_PER_USER = 100;
+const MIRROR_OWNER_BUCKET = '__mirror__';
+const RECENT_TELEGRAM_DEDUP_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+const serverActiveAlertsByUid = new Map<string, Map<string, ServerAlertRecord>>();
+const serverTriggeredAlertsByUid = new Map<string, Map<string, ServerTriggeredRecord>>();
+const serverTriggeredMirrorById = new Map<string, ServerTriggeredRecord>();
+const serverLastObservedPriceBySymbol = new Map<string, number>();
+const recentTelegramDeliveries = new Map<string, number>();
+let mirrorHydratedFromFirestore = false;
+
+function loadFirebaseAppletClientConfig(): FirebaseAppletClientConfig | null {
+  try {
+    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (!fs.existsSync(configPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    const projectId = typeof raw.projectId === 'string' ? raw.projectId.trim() : '';
+    const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
+    const firestoreDatabaseId =
+      typeof raw.firestoreDatabaseId === 'string' && raw.firestoreDatabaseId.trim()
+        ? raw.firestoreDatabaseId.trim()
+        : '(default)';
+    if (!projectId || !apiKey) return null;
+    return { projectId, apiKey, firestoreDatabaseId };
+  } catch (err) {
+    console.error('[alerts] Failed to read firebase-applet-config.json:', err);
+    return null;
+  }
+}
+
+const firebaseAppletConfig = loadFirebaseAppletClientConfig();
+
+function isValidServerAlertSymbol(symbol: string): boolean {
+  const trimmed = symbol.trim();
+  if (!trimmed || trimmed.length > 110) return false;
+  if (DEX_SYMBOL_REGEX.test(trimmed)) return true;
+  const upper = trimmed.toUpperCase();
+  if (OKX_SYMBOL_REGEX.test(upper)) return true;
+  if (normalizeBinanceSymbolServer(upper) !== null) return true;
+  if (isYahooInstrumentSymbol(upper)) return true;
+  return ALERT_SYMBOL_FALLBACK_REGEX.test(trimmed);
+}
+
+function isValidCronSecret(req: express.Request): boolean {
+  const expected = process.env.CRON_SECRET?.trim() ?? '';
+  if (!expected) return false;
+
+  const headerRaw = req.header('x-cron-secret');
+  const queryRaw = typeof req.query.secret === 'string' ? req.query.secret : '';
+  const candidate = (headerRaw && headerRaw.trim()) || queryRaw.trim();
+  if (!candidate) return false;
+
+  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  const candidateDigest = crypto.createHash('sha256').update(candidate, 'utf8').digest();
+  return crypto.timingSafeEqual(expectedDigest, candidateDigest);
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const authHeader = req.header('authorization') ?? '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (token.length < 20 || token.length > 4096) return null;
+  return token;
+}
+
+async function verifyFirebaseIdToken(req: express.Request): Promise<VerifiedFirebaseUser | null> {
+  const idToken = extractBearerToken(req);
+  if (!idToken || !firebaseAppletConfig) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const url = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
+      firebaseAppletConfig.apiKey
+    )}`;
+    const response = await fetch(url, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken }),
+    });
+    if (!response.ok) return null;
+    const json = (await response.json()) as {
+      users?: Array<{ localId?: string; email?: string }>;
+    };
+    const user = Array.isArray(json.users) ? json.users[0] : null;
+    const uid = typeof user?.localId === 'string' ? user.localId.trim() : '';
+    if (!uid || !ALERT_ID_REGEX.test(uid)) return null;
+    const email = typeof user?.email === 'string' ? user.email.trim() : null;
+    return { uid, email, idToken };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function sendTelegramMessage(
+  htmlText: string
+): Promise<{ ok: boolean; configured: boolean; error?: string }> {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() ?? '';
+  const chatId = process.env.TELEGRAM_CHAT_ID?.trim() ?? '';
+  if (!botToken || !chatId) {
+    return {
+      ok: false,
+      configured: false,
+      error:
+        'Telegram is not configured on the server. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in environment secrets.',
+    };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: htmlText,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+      }),
+    });
+
+    if (!response.ok) {
+      let description = `Telegram API responded with HTTP ${response.status}`;
+      try {
+        const errJson = (await response.json()) as { description?: string };
+        if (typeof errJson.description === 'string' && errJson.description.trim()) {
+          description = errJson.description.trim().slice(0, 200);
+        }
+      } catch {
+        // Ignore parse failure on error body
+      }
+      console.error('[telegram] sendMessage failed:', response.status, description);
+      return { ok: false, configured: true, error: description };
+    }
+
+    return { ok: true, configured: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Network error sending Telegram message';
+    console.error('[telegram] sendMessage error:', message);
+    return { ok: false, configured: true, error: 'Unable to reach Telegram API right now.' };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function claimTelegramDeliverySlot(dedupKey: string): boolean {
+  const now = Date.now();
+  if (recentTelegramDeliveries.size > 500) {
+    for (const [k, ts] of recentTelegramDeliveries.entries()) {
+      if (now - ts > RECENT_TELEGRAM_DEDUP_TTL_MS) {
+        recentTelegramDeliveries.delete(k);
+      }
+    }
+  }
+  const existing = recentTelegramDeliveries.get(dedupKey);
+  if (existing && now - existing < RECENT_TELEGRAM_DEDUP_TTL_MS) {
+    return false;
+  }
+  recentTelegramDeliveries.set(dedupKey, now);
+  return true;
+}
+
+function readFirestoreFieldString(fields: Record<string, unknown>, key: string): string | null {
+  const raw = fields[key] as { stringValue?: unknown } | undefined;
+  return typeof raw?.stringValue === 'string' ? raw.stringValue : null;
+}
+
+function readFirestoreFieldBool(fields: Record<string, unknown>, key: string): boolean | null {
+  const raw = fields[key] as { booleanValue?: unknown } | undefined;
+  return typeof raw?.booleanValue === 'boolean' ? raw.booleanValue : null;
+}
+
+function readFirestoreFieldNumber(fields: Record<string, unknown>, key: string): number | null {
+  const raw = fields[key] as { doubleValue?: unknown; integerValue?: unknown } | undefined;
+  if (typeof raw?.doubleValue === 'number' && Number.isFinite(raw.doubleValue)) {
+    return raw.doubleValue;
+  }
+  if (typeof raw?.integerValue === 'string' || typeof raw?.integerValue === 'number') {
+    const n = Number(raw.integerValue);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function readFirestoreFieldTriggeredAt(fields: Record<string, unknown>): number | null {
+  const raw = fields.triggeredAt as
+    | { nullValue?: unknown; timestampValue?: unknown; integerValue?: unknown; doubleValue?: unknown }
+    | undefined;
+  if (!raw || raw.nullValue !== undefined) return null;
+  if (typeof raw.timestampValue === 'string') {
+    const parsed = Date.parse(raw.timestampValue);
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }
+  const numeric = readFirestoreFieldNumber(fields, 'triggeredAt');
+  return numeric !== null && numeric >= 0 ? Math.trunc(numeric) : null;
+}
+
+async function fetchUserFirestoreAlertsViaRest(
+  uid: string,
+  idToken: string
+): Promise<ServerAlertRecord[]> {
+  if (!firebaseAppletConfig) return [];
+  const { projectId, firestoreDatabaseId } = firebaseAppletConfig;
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(`${baseUrl}/users/${encodeURIComponent(uid)}:runQuery`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'alerts' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'ownerId' },
+              op: 'EQUAL',
+              value: { stringValue: uid },
+            },
+          },
+          limit: MAX_ALERTS_PER_USER,
+        },
+      }),
+    });
+
+    if (!response.ok) {
+      console.error('[cron] Firestore REST alerts query failed:', response.status);
+      return [];
+    }
+
+    const rows = (await response.json()) as Array<{
+      document?: { name?: string; fields?: Record<string, unknown> };
+    }>;
+    if (!Array.isArray(rows)) return [];
+
+    const alerts: ServerAlertRecord[] = [];
+    for (const row of rows) {
+      const docName = row?.document?.name;
+      const fields = row?.document?.fields;
+      if (!docName || !fields) continue;
+      const alertId = docName.split('/').pop() ?? '';
+      if (!ALERT_ID_REGEX.test(alertId)) continue;
+
+      const active = readFirestoreFieldBool(fields, 'active');
+      const triggered = readFirestoreFieldBool(fields, 'triggered');
+      const triggeredAt = readFirestoreFieldTriggeredAt(fields);
+      if (active !== true || triggered === true || triggeredAt !== null) continue;
+
+      const symbol = readFirestoreFieldString(fields, 'symbol')?.trim() ?? '';
+      const rawCondition = readFirestoreFieldString(fields, 'condition') ?? '';
+      const targetPrice = readFirestoreFieldNumber(fields, 'targetPrice');
+      const note = readFirestoreFieldString(fields, 'note')?.trim() ?? undefined;
+
+      if (!isValidServerAlertSymbol(symbol)) continue;
+      if (rawCondition !== 'above' && rawCondition !== 'below' && rawCondition !== 'cross') continue;
+      if (targetPrice === null || !Number.isFinite(targetPrice) || targetPrice <= 0) continue;
+
+      alerts.push({
+        id: alertId,
+        ownerId: uid,
+        symbol,
+        source: resolveServerAlertSource(symbol),
+        condition: rawCondition,
+        targetPrice,
+        ...(note ? { note: note.slice(0, 200) } : {}),
+        active: true,
+        triggeredAt: null,
+        fromFirestoreRest: true,
+        idToken,
+      });
+    }
+    return alerts;
+  } catch (err) {
+    console.error('[cron] Firestore REST alerts query error:', err);
+    return [];
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function markFirestoreAlertTriggeredViaRest(
+  uid: string,
+  alertId: string,
+  idToken: string
+): Promise<boolean> {
+  if (!firebaseAppletConfig) return false;
+  const { projectId, firestoreDatabaseId } = firebaseAppletConfig;
+  const docPath = `projects/${projectId}/databases/${firestoreDatabaseId}/documents/users/${uid}/alerts/${alertId}`;
+  const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents:commit`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(commitUrl, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: docPath,
+              fields: {
+                active: { booleanValue: false },
+                triggered: { booleanValue: true },
+              },
+            },
+            updateMask: {
+              fieldPaths: ['active', 'triggered'],
+            },
+            updateTransforms: [
+              { fieldPath: 'triggeredAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!response.ok) {
+      console.error('[cron] Firestore REST trigger commit failed:', response.status);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error('[cron] Firestore REST trigger commit error:', err);
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function getAlertMirrorKey(): string | null {
+  const secret = process.env.CRON_SECRET?.trim() ?? '';
+  if (!secret) return null;
+  return crypto
+    .createHash('sha256')
+    .update(`vinnieview-alert-mirror-v1:${secret}`, 'utf8')
+    .digest('hex');
+}
+
+function getAlertMirrorDocumentUrl(): string | null {
+  if (!firebaseAppletConfig) return null;
+  const mirrorKey = getAlertMirrorKey();
+  if (!mirrorKey) return null;
+  const { projectId, firestoreDatabaseId } = firebaseAppletConfig;
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(
+    firestoreDatabaseId
+  )}/documents/alertMirrors/${mirrorKey}`;
+}
+
+function buildMirrorAlertListFromMemory(): MirrorAlertEntry[] {
+  const seen = new Set<string>();
+  const list: MirrorAlertEntry[] = [];
+  for (const userMap of serverActiveAlertsByUid.values()) {
+    for (const alert of userMap.values()) {
+      if (!alert.active || alert.triggeredAt !== null) continue;
+      if (seen.has(alert.id)) continue;
+      seen.add(alert.id);
+      list.push({
+        id: alert.id,
+        symbol: alert.symbol,
+        source: alert.source,
+        condition: alert.condition,
+        targetPrice: alert.targetPrice,
+        createdAt:
+          typeof alert.createdAt === 'number' && Number.isFinite(alert.createdAt)
+            ? Math.trunc(alert.createdAt)
+            : Date.now(),
+      });
+      if (list.length >= MAX_ALERTS_PER_USER) return list;
+    }
+  }
+  return list;
+}
+
+function buildMirrorTriggeredListFromMemory(): ServerTriggeredRecord[] {
+  const byId = new Map<string, ServerTriggeredRecord>();
+  for (const [id, rec] of serverTriggeredMirrorById.entries()) {
+    byId.set(id, rec);
+  }
+  for (const userTriggered of serverTriggeredAlertsByUid.values()) {
+    for (const [id, rec] of userTriggered.entries()) {
+      byId.set(id, rec);
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => b.triggeredAt - a.triggeredAt)
+    .slice(0, MAX_ALERTS_PER_USER);
+}
+
+async function fetchAlertMirrorFromFirestore(): Promise<{
+  alerts: MirrorAlertEntry[];
+  triggered: ServerTriggeredRecord[];
+} | null> {
+  const mirrorUrl = getAlertMirrorDocumentUrl();
+  if (!mirrorUrl) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(mirrorUrl, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (response.status === 404) {
+      return { alerts: [], triggered: [] };
+    }
+    if (!response.ok) {
+      console.error('[cron] Firestore mirror GET failed:', response.status);
+      return null;
+    }
+
+    const doc = (await response.json()) as {
+      fields?: {
+        alerts?: { arrayValue?: { values?: Array<{ mapValue?: { fields?: Record<string, unknown> } }> } };
+        triggered?: { arrayValue?: { values?: Array<{ mapValue?: { fields?: Record<string, unknown> } }> } };
+      };
+    };
+
+    const alerts: MirrorAlertEntry[] = [];
+    const rawAlerts = doc?.fields?.alerts?.arrayValue?.values ?? [];
+    for (const entry of rawAlerts) {
+      const f = entry?.mapValue?.fields;
+      if (!f) continue;
+      const id = readFirestoreFieldString(f, 'id')?.trim() ?? '';
+      const symbol = readFirestoreFieldString(f, 'symbol')?.trim() ?? '';
+      const rawCondition = readFirestoreFieldString(f, 'condition') ?? '';
+      const targetPrice = readFirestoreFieldNumber(f, 'targetPrice');
+      const createdAt = readFirestoreFieldNumber(f, 'createdAt') ?? Date.now();
+      if (!ALERT_ID_REGEX.test(id)) continue;
+      if (!isValidServerAlertSymbol(symbol)) continue;
+      if (rawCondition !== 'above' && rawCondition !== 'below' && rawCondition !== 'cross') continue;
+      if (targetPrice === null || !Number.isFinite(targetPrice) || targetPrice <= 0) continue;
+      alerts.push({
+        id,
+        symbol,
+        source: resolveServerAlertSource(symbol),
+        condition: rawCondition,
+        targetPrice,
+        createdAt: Math.trunc(createdAt),
+      });
+      if (alerts.length >= MAX_ALERTS_PER_USER) break;
+    }
+
+    const triggered: ServerTriggeredRecord[] = [];
+    const rawTriggered = doc?.fields?.triggered?.arrayValue?.values ?? [];
+    for (const entry of rawTriggered) {
+      const f = entry?.mapValue?.fields;
+      if (!f) continue;
+      const id = readFirestoreFieldString(f, 'id')?.trim() ?? '';
+      const triggeredAt = readFirestoreFieldNumber(f, 'triggeredAt');
+      const triggeredPrice = readFirestoreFieldNumber(f, 'triggeredPrice');
+      if (!ALERT_ID_REGEX.test(id)) continue;
+      if (triggeredAt === null || triggeredAt < 0) continue;
+      if (triggeredPrice === null || triggeredPrice <= 0) continue;
+      triggered.push({
+        id,
+        triggeredAt: Math.trunc(triggeredAt),
+        triggeredPrice,
+      });
+      if (triggered.length >= MAX_ALERTS_PER_USER) break;
+    }
+
+    return { alerts, triggered };
+  } catch (err) {
+    console.error('[cron] Firestore mirror GET error:', err);
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function patchAlertMirrorInFirestore(
+  alerts: MirrorAlertEntry[],
+  triggered: ServerTriggeredRecord[]
+): Promise<boolean> {
+  const mirrorUrl = getAlertMirrorDocumentUrl();
+  if (!mirrorUrl) return false;
+
+  const trimmedAlerts = alerts.slice(0, MAX_ALERTS_PER_USER);
+  const trimmedTriggered = triggered.slice(0, MAX_ALERTS_PER_USER);
+  const now = Date.now();
+
+  const patchUrl =
+    `${mirrorUrl}?updateMask.fieldPaths=alerts` +
+    `&updateMask.fieldPaths=triggered` +
+    `&updateMask.fieldPaths=updatedAt`;
+
+  const body = {
+    fields: {
+      alerts: {
+        arrayValue: {
+          values: trimmedAlerts.map((a) => ({
+            mapValue: {
+              fields: {
+                id: { stringValue: a.id },
+                symbol: { stringValue: a.symbol },
+                source: { stringValue: a.source },
+                condition: { stringValue: a.condition },
+                targetPrice: { doubleValue: a.targetPrice },
+                createdAt: { integerValue: String(Math.trunc(a.createdAt)) },
+              },
+            },
+          })),
+        },
+      },
+      triggered: {
+        arrayValue: {
+          values: trimmedTriggered.map((t) => ({
+            mapValue: {
+              fields: {
+                id: { stringValue: t.id },
+                triggeredAt: { integerValue: String(Math.trunc(t.triggeredAt)) },
+                triggeredPrice: { doubleValue: t.triggeredPrice },
+              },
+            },
+          })),
+        },
+      },
+      updatedAt: { integerValue: String(now) },
+    },
+  };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(patchUrl, {
+      method: 'PATCH',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      console.error('[cron] Firestore mirror PATCH failed:', response.status);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error('[cron] Firestore mirror PATCH error:', err);
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<string, number>> {
+  const prices = new Map<string, number>();
+  if (uniqueSymbols.length === 0) return prices;
+
+  const binanceSymbols: string[] = [];
+  const okxSymbols: string[] = [];
+  const dexSymbols: string[] = [];
+  const yahooSymbols: string[] = [];
+
+  for (const sym of uniqueSymbols) {
+    const source = resolveServerAlertSource(sym);
+    if (source === 'binance') binanceSymbols.push(sym);
+    else if (source === 'okx') okxSymbols.push(sym);
+    else if (source === 'dex') dexSymbols.push(sym);
+    else yahooSymbols.push(sym);
+  }
+
+  const tasks: Promise<void>[] = [];
+
+  // 1. Binance (1 snapshot fetch for all Binance alerts + targeted fallback for slash/new pairs)
+  if (binanceSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        let snapshots = new Map<string, TickerSnapshot>();
+        try {
+          snapshots = await getBinanceTickerSnapshots();
+        } catch {
+          // Fall through to per-symbol ticker/price fallback
+        }
+        const missing: Array<{ original: string; normalized: string }> = [];
+        for (const sym of binanceSymbols) {
+          const normalized = normalizeBinanceSymbolServer(sym);
+          if (!normalized) continue;
+          const snap = snapshots.get(normalized);
+          if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+            prices.set(sym, snap.price);
+          } else {
+            missing.push({ original: sym, normalized });
+          }
+        }
+        if (missing.length > 0) {
+          await Promise.allSettled(
+            missing.slice(0, 12).map(async ({ original, normalized }) => {
+              const { status, data } = await fetchJsonWithTimeout(
+                `${BINANCE_BASE_URL}/ticker/price?symbol=${encodeURIComponent(normalized)}`,
+                6000
+              );
+              if (status === 200 && data && typeof data === 'object') {
+                const p = Number((data as { price?: string }).price);
+                if (Number.isFinite(p) && p > 0) {
+                  prices.set(original, p);
+                }
+              }
+            })
+          );
+        }
+      })()
+    );
+  }
+
+  // 2. OKX (1 snapshot fetch for all OKX alerts)
+  if (okxSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const snapshots = await getOkxTickerSnapshots();
+          for (const sym of okxSymbols) {
+            const match = OKX_SYMBOL_REGEX.exec(sym.trim().toUpperCase());
+            if (!match) continue;
+            const snap = snapshots.get(match[1]);
+            if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+              prices.set(sym, snap.price);
+            }
+          }
+        } catch {
+          // Ignore transient OKX error
+        }
+      })()
+    );
+  }
+
+  // 3. DEX (DexScreener batched by chain + GeckoTerminal pool fallback)
+  if (dexSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        const now = Date.now();
+        const missingItems: Array<{ symbol: string; network: DexNetwork; poolAddress: string }> = [];
+        const missingByChain = new Map<
+          string,
+          Array<{ symbol: string; network: DexNetwork; poolAddress: string }>
+        >();
+
+        for (const sym of dexSymbols) {
+          const cached = dexQuoteCache.get(sym);
+          if (cached && now - cached.cachedAt < DEX_QUOTE_CACHE_TTL_MS && cached.quote.price > 0) {
+            prices.set(sym, cached.quote.price);
+            continue;
+          }
+          const match = DEX_SYMBOL_REGEX.exec(sym);
+          if (!match) continue;
+          const network = match[1] as DexNetwork;
+          const poolAddress = match[3];
+          const item = { symbol: sym, network, poolAddress };
+          missingItems.push(item);
+          const dsChain = DEX_NETWORK_CONFIG[network].dsChain;
+          const bucket = missingByChain.get(dsChain) ?? [];
+          bucket.push(item);
+          missingByChain.set(dsChain, bucket);
+        }
+
+        await Promise.allSettled(
+          Array.from(missingByChain.entries()).map(async ([dsChain, items]) => {
+            const addresses = items.map((i) => i.poolAddress).join(',');
+            const url = `${DEXSCREENER_BASE_URL}/pairs/${dsChain}/${addresses}`;
+            const { status, data } = await fetchJsonWithTimeout(url, 8000);
+            if (status !== 200 || !data || typeof data !== 'object') return;
+            const payload = data as { pairs?: DexScreenerPairRaw[]; pair?: DexScreenerPairRaw };
+            const pairsList: DexScreenerPairRaw[] = Array.isArray(payload.pairs)
+              ? payload.pairs
+              : payload.pair
+                ? [payload.pair]
+                : [];
+            const byPoolLower = new Map<string, DexScreenerPairRaw>();
+            for (const p of pairsList) {
+              if (typeof p?.pairAddress === 'string') {
+                byPoolLower.set(p.pairAddress.toLowerCase(), p);
+              }
+            }
+            for (const item of items) {
+              const matched = byPoolLower.get(item.poolAddress.toLowerCase());
+              const price = Number(matched?.priceUsd);
+              if (Number.isFinite(price) && price > 0) {
+                prices.set(item.symbol, price);
+              }
+            }
+          })
+        );
+
+        const stillMissing = missingItems.filter((item) => !prices.has(item.symbol));
+        if (stillMissing.length > 0) {
+          await Promise.allSettled(
+            stillMissing.slice(0, 8).map(async (item) => {
+              const gtSlug = DEX_NETWORK_CONFIG[item.network].gtSlug;
+              const url = `${GECKOTERMINAL_BASE_URL}/networks/${gtSlug}/pools/${encodeURIComponent(
+                item.poolAddress
+              )}`;
+              const { status, data } = await fetchJsonWithTimeout(
+                url,
+                8000,
+                'application/json;version=20230302'
+              );
+              if (status !== 200 || !data || typeof data !== 'object') return;
+              const pool = (data as { data?: GeckoPoolItemRaw }).data;
+              const price = Number(pool?.attributes?.base_token_price_usd);
+              if (Number.isFinite(price) && price > 0) {
+                prices.set(item.symbol, price);
+              }
+            })
+          );
+        }
+      })()
+    );
+  }
+
+  // 4. Yahoo Finance (stocks, ETFs like SPY, continuous futures 1! -> =F)
+  if (yahooSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        const byYahooUpstream = new Map<string, string[]>();
+        for (const sym of yahooSymbols) {
+          const upstream = toYahooFinanceSymbol(sym);
+          const group = byYahooUpstream.get(upstream) ?? [];
+          group.push(sym);
+          byYahooUpstream.set(upstream, group);
+        }
+        await Promise.allSettled(
+          Array.from(byYahooUpstream.entries()).map(async ([upstream, origSymbols]) => {
+            try {
+              const quote = await fetchYahooStockQuote(upstream);
+              if (quote && Number.isFinite(quote.price) && quote.price > 0) {
+                for (const orig of origSymbols) {
+                  prices.set(orig, quote.price);
+                }
+              }
+            } catch {
+              // Ignore transient Yahoo error for individual symbol
+            }
+          })
+        );
+      })()
+    );
+  }
+
+  await Promise.allSettled(tasks);
+  return prices;
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -3220,6 +4041,401 @@ async function startServer() {
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.json({ symbol: rawSym, url: resolvedUrl });
   });
+
+  // Sync signed-in user's active alerts to the lightweight in-memory Starter-Tier checker
+  // AND to the minimal non-sensitive Firestore cold-start mirror, returning any alerts
+  // triggered while the user was away so the client reconciles Firestore.
+  app.post('/api/alerts/sync', async (req, res) => {
+    const authUser = await verifyFirebaseIdToken(req);
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = req.body as { alerts?: unknown } | null;
+    if (!body || !Array.isArray(body.alerts) || body.alerts.length > MAX_ALERTS_PER_USER) {
+      res.status(400).json({ error: 'Invalid alerts payload.' });
+      return;
+    }
+
+    // On first sync after a cold start, pull any pending cron-triggered IDs from the mirror
+    if (!mirrorHydratedFromFirestore) {
+      mirrorHydratedFromFirestore = true;
+      const mirrorSnapshot = await fetchAlertMirrorFromFirestore();
+      if (mirrorSnapshot) {
+        for (const t of mirrorSnapshot.triggered) {
+          serverTriggeredMirrorById.set(t.id, t);
+        }
+      }
+    }
+
+    const uid = authUser.uid;
+    if (!serverActiveAlertsByUid.has(uid) && serverActiveAlertsByUid.size >= MAX_SYNCED_USERS) {
+      const oldestUid = serverActiveAlertsByUid.keys().next().value;
+      if (oldestUid && oldestUid !== MIRROR_OWNER_BUCKET) {
+        serverActiveAlertsByUid.delete(oldestUid);
+        serverTriggeredAlertsByUid.delete(oldestUid);
+      }
+    }
+
+    // Clear the generic mirror bucket once a real authenticated session syncs its authoritative list
+    serverActiveAlertsByUid.delete(MIRROR_OWNER_BUCKET);
+
+    const nextActiveMap = new Map<string, ServerAlertRecord>();
+    const pendingTriggeredMap = serverTriggeredAlertsByUid.get(uid);
+    const pendingTriggered: ServerTriggeredRecord[] = [];
+    const seenClientIds = new Set<string>();
+
+    for (const raw of body.alerts) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as Record<string, unknown>;
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      const symbol = typeof item.symbol === 'string' ? item.symbol.trim() : '';
+      const condition = item.condition;
+      const targetPrice = Number(item.targetPrice);
+      const active = item.active === true;
+      const triggeredAt =
+        typeof item.triggeredAt === 'number' && Number.isFinite(item.triggeredAt)
+          ? Math.trunc(item.triggeredAt)
+          : null;
+      const createdAt =
+        typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) && item.createdAt > 0
+          ? Math.trunc(item.createdAt)
+          : Date.now();
+      const updatedAt =
+        typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) && item.updatedAt > 0
+          ? Math.trunc(item.updatedAt)
+          : 0;
+      const note =
+        typeof item.note === 'string' && item.note.trim()
+          ? item.note.trim().slice(0, 200)
+          : undefined;
+
+      if (!ALERT_ID_REGEX.test(id)) continue;
+      if (!isValidServerAlertSymbol(symbol)) continue;
+      if (condition !== 'above' && condition !== 'below' && condition !== 'cross') continue;
+      if (!Number.isFinite(targetPrice) || targetPrice <= 0 || targetPrice > 1e12) continue;
+
+      seenClientIds.add(id);
+
+      // If the background cron triggered this alert while client still shows it active, return it for reconciliation
+      const bgTriggered = pendingTriggeredMap?.get(id) ?? serverTriggeredMirrorById.get(id);
+      if (bgTriggered) {
+        const rearmedAfterTrigger = updatedAt > bgTriggered.triggeredAt + 1000;
+        if (active && triggeredAt === null && !rearmedAfterTrigger) {
+          pendingTriggered.push(bgTriggered);
+          continue;
+        }
+        // Client already persisted the triggered state or explicitly re-armed the alert — clear pending entry
+        pendingTriggeredMap?.delete(id);
+        serverTriggeredMirrorById.delete(id);
+      }
+
+      if (!active || triggeredAt !== null) continue;
+
+      nextActiveMap.set(id, {
+        id,
+        ownerId: uid,
+        symbol,
+        source: resolveServerAlertSource(symbol),
+        condition,
+        targetPrice,
+        createdAt,
+        ...(note ? { note } : {}),
+        active: true,
+        triggeredAt: null,
+      });
+    }
+
+    // Prune pendingTriggered entries for alerts deleted by the user
+    if (pendingTriggeredMap) {
+      for (const id of Array.from(pendingTriggeredMap.keys())) {
+        if (!seenClientIds.has(id)) {
+          pendingTriggeredMap.delete(id);
+        }
+      }
+      if (pendingTriggeredMap.size === 0) {
+        serverTriggeredAlertsByUid.delete(uid);
+      }
+    }
+    for (const id of Array.from(serverTriggeredMirrorById.keys())) {
+      if (!seenClientIds.has(id)) {
+        serverTriggeredMirrorById.delete(id);
+      }
+    }
+
+    if (nextActiveMap.size > 0) {
+      serverActiveAlertsByUid.set(uid, nextActiveMap);
+    } else {
+      serverActiveAlertsByUid.delete(uid);
+    }
+
+    // Mirror active thresholds to Firestore REST for Starter-Tier cold-start cron fallback (best-effort)
+    void patchAlertMirrorInFirestore(
+      buildMirrorAlertListFromMemory(),
+      buildMirrorTriggeredListFromMemory()
+    );
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, synced: nextActiveMap.size, pendingTriggered });
+  });
+
+  // Deliver a Telegram notification when a live in-browser alert triggers
+  app.post('/api/alerts/notify-telegram', async (req, res) => {
+    const authUser = await verifyFirebaseIdToken(req);
+    if (!authUser) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
+
+    const alertId = typeof body.alertId === 'string' ? body.alertId.trim() : '';
+    const symbol = typeof body.symbol === 'string' ? body.symbol.trim() : '';
+    const condition = body.condition;
+    const targetPrice = Number(body.targetPrice);
+    const triggeredPrice = Number(body.triggeredPrice);
+    const note =
+      typeof body.note === 'string' && body.note.trim()
+        ? body.note.trim().slice(0, 200)
+        : undefined;
+
+    if (!ALERT_ID_REGEX.test(alertId) || !isValidServerAlertSymbol(symbol)) {
+      res.status(400).json({ error: 'Invalid alert identifier or symbol.' });
+      return;
+    }
+    if (condition !== 'above' && condition !== 'below' && condition !== 'cross') {
+      res.status(400).json({ error: 'Invalid alert condition.' });
+      return;
+    }
+    if (
+      !Number.isFinite(targetPrice) ||
+      targetPrice <= 0 ||
+      !Number.isFinite(triggeredPrice) ||
+      triggeredPrice <= 0
+    ) {
+      res.status(400).json({ error: 'Invalid price values.' });
+      return;
+    }
+
+    // Mark inactive in server registry & Firestore mirror so cron never re-fires this alert
+    serverActiveAlertsByUid.get(authUser.uid)?.delete(alertId);
+    serverActiveAlertsByUid.get(MIRROR_OWNER_BUCKET)?.delete(alertId);
+    void patchAlertMirrorInFirestore(
+      buildMirrorAlertListFromMemory(),
+      buildMirrorTriggeredListFromMemory()
+    );
+
+    const dedupKey = `${authUser.uid}:${alertId}:${targetPrice}`;
+    if (!claimTelegramDeliverySlot(dedupKey)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, delivered: false, configured: true });
+      return;
+    }
+
+    const message = formatTelegramAlertMessage({
+      symbol,
+      condition,
+      targetPrice,
+      triggeredPrice,
+      note,
+    });
+    const result = await sendTelegramMessage(message);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: result.ok || !result.configured,
+      delivered: result.ok,
+      configured: result.configured,
+    });
+  });
+
+  // Send a test Telegram alert from the Alerts panel
+  app.post('/api/alerts/test-telegram', async (req, res) => {
+    const authUser = await verifyFirebaseIdToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: 'Sign in to send a test Telegram alert.' });
+      return;
+    }
+
+    const result = await sendTelegramMessage(formatTelegramTestMessage(authUser.email));
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.configured) {
+      res.status(503).json({ ok: false, error: result.error });
+      return;
+    }
+    if (!result.ok) {
+      res.status(502).json({ ok: false, error: result.error || 'Telegram delivery failed.' });
+      return;
+    }
+    res.json({ ok: true, sentAt: Date.now() });
+  });
+
+  // Lightweight, zero-cost background alert checker (GET or POST /api/cron/check-alerts)
+  // Secured via x-cron-secret header or ?secret= query param compared against CRON_SECRET.
+  // Checks in-memory cache first; if empty after a container cold restart, falls back to
+  // fetching the minimal active-alerts mirror via Firestore REST (GET) and updates it (PATCH).
+  const handleCronCheckAlerts = async (req: express.Request, res: express.Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (!isValidCronSecret(req)) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    const activeAlertsToCheck: ServerAlertRecord[] = [];
+    const dedupIds = new Set<string>();
+
+    // Optional: if caller supplies a valid Firebase ID token, query that user's Firestore alerts via REST
+    const optionalBearerUser = await verifyFirebaseIdToken(req);
+    if (optionalBearerUser) {
+      const restAlerts = await fetchUserFirestoreAlertsViaRest(
+        optionalBearerUser.uid,
+        optionalBearerUser.idToken
+      );
+      for (const alert of restAlerts) {
+        if (!dedupIds.has(alert.id)) {
+          dedupIds.add(alert.id);
+          activeAlertsToCheck.push(alert);
+        }
+      }
+    }
+
+    // 1. Check in-memory cache first (fast, zero Firestore reads while container is warm)
+    for (const userAlerts of serverActiveAlertsByUid.values()) {
+      for (const alert of userAlerts.values()) {
+        if (!alert.active || alert.triggeredAt !== null) continue;
+        if (!dedupIds.has(alert.id)) {
+          dedupIds.add(alert.id);
+          activeAlertsToCheck.push(alert);
+        }
+      }
+    }
+
+    // 2. Cold-start fallback: if memory is empty, fetch the non-sensitive active-alerts mirror via Firestore REST (GET)
+    if (activeAlertsToCheck.length === 0) {
+      const mirrorSnapshot = await fetchAlertMirrorFromFirestore();
+      mirrorHydratedFromFirestore = true;
+      if (mirrorSnapshot) {
+        for (const t of mirrorSnapshot.triggered) {
+          serverTriggeredMirrorById.set(t.id, t);
+        }
+        if (mirrorSnapshot.alerts.length > 0) {
+          const mirrorMap = new Map<string, ServerAlertRecord>();
+          for (const item of mirrorSnapshot.alerts) {
+            if (serverTriggeredMirrorById.has(item.id)) continue;
+            const rec: ServerAlertRecord = {
+              id: item.id,
+              ownerId: MIRROR_OWNER_BUCKET,
+              symbol: item.symbol,
+              source: item.source,
+              condition: item.condition,
+              targetPrice: item.targetPrice,
+              createdAt: item.createdAt,
+              active: true,
+              triggeredAt: null,
+              fromMirror: true,
+            };
+            mirrorMap.set(item.id, rec);
+            if (!dedupIds.has(item.id)) {
+              dedupIds.add(item.id);
+              activeAlertsToCheck.push(rec);
+            }
+          }
+          if (mirrorMap.size > 0) {
+            serverActiveAlertsByUid.set(MIRROR_OWNER_BUCKET, mirrorMap);
+          }
+        }
+      }
+    }
+
+    const timestamp = Date.now();
+    if (activeAlertsToCheck.length === 0) {
+      res.json({ checked: 0, triggered: 0, timestamp });
+      return;
+    }
+
+    const uniqueSymbols = Array.from(new Set(activeAlertsToCheck.map((a) => a.symbol)));
+    const latestPrices = await fetchLatestAlertPrices(uniqueSymbols);
+
+    let triggeredCount = 0;
+
+    for (const alert of activeAlertsToCheck) {
+      const currentPrice = latestPrices.get(alert.symbol);
+      if (currentPrice === undefined || !Number.isFinite(currentPrice) || currentPrice <= 0) {
+        continue;
+      }
+
+      const prevPrice = serverLastObservedPriceBySymbol.get(alert.symbol) ?? null;
+      if (!evaluateServerAlertTrigger(alert, prevPrice, currentPrice)) {
+        continue;
+      }
+
+      triggeredCount += 1;
+
+      // Mark inactive immediately in memory so subsequent warm cron runs never fire duplicates
+      serverActiveAlertsByUid.get(alert.ownerId)?.delete(alert.id);
+      serverActiveAlertsByUid.get(MIRROR_OWNER_BUCKET)?.delete(alert.id);
+
+      const triggeredRecord: ServerTriggeredRecord = {
+        id: alert.id,
+        triggeredAt: timestamp,
+        triggeredPrice: currentPrice,
+      };
+      serverTriggeredMirrorById.set(alert.id, triggeredRecord);
+
+      if (alert.ownerId !== MIRROR_OWNER_BUCKET) {
+        let userTriggeredMap = serverTriggeredAlertsByUid.get(alert.ownerId);
+        if (!userTriggeredMap) {
+          userTriggeredMap = new Map<string, ServerTriggeredRecord>();
+          serverTriggeredAlertsByUid.set(alert.ownerId, userTriggeredMap);
+        }
+        userTriggeredMap.set(alert.id, triggeredRecord);
+      }
+
+      if (alert.fromFirestoreRest && alert.idToken) {
+        await markFirestoreAlertTriggeredViaRest(alert.ownerId, alert.id, alert.idToken);
+      }
+
+      const dedupKey = `${alert.id}:${alert.targetPrice}`;
+      if (claimTelegramDeliverySlot(dedupKey)) {
+        const message = formatTelegramAlertMessage({
+          symbol: alert.symbol,
+          condition: alert.condition,
+          targetPrice: alert.targetPrice,
+          triggeredPrice: currentPrice,
+          note: alert.note,
+        });
+        await sendTelegramMessage(message);
+      }
+    }
+
+    // Update Firestore mirror (PATCH) whenever any alert triggered so it never re-fires after another cold start
+    if (triggeredCount > 0) {
+      await patchAlertMirrorInFirestore(
+        buildMirrorAlertListFromMemory(),
+        buildMirrorTriggeredListFromMemory()
+      );
+    }
+
+    for (const [sym, price] of latestPrices.entries()) {
+      if (Number.isFinite(price) && price > 0) {
+        serverLastObservedPriceBySymbol.set(sym, price);
+      }
+    }
+
+    res.json({
+      checked: activeAlertsToCheck.length,
+      triggered: triggeredCount,
+      timestamp,
+    });
+  };
+
+  app.get('/api/cron/check-alerts', handleCronCheckAlerts);
+  app.post('/api/cron/check-alerts', handleCronCheckAlerts);
 
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(__dirname, 'dist');

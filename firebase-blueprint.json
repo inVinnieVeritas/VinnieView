@@ -213,6 +213,29 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ActiveAlertsMirror": {
+      "title": "ActiveAlertsMirror",
+      "description": "Minimal, non-sensitive active-alerts mirror document keyed by a server-only 256-bit SHA-256 capability ID derived from CRON_SECRET for Starter-Tier cold-start cron fallback. Stores only active untriggered alert thresholds (id, symbol, source, condition, targetPrice, createdAt), recently triggered IDs for client reconciliation, and updatedAt. Contains zero PII or user workspace data.",
+      "type": "object",
+      "properties": {
+        "alerts": {
+          "type": "array",
+          "description": "Up to 100 minimal active untriggered alert objects ({ id, symbol, source, condition, targetPrice, createdAt })."
+        },
+        "triggered": {
+          "type": "array",
+          "description": "Up to 100 recently cron-triggered alert records ({ id, triggeredAt, triggeredPrice }) pending client reconciliation."
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when the mirror document was last updated."
+        }
+      },
+      "required": [
+        "alerts",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -231,6 +254,10 @@
     "/users/{userId}/alerts/{alertId}": {
       "schema": { "$ref": "#/entities/PriceAlert" },
       "description": "Owner-isolated multi-device price alerts synced in real time."
+    },
+    "/alertMirrors/{mirrorKey}": {
+      "schema": { "$ref": "#/entities/ActiveAlertsMirror" },
+      "description": "Non-enumerable, server-capability-keyed active-alerts mirror for Starter-Tier cold-start cron checks."
     }
   }
 }

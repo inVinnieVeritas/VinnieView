@@ -56,6 +56,7 @@ import {
   loadLocalAlerts,
   MAX_ALERTS,
   mergeAlerts,
+  reconcileRemoteAlerts,
   resolveAlertSource,
   saveLocalAlerts,
 } from './utils/alerts';
@@ -187,6 +188,8 @@ function VinnieViewApp() {
   portfolioRef.current = portfolio;
   const alertsRef = useRef(alerts);
   alertsRef.current = alerts;
+  const pendingAlertUpdatesRef = useRef<Map<string, PriceAlert>>(new Map());
+  const pendingAlertDeletesRef = useRef<Set<string>>(new Set());
   const prevQuotePricesRef = useRef<Record<string, number>>({});
   const toastTimerRef = useRef<number | null>(null);
   const metaSaveTimerRef = useRef<number | null>(null);
@@ -405,14 +408,13 @@ function VinnieViewApp() {
 
     const now = Date.now();
     const triggeredSet = new Set(triggeredIds.map((a) => a.id));
-
-    setAlerts((prev) =>
-      prev.map((a) =>
-        triggeredSet.has(a.id)
-          ? { ...a, active: false, triggeredAt: now, updatedAt: now }
-          : a
-      )
+    const nextAlerts = currentAlerts.map((a) =>
+      triggeredSet.has(a.id)
+        ? { ...a, active: false, triggeredAt: now, updatedAt: now }
+        : a
     );
+    alertsRef.current = nextAlerts;
+    setAlerts(nextAlerts);
     setHasUnreadAlertTrigger(true);
 
     const first = triggeredIds[0];
@@ -436,19 +438,136 @@ function VinnieViewApp() {
       const notifBody = `${symLabel} ${formatAlertConditionLabel(item.condition).toLowerCase()} $${formatPrice(item.targetPrice)}${item.note ? ` — ${item.note}` : ''}`;
       void showLocalPriceAlertNotification(`VinnieView Alert: ${symLabel}`, notifBody, item.symbol);
 
+      const triggeredPrice = quotes[item.symbol]?.price ?? item.targetPrice;
       const currentUser = userRef.current;
       if (currentUser) {
-        void updateCloudAlert(currentUser.uid, {
+        const updatedTriggered: PriceAlert = {
           ...item,
           active: false,
           triggeredAt: now,
           updatedAt: now,
-        }).catch((err) => {
-          console.error('Failed to sync triggered alert:', err);
-        });
+        };
+        pendingAlertUpdatesRef.current.set(updatedTriggered.id, updatedTriggered);
+        void updateCloudAlert(currentUser.uid, updatedTriggered)
+          .catch((err) => {
+            console.error('Failed to sync triggered alert:', err);
+          })
+          .finally(() => {
+            if (pendingAlertUpdatesRef.current.get(updatedTriggered.id) === updatedTriggered) {
+              pendingAlertUpdatesRef.current.delete(updatedTriggered.id);
+            }
+          });
+
+        void currentUser
+          .getIdToken()
+          .then((idToken) =>
+            fetch('/api/alerts/notify-telegram', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({
+                alertId: item.id,
+                symbol: item.symbol,
+                condition: item.condition,
+                targetPrice: item.targetPrice,
+                triggeredPrice,
+                note: item.note,
+              }),
+            })
+          )
+          .catch(() => {
+            // Optional Telegram forwarding is best-effort
+          });
       }
     }
   }, [quotes]);
+
+  // Keep Starter-Tier background alert checker in sync with the signed-in user's alerts
+  // and reconcile any alerts triggered by /api/cron/check-alerts back into Firestore.
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const idToken = await user.getIdToken();
+          if (cancelled) return;
+          const response = await fetch('/api/alerts/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              alerts: alerts.map((a) => ({
+                id: a.id,
+                symbol: a.symbol,
+                condition: a.condition,
+                targetPrice: a.targetPrice,
+                note: a.note,
+                active: a.active,
+                triggeredAt: a.triggeredAt,
+                createdAt: a.createdAt,
+                updatedAt: a.updatedAt,
+              })),
+            }),
+          });
+          if (!response.ok || cancelled) return;
+          const data = (await response.json()) as {
+            pendingTriggered?: Array<{
+              id: string;
+              triggeredAt: number;
+              triggeredPrice: number;
+            }>;
+          };
+          const pending = Array.isArray(data.pendingTriggered) ? data.pendingTriggered : [];
+          if (pending.length === 0 || cancelled) return;
+
+          const byId = new Map(pending.map((p) => [p.id, p]));
+          const toReconcile: PriceAlert[] = [];
+          const nextAlerts = alertsRef.current.map((a) => {
+            const hit = byId.get(a.id);
+            if (!hit || (!a.active && a.triggeredAt !== null)) return a;
+            const updated: PriceAlert = {
+              ...a,
+              active: false,
+              triggeredAt: hit.triggeredAt,
+              updatedAt: hit.triggeredAt,
+            };
+            toReconcile.push(updated);
+            return updated;
+          });
+
+          if (toReconcile.length > 0) {
+            alertsRef.current = nextAlerts;
+            setAlerts(nextAlerts);
+            setHasUnreadAlertTrigger(true);
+            for (const updated of toReconcile) {
+              pendingAlertUpdatesRef.current.set(updated.id, updated);
+              void updateCloudAlert(user.uid, updated)
+                .catch((err) => {
+                  console.error('Failed to reconcile background-triggered alert:', err);
+                })
+                .finally(() => {
+                  if (pendingAlertUpdatesRef.current.get(updated.id) === updated) {
+                    pendingAlertUpdatesRef.current.delete(updated.id);
+                  }
+                });
+            }
+          }
+        } catch {
+          // Best-effort sync; Firestore + local alerts continue unaffected
+        }
+      })();
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [user, alerts]);
 
   useEffect(() => {
     return () => {
@@ -706,12 +825,22 @@ function VinnieViewApp() {
 
   // Live cross-device Firestore listener for /users/{uid}/alerts
   useEffect(() => {
-    if (!user || cloudReadyUid !== user.uid) return;
+    if (!user || cloudReadyUid !== user.uid) {
+      pendingAlertUpdatesRef.current.clear();
+      pendingAlertDeletesRef.current.clear();
+      return;
+    }
 
     const unsubscribe = subscribeToAlerts(
       user.uid,
       (remoteAlerts) => {
-        setAlerts(remoteAlerts);
+        const reconciled = reconcileRemoteAlerts(
+          remoteAlerts,
+          pendingAlertUpdatesRef.current,
+          pendingAlertDeletesRef.current
+        );
+        alertsRef.current = reconciled;
+        setAlerts(reconciled);
         setSaveStatus('synced');
       },
       (err) => {
@@ -1021,10 +1150,13 @@ function VinnieViewApp() {
         updatedAt: now,
       };
 
-      setAlerts((prev) => [newAlert, ...prev].slice(0, MAX_ALERTS));
+      const nextAlerts = [newAlert, ...alertsRef.current].slice(0, MAX_ALERTS);
+      alertsRef.current = nextAlerts;
+      setAlerts(nextAlerts);
 
       const currentUser = userRef.current;
       if (currentUser) {
+        pendingAlertUpdatesRef.current.set(newAlert.id, newAlert);
         setSaveStatus('saving');
         try {
           await createCloudAlert(currentUser.uid, newAlert, workspaceRef.current);
@@ -1032,6 +1164,10 @@ function VinnieViewApp() {
         } catch (err) {
           console.error('Failed to save cloud alert:', err);
           setSaveStatus('error');
+        } finally {
+          if (pendingAlertUpdatesRef.current.get(newAlert.id) === newAlert) {
+            pendingAlertUpdatesRef.current.delete(newAlert.id);
+          }
         }
       }
     },
@@ -1039,70 +1175,141 @@ function VinnieViewApp() {
   );
 
   const handleToggleAlert = useCallback((alertId: string) => {
+    const existing = alertsRef.current.find((a) => a.id === alertId);
+    if (!existing) return;
+
     const now = Date.now();
-    let updatedItem: PriceAlert | null = null;
-    setAlerts((prev) =>
-      prev.map((a) => {
-        if (a.id !== alertId) return a;
-        updatedItem = {
-          ...a,
-          active: !a.active,
-          updatedAt: now,
-        };
-        return updatedItem;
-      })
-    );
+    const updatedItem: PriceAlert = {
+      ...existing,
+      active: !existing.active,
+      updatedAt: now,
+    };
+    const nextAlerts = alertsRef.current.map((a) => (a.id === alertId ? updatedItem : a));
+    alertsRef.current = nextAlerts;
+    setAlerts(nextAlerts);
 
     const currentUser = userRef.current;
-    if (currentUser && updatedItem) {
+    if (currentUser) {
+      pendingAlertUpdatesRef.current.set(updatedItem.id, updatedItem);
       setSaveStatus('saving');
       void updateCloudAlert(currentUser.uid, updatedItem)
         .then(() => setSaveStatus('synced'))
         .catch((err) => {
           console.error('Failed to toggle cloud alert:', err);
           setSaveStatus('error');
+        })
+        .finally(() => {
+          if (pendingAlertUpdatesRef.current.get(updatedItem.id) === updatedItem) {
+            pendingAlertUpdatesRef.current.delete(updatedItem.id);
+          }
         });
     }
   }, []);
 
   const handleRearmAlert = useCallback((alertId: string) => {
+    const existing = alertsRef.current.find((a) => a.id === alertId);
+    if (!existing) return;
+
     const now = Date.now();
-    let updatedItem: PriceAlert | null = null;
-    setAlerts((prev) =>
-      prev.map((a) => {
-        if (a.id !== alertId) return a;
-        updatedItem = {
-          ...a,
-          active: true,
-          triggeredAt: null,
-          updatedAt: now,
-        };
-        return updatedItem;
-      })
-    );
+    const updatedItem: PriceAlert = {
+      ...existing,
+      active: true,
+      triggeredAt: null,
+      updatedAt: now,
+    };
+    const nextAlerts = alertsRef.current.map((a) => (a.id === alertId ? updatedItem : a));
+    alertsRef.current = nextAlerts;
+    setAlerts(nextAlerts);
 
     const currentUser = userRef.current;
-    if (currentUser && updatedItem) {
+    if (currentUser) {
+      pendingAlertUpdatesRef.current.set(updatedItem.id, updatedItem);
       setSaveStatus('saving');
       void updateCloudAlert(currentUser.uid, updatedItem)
         .then(() => setSaveStatus('synced'))
         .catch((err) => {
           console.error('Failed to re-arm cloud alert:', err);
           setSaveStatus('error');
+        })
+        .finally(() => {
+          if (pendingAlertUpdatesRef.current.get(updatedItem.id) === updatedItem) {
+            pendingAlertUpdatesRef.current.delete(updatedItem.id);
+          }
         });
     }
   }, []);
 
+  const handleUpdateAlert = useCallback(
+    (
+      alertId: string,
+      patch: {
+        condition?: PriceAlertCondition;
+        targetPrice?: number;
+        note?: string;
+      }
+    ) => {
+      if (
+        patch.targetPrice !== undefined &&
+        (!Number.isFinite(patch.targetPrice) || patch.targetPrice <= 0 || patch.targetPrice > 1e12)
+      ) {
+        return;
+      }
+
+      const existing = alertsRef.current.find((a) => a.id === alertId);
+      if (!existing) return;
+
+      const now = Date.now();
+      const nextNote =
+        patch.note !== undefined ? patch.note.trim().slice(0, 200) : existing.note;
+      const updatedItem: PriceAlert = {
+        ...existing,
+        condition: patch.condition ?? existing.condition,
+        targetPrice: patch.targetPrice ?? existing.targetPrice,
+        ...(nextNote ? { note: nextNote } : { note: undefined }),
+        updatedAt: now,
+      };
+      const nextAlerts = alertsRef.current.map((a) => (a.id === alertId ? updatedItem : a));
+      alertsRef.current = nextAlerts;
+      setAlerts(nextAlerts);
+
+      const currentUser = userRef.current;
+      if (currentUser) {
+        pendingAlertUpdatesRef.current.set(updatedItem.id, updatedItem);
+        setSaveStatus('saving');
+        void updateCloudAlert(currentUser.uid, updatedItem)
+          .then(() => setSaveStatus('synced'))
+          .catch((err) => {
+            console.error('Failed to update cloud alert:', err);
+            setSaveStatus('error');
+          })
+          .finally(() => {
+            if (pendingAlertUpdatesRef.current.get(updatedItem.id) === updatedItem) {
+              pendingAlertUpdatesRef.current.delete(updatedItem.id);
+            }
+          });
+      }
+    },
+    []
+  );
+
   const handleDeleteAlert = useCallback((alertId: string) => {
-    setAlerts((prev) => prev.filter((a) => a.id !== alertId));
+    const nextAlerts = alertsRef.current.filter((a) => a.id !== alertId);
+    alertsRef.current = nextAlerts;
+    setAlerts(nextAlerts);
+    pendingAlertUpdatesRef.current.delete(alertId);
+
     const currentUser = userRef.current;
     if (currentUser) {
+      pendingAlertDeletesRef.current.add(alertId);
       setSaveStatus('saving');
       void deleteCloudAlert(currentUser.uid, alertId)
         .then(() => setSaveStatus('synced'))
         .catch((err) => {
           console.error('Failed to delete cloud alert:', err);
           setSaveStatus('error');
+        })
+        .finally(() => {
+          pendingAlertDeletesRef.current.delete(alertId);
         });
     }
   }, []);
@@ -1588,6 +1795,48 @@ function VinnieViewApp() {
     }
   }, []);
 
+  const handleSendTestTelegram = useCallback(async (): Promise<{
+    ok: boolean;
+    message: string;
+  }> => {
+    const currentUser = userRef.current;
+    if (!currentUser) {
+      return { ok: false, message: 'Sign in first to send a test Telegram alert.' };
+    }
+    try {
+      const idToken = await currentUser.getIdToken();
+      const response = await fetch('/api/alerts/test-telegram', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!response.ok || !payload.ok) {
+        return {
+          ok: false,
+          message:
+            payload.error ||
+            `Unable to send test Telegram alert (HTTP ${response.status}).`,
+        };
+      }
+      return {
+        ok: true,
+        message: 'Test alert sent to your configured Telegram chat.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message:
+          err instanceof Error ? err.message : 'Network error sending test Telegram alert.',
+      };
+    }
+  }, []);
+
   const handleDismissLocalMerge = useCallback(() => {
     clearLocalMigrationKeys();
     markLocalMergeDismissed();
@@ -1736,6 +1985,17 @@ function VinnieViewApp() {
     () => alerts.filter((a) => a.active).length,
     [alerts]
   );
+
+  const activeSymbolAlerts = useMemo(() => {
+    const recentCutoff = Date.now() - 24 * 60 * 60 * 1000;
+    return alerts
+      .filter(
+        (a) =>
+          a.symbol === workspace.activeSymbol &&
+          (a.active || (a.triggeredAt !== null && a.triggeredAt >= recentCutoff))
+      )
+      .slice(0, 20);
+  }, [alerts, workspace.activeSymbol]);
 
   const activeSymbolDrawings = workspace.drawingsBySymbol[workspace.activeSymbol] ?? [];
   const allDrawingsLocked =
@@ -1942,6 +2202,11 @@ function VinnieViewApp() {
             onActiveBarsSummary={setActiveBarsSummary}
             onResolvedPrecision={handleResolvedPrecision}
             onCreateAlertAtPrice={handleCreateAlertAtPrice}
+            symbolAlerts={activeSymbolAlerts}
+            onUpdateAlert={handleUpdateAlert}
+            onToggleAlert={handleToggleAlert}
+            onRearmAlert={handleRearmAlert}
+            onDeleteAlert={handleDeleteAlert}
           />
         </div>
 
@@ -2013,6 +2278,7 @@ function VinnieViewApp() {
             isSignedIn={Boolean(user)}
             pushSubscription={pushSubscription}
             onUpdatePushSubscription={handleUpdatePushSubscription}
+            onSendTestTelegram={handleSendTestTelegram}
             onOpenSignIn={handleSignIn}
           />
         )}
@@ -2076,6 +2342,7 @@ function VinnieViewApp() {
           isSignedIn={Boolean(user)}
           pushSubscription={pushSubscription}
           onUpdatePushSubscription={handleUpdatePushSubscription}
+          onSendTestTelegram={handleSendTestTelegram}
           onOpenSignIn={handleSignIn}
         />
       )}

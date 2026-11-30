@@ -4,6 +4,7 @@ import {
   evaluatePriceAlertTrigger,
   inferDefaultAlertCondition,
   mergeAlerts,
+  reconcileRemoteAlerts,
   resolveAlertSource,
   sanitizePriceAlert,
 } from './alerts';
@@ -91,3 +92,39 @@ test('inferDefaultAlertCondition chooses above or below relative to current pric
   assert.equal(inferDefaultAlertCondition(90, 100), 'below');
   assert.equal(inferDefaultAlertCondition(100, null), 'above');
 });
+
+test('reconcileRemoteAlerts applies cross-device targetPrice edits immediately while protecting in-flight writes', () => {
+  const remoteMoved = makeAlert({ id: 'a1', targetPrice: 96500, createdAt: 2000, updatedAt: 5000 });
+  const remoteStale = makeAlert({ id: 'a2', targetPrice: 92000, createdAt: 1500, updatedAt: 2000 });
+  const remoteDeleting = makeAlert({ id: 'a3', targetPrice: 88000, createdAt: 1000, updatedAt: 1000 });
+
+  const localDragging = makeAlert({ id: 'a2', targetPrice: 93400, createdAt: 1500, updatedAt: 6000 });
+  const localNew = makeAlert({ id: 'a4', targetPrice: 105000, createdAt: 3000, updatedAt: 6000 });
+
+  const pendingUpdates = new Map<string, PriceAlert>([
+    ['a2', localDragging],
+    ['a4', localNew],
+  ]);
+  const pendingDeletes = new Set<string>(['a3']);
+
+  const reconciled = reconcileRemoteAlerts(
+    [remoteMoved, remoteStale, remoteDeleting],
+    pendingUpdates,
+    pendingDeletes
+  );
+
+  assert.deepEqual(
+    reconciled.map((a) => ({ id: a.id, targetPrice: a.targetPrice })),
+    [
+      { id: 'a4', targetPrice: 105000 },
+      { id: 'a1', targetPrice: 96500 },
+      { id: 'a2', targetPrice: 93400 },
+    ]
+  );
+
+  // Once pending maps are empty (as on another device), remote snapshot applies verbatim
+  const deviceB = reconcileRemoteAlerts([remoteMoved], new Map(), new Set());
+  assert.equal(deviceB.length, 1);
+  assert.equal(deviceB[0].targetPrice, 96500);
+});
+
