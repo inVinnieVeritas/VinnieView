@@ -29,6 +29,7 @@ import {
   getCurrencySymbol,
   getSymbolChainBadge,
   getSymbolSourceLabel,
+  isFuturesSymbol,
   isOkxSymbol,
   isStockSymbol,
 } from '../utils/market';
@@ -57,7 +58,7 @@ const FLAG_COLOR_META: Record<WatchlistFlagColor, { label: string; hex: string }
 
 const WATCHLIST_SECTIONS: readonly { key: WatchlistSectionKey; label: string }[] = [
   { key: 'crypto', label: 'CRYPTO' },
-  { key: 'stocks', label: 'STOCKS' },
+  { key: 'stocks', label: 'STOCKS & FUTURES' },
 ] as const;
 
 interface FlagPopoverState {
@@ -192,6 +193,7 @@ export function WatchlistSidebar({
     const controller = new AbortController();
     setRemoteSearching(true);
     const looksLikeAddress = trimmed.length > 24 && /^[a-zA-Z0-9]+$/.test(trimmed);
+    const looksLikeFutures = isFuturesSymbol(trimmed);
 
     const timer = window.setTimeout(async () => {
       try {
@@ -217,7 +219,7 @@ export function WatchlistSidebar({
           setStockSearchResults([]);
         }
 
-        if (trimmed.length >= 2) {
+        if (trimmed.length >= 2 && !looksLikeFutures) {
           tasks.push(
             fetch(`/api/dex/search?q=${encodeURIComponent(trimmed)}`, {
               signal: controller.signal,
@@ -368,14 +370,14 @@ export function WatchlistSidebar({
               <div className="relative flex items-center">
                 <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[#787b86]" />
                 <label htmlFor="watchlist-add-input" className="sr-only">
-                  Add crypto pair, stock ticker, or contract address to watchlist
+                  Add crypto pair, stock ticker, futures (ES1!), or contract address to watchlist
                 </label>
                 <input
                   id="watchlist-add-input"
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Add crypto, stock (AAPL), or CA"
+                  placeholder="Add crypto, AAPL, ES1!, or CA"
                   className="h-7 w-full rounded border border-[#2a2e39] bg-[#0b0e11] pl-7 pr-7 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
                 />
                 {searchQuery && (
@@ -400,32 +402,45 @@ export function WatchlistSidebar({
                     <div className="px-3 py-2 text-xs text-[#787b86]">No new symbols match</div>
                   ) : (
                     <ul className="divide-y divide-[#1e222d]">
-                      {stockSearchResults.map((st) => (
-                        <li key={st.symbol}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onAddSymbol(st.symbol, undefined, st);
-                              setSearchQuery('');
-                            }}
-                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <AssetIcon symbol={st.symbol} assetType="stock" size={18} />
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-mono font-medium">{st.symbol}</span>
-                                  <span className="text-[9px] text-[#5b8cff]">
-                                    {st.quoteType === 'ETF' ? 'ETF' : 'Stock'}
-                                  </span>
+                      {stockSearchResults.map((st) => {
+                        const isFuture = st.quoteType === 'FUTURE' || isFuturesSymbol(st.symbol);
+                        return (
+                          <li key={st.symbol}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onAddSymbol(st.symbol, undefined, st);
+                                setSearchQuery('');
+                              }}
+                              className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <AssetIcon symbol={st.symbol} assetType="stock" size={18} />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-mono font-medium">{st.symbol}</span>
+                                    <span
+                                      className={`font-mono text-[9px] font-semibold uppercase ${
+                                        isFuture ? 'text-[#f59e0b]' : 'text-[#5b8cff]'
+                                      }`}
+                                    >
+                                      {isFuture
+                                        ? 'FUTURES · YAHOO'
+                                        : st.quoteType === 'ETF'
+                                          ? 'ETF'
+                                          : 'Stock'}
+                                    </span>
+                                  </div>
+                                  <div className="truncate text-[10px] text-[#787b86]">
+                                    {st.name}
+                                  </div>
                                 </div>
-                                <div className="truncate text-[10px] text-[#787b86]">{st.name}</div>
                               </div>
-                            </div>
-                            <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
-                          </button>
-                        </li>
-                      ))}
+                              <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                            </button>
+                          </li>
+                        );
+                      })}
 
                       {binanceSearchResults.map((pair) => (
                         <li key={pair.symbol}>
@@ -768,9 +783,12 @@ export function WatchlistSidebar({
                                             ? `${chainBadge} DEX`
                                             : isOkx
                                               ? 'OKX Spot'
-                                              : isStock
-                                                ? `${stockInfo?.quoteType === 'ETF' ? 'ETF' : 'Stock'} · ${quote?.currency || 'USD'}`
-                                                : 'Binance Spot'}
+                                              : isFuturesSymbol(symbol) ||
+                                                  stockInfo?.quoteType === 'FUTURE'
+                                                ? `Futures · ${quote?.currency || 'USD'}`
+                                                : isStock
+                                                  ? `${stockInfo?.quoteType === 'ETF' ? 'ETF' : 'Stock'} · ${quote?.currency || 'USD'}`
+                                                  : 'Binance Spot'}
                                         </div>
                                       </div>
                                     </div>

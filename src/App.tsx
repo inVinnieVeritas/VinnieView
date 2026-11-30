@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, signInWithGoogle, signOutUser } from './firebase';
 import {
+  addCloudWatchlistSymbol,
   createCloudAlert,
   deleteCloudAlert,
   loadCloudAlerts,
@@ -11,6 +12,7 @@ import {
   saveCloudPortfolioHoldings,
   saveCloudPushSubscription,
   saveCloudSymbolDrawings,
+  saveCloudWatchlistUpdate,
   saveCloudWorkspaceMeta,
   saveFullCloudWorkspace,
   subscribeToAlerts,
@@ -89,6 +91,9 @@ import {
   markLocalMergeDismissed,
   MAX_WATCHLIST_ITEMS,
   mergeWorkspaces,
+  normalizeWatchlistSymbol,
+  reconcileRemoteWatchlist,
+  sanitizeWatchlistFlags,
   saveLocalWorkspace,
 } from './utils/storage';
 import { AlertsPanel } from './components/AlertsPanel';
@@ -181,6 +186,9 @@ function VinnieViewApp() {
   const prevQuotePricesRef = useRef<Record<string, number>>({});
   const toastTimerRef = useRef<number | null>(null);
   const metaSaveTimerRef = useRef<number | null>(null);
+  const inFlightMetaWritesRef = useRef(0);
+  const pendingWatchlistAddsRef = useRef<Set<string>>(new Set());
+  const pendingWatchlistRemovalsRef = useRef<Set<string>>(new Set());
   const portfolioSaveTimerRef = useRef<number | null>(null);
   const userRef = useRef<User | null>(null);
   userRef.current = user;
@@ -447,6 +455,13 @@ function VinnieViewApp() {
       setAuthError(null);
 
       if (!nextUser) {
+        if (metaSaveTimerRef.current !== null) {
+          window.clearTimeout(metaSaveTimerRef.current);
+          metaSaveTimerRef.current = null;
+        }
+        inFlightMetaWritesRef.current = 0;
+        pendingWatchlistAddsRef.current.clear();
+        pendingWatchlistRemovalsRef.current.clear();
         setCloudReadyUid(null);
         setPendingLocalMerge(null);
         setPushSubscription(null);
@@ -548,12 +563,39 @@ function VinnieViewApp() {
     const unsubscribe = subscribeToWorkspaceMeta(
       user.uid,
       (remoteMeta) => {
+        // Ignore stale Firestore snapshots while a local metadata or watchlist write is debounced or in-flight.
+        if (metaSaveTimerRef.current !== null || inFlightMetaWritesRef.current > 0) {
+          return;
+        }
+
+        // Clear any pending mutations that the remote snapshot now reflects.
+        const remoteSet = new Set(remoteMeta.watchlist);
+        for (const sym of Array.from(pendingWatchlistAddsRef.current)) {
+          if (remoteSet.has(sym)) {
+            pendingWatchlistAddsRef.current.delete(sym);
+          }
+        }
+        for (const sym of Array.from(pendingWatchlistRemovalsRef.current)) {
+          if (!remoteSet.has(sym)) {
+            pendingWatchlistRemovalsRef.current.delete(sym);
+          }
+        }
+
+        const reconciledWatchlist = reconcileRemoteWatchlist(remoteMeta.watchlist, {
+          adds: pendingWatchlistAddsRef.current,
+          removals: pendingWatchlistRemovalsRef.current,
+        });
+        const reconciledFlags = sanitizeWatchlistFlags(
+          remoteMeta.watchlistFlags,
+          reconciledWatchlist
+        );
+
         setWorkspace((prev) => {
           const watchlistChanged =
-            JSON.stringify(prev.watchlist) !== JSON.stringify(remoteMeta.watchlist);
+            JSON.stringify(prev.watchlist) !== JSON.stringify(reconciledWatchlist);
           const flagsChanged =
             JSON.stringify(prev.watchlistFlags ?? {}) !==
-            JSON.stringify(remoteMeta.watchlistFlags ?? {});
+            JSON.stringify(reconciledFlags ?? {});
           const collapsedChanged =
             JSON.stringify(prev.collapsedWatchlistSections ?? {}) !==
             JSON.stringify(remoteMeta.collapsedWatchlistSections ?? {});
@@ -572,20 +614,27 @@ function VinnieViewApp() {
             return prev;
           }
 
-          return {
+          const next: WorkspaceState = {
             ...prev,
-            watchlist: remoteMeta.watchlist,
-            watchlistFlags: remoteMeta.watchlistFlags,
+            watchlist: reconciledWatchlist,
+            watchlistFlags: reconciledFlags,
             collapsedWatchlistSections: remoteMeta.collapsedWatchlistSections,
             indicators: remoteMeta.indicators,
             display: remoteMeta.display,
             updatedAt: remoteMeta.updatedAt,
           };
+          workspaceRef.current = next;
+          return next;
         });
         if (remoteMeta.pushSubscription !== undefined) {
           setPushSubscription(remoteMeta.pushSubscription);
         }
-        setSaveStatus('synced');
+        if (
+          pendingWatchlistAddsRef.current.size === 0 &&
+          pendingWatchlistRemovalsRef.current.size === 0
+        ) {
+          setSaveStatus('synced');
+        }
       },
       (err) => {
         console.error('Live workspace listener error:', err);
@@ -682,8 +731,8 @@ function VinnieViewApp() {
     };
   }, [user, cloudReadyUid, workspace.activeSymbol]);
 
-  // Debounced cloud sync for workspace metadata
-  const scheduleCloudMetaSave = useCallback((nextWorkspace: WorkspaceState) => {
+  // Debounced cloud sync for workspace metadata (always reads latest workspaceRef so it never overwrites newer Watchlist edits)
+  const scheduleCloudMetaSave = useCallback(() => {
     const currentUser = userRef.current;
     if (!currentUser) {
       setSaveStatus('local');
@@ -696,12 +745,24 @@ function VinnieViewApp() {
     }
     metaSaveTimerRef.current = window.setTimeout(async () => {
       metaSaveTimerRef.current = null;
+      const activeUser = userRef.current;
+      if (!activeUser) return;
+      inFlightMetaWritesRef.current += 1;
       try {
-        await saveCloudWorkspaceMeta(currentUser.uid, nextWorkspace);
-        setSaveStatus('synced');
+        await saveCloudWorkspaceMeta(activeUser.uid, workspaceRef.current);
+        if (
+          metaSaveTimerRef.current === null &&
+          inFlightMetaWritesRef.current === 1 &&
+          pendingWatchlistAddsRef.current.size === 0 &&
+          pendingWatchlistRemovalsRef.current.size === 0
+        ) {
+          setSaveStatus('synced');
+        }
       } catch (err) {
         console.error('Failed to sync workspace metadata:', err);
         setSaveStatus('error');
+      } finally {
+        inFlightMetaWritesRef.current = Math.max(0, inFlightMetaWritesRef.current - 1);
       }
     }, 400);
   }, []);
@@ -736,11 +797,11 @@ function VinnieViewApp() {
 
   const updateWorkspaceMeta = useCallback(
     (updater: (prev: WorkspaceState) => WorkspaceState) => {
-      setWorkspace((prev) => {
-        const next = { ...updater(prev), updatedAt: Date.now() };
-        scheduleCloudMetaSave(next);
-        return next;
-      });
+      const next: WorkspaceState = { ...updater(workspaceRef.current), updatedAt: Date.now() };
+      workspaceRef.current = next;
+      saveLocalWorkspace(next);
+      setWorkspace(next);
+      scheduleCloudMetaSave();
     },
     [scheduleCloudMetaSave]
   );
@@ -783,12 +844,17 @@ function VinnieViewApp() {
 
   const handleSelectSymbol = useCallback(
     (symbol: string, pair?: MarketPair, stockInfo?: StockSearchResult) => {
-      registerAssetMeta(pair, stockInfo);
+      const normalized = normalizeWatchlistSymbol(symbol) ?? symbol.trim();
+      if (!normalized) return;
+      registerAssetMeta(
+        pair ? { ...pair, symbol: normalized } : undefined,
+        stockInfo ? { ...stockInfo, symbol: normalized } : undefined
+      );
       setPortfolioOpen(false);
       setMobileTab('chart');
-      if (symbol === workspaceRef.current.activeSymbol) return;
+      if (normalized === workspaceRef.current.activeSymbol) return;
       setActiveBarsSummary(null);
-      updateWorkspaceMeta((prev) => ({ ...prev, activeSymbol: symbol }));
+      updateWorkspaceMeta((prev) => ({ ...prev, activeSymbol: normalized }));
     },
     [registerAssetMeta, updateWorkspaceMeta]
   );
@@ -1024,55 +1090,155 @@ function VinnieViewApp() {
     }));
   }, [updateWorkspaceMeta]);
 
+  const persistImmediateWatchlistChange = useCallback(
+    (next: WorkspaceState, onSuccess?: () => void, label = 'update watchlist') => {
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        setSaveStatus('local');
+        return;
+      }
+      setSaveStatus('saving');
+      inFlightMetaWritesRef.current += 1;
+      void saveCloudWatchlistUpdate(currentUser.uid, next)
+        .then(() => {
+          onSuccess?.();
+          if (
+            metaSaveTimerRef.current === null &&
+            inFlightMetaWritesRef.current <= 1 &&
+            pendingWatchlistAddsRef.current.size === 0 &&
+            pendingWatchlistRemovalsRef.current.size === 0
+          ) {
+            setSaveStatus('synced');
+          }
+        })
+        .catch((err) => {
+          console.error(`[Watchlist] Failed to ${label} in Firestore:`, err);
+          setSaveStatus('error');
+        })
+        .finally(() => {
+          inFlightMetaWritesRef.current = Math.max(0, inFlightMetaWritesRef.current - 1);
+        });
+    },
+    []
+  );
+
   const handleAddWatchlistSymbol = useCallback(
     (symbol: string, pair?: MarketPair, stockInfo?: StockSearchResult) => {
-      registerAssetMeta(pair, stockInfo);
-      updateWorkspaceMeta((prev) => {
-        if (prev.watchlist.includes(symbol) || prev.watchlist.length >= MAX_WATCHLIST_ITEMS) {
-          return prev;
-        }
-        return { ...prev, watchlist: [...prev.watchlist, symbol] };
-      });
+      const normalized = normalizeWatchlistSymbol(symbol);
+      if (!normalized) {
+        console.error('[Watchlist] Rejected invalid symbol:', symbol);
+        return;
+      }
+
+      registerAssetMeta(
+        pair ? { ...pair, symbol: normalized } : undefined,
+        stockInfo ? { ...stockInfo, symbol: normalized } : undefined
+      );
+
+      const prev = workspaceRef.current;
+      if (prev.watchlist.includes(normalized) || prev.watchlist.length >= MAX_WATCHLIST_ITEMS) {
+        return;
+      }
+
+      const next: WorkspaceState = {
+        ...prev,
+        watchlist: [...prev.watchlist, normalized],
+        updatedAt: Date.now(),
+      };
+      workspaceRef.current = next;
+      saveLocalWorkspace(next);
+      setWorkspace(next);
+
+      pendingWatchlistAddsRef.current.add(normalized);
+      pendingWatchlistRemovalsRef.current.delete(normalized);
+
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        setSaveStatus('local');
+        return;
+      }
+
+      setSaveStatus('saving');
+      inFlightMetaWritesRef.current += 1;
+      void addCloudWatchlistSymbol(currentUser.uid, normalized, next)
+        .then(() => {
+          pendingWatchlistAddsRef.current.delete(normalized);
+          if (
+            metaSaveTimerRef.current === null &&
+            inFlightMetaWritesRef.current <= 1 &&
+            pendingWatchlistAddsRef.current.size === 0 &&
+            pendingWatchlistRemovalsRef.current.size === 0
+          ) {
+            setSaveStatus('synced');
+          }
+        })
+        .catch((err) => {
+          console.error('[Watchlist] Failed to add symbol to Firestore:', normalized, err);
+          setSaveStatus('error');
+        })
+        .finally(() => {
+          inFlightMetaWritesRef.current = Math.max(0, inFlightMetaWritesRef.current - 1);
+        });
     },
-    [registerAssetMeta, updateWorkspaceMeta]
+    [registerAssetMeta]
   );
 
   const handleRemoveWatchlistSymbol = useCallback(
     (symbol: string) => {
-      updateWorkspaceMeta((prev) => {
-        const nextFlags = prev.watchlistFlags ? { ...prev.watchlistFlags } : undefined;
-        if (nextFlags && symbol in nextFlags) {
-          delete nextFlags[symbol];
-        }
-        return {
-          ...prev,
-          watchlist: prev.watchlist.filter((s) => s !== symbol),
-          watchlistFlags:
-            nextFlags && Object.keys(nextFlags).length > 0 ? nextFlags : undefined,
-        };
-      });
+      const target = normalizeWatchlistSymbol(symbol) ?? symbol;
+      const prev = workspaceRef.current;
+      const nextFlags = prev.watchlistFlags ? { ...prev.watchlistFlags } : undefined;
+      if (nextFlags && target in nextFlags) {
+        delete nextFlags[target];
+      }
+      const next: WorkspaceState = {
+        ...prev,
+        watchlist: prev.watchlist.filter((s) => s !== target),
+        watchlistFlags:
+          nextFlags && Object.keys(nextFlags).length > 0 ? nextFlags : undefined,
+        updatedAt: Date.now(),
+      };
+      workspaceRef.current = next;
+      saveLocalWorkspace(next);
+      setWorkspace(next);
+
+      pendingWatchlistAddsRef.current.delete(target);
+      pendingWatchlistRemovalsRef.current.add(target);
+
+      persistImmediateWatchlistChange(
+        next,
+        () => {
+          pendingWatchlistRemovalsRef.current.delete(target);
+        },
+        `remove ${target}`
+      );
     },
-    [updateWorkspaceMeta]
+    [persistImmediateWatchlistChange]
   );
 
   const handleSetWatchlistFlag = useCallback(
     (symbol: string, color: WatchlistFlagColor | null) => {
-      updateWorkspaceMeta((prev) => {
-        const nextFlags: Record<string, WatchlistFlagColor> = {
-          ...(prev.watchlistFlags ?? {}),
-        };
-        if (color) {
-          nextFlags[symbol] = color;
-        } else {
-          delete nextFlags[symbol];
-        }
-        return {
-          ...prev,
-          watchlistFlags: Object.keys(nextFlags).length > 0 ? nextFlags : undefined,
-        };
-      });
+      const target = normalizeWatchlistSymbol(symbol) ?? symbol;
+      const prev = workspaceRef.current;
+      const nextFlags: Record<string, WatchlistFlagColor> = {
+        ...(prev.watchlistFlags ?? {}),
+      };
+      if (color) {
+        nextFlags[target] = color;
+      } else {
+        delete nextFlags[target];
+      }
+      const next: WorkspaceState = {
+        ...prev,
+        watchlistFlags: Object.keys(nextFlags).length > 0 ? nextFlags : undefined,
+        updatedAt: Date.now(),
+      };
+      workspaceRef.current = next;
+      saveLocalWorkspace(next);
+      setWorkspace(next);
+      persistImmediateWatchlistChange(next, undefined, `set flag on ${target}`);
     },
-    [updateWorkspaceMeta]
+    [persistImmediateWatchlistChange]
   );
 
   const handleToggleWatchlistSection = useCallback(
@@ -1098,22 +1264,29 @@ function VinnieViewApp() {
 
   const handleReorderWatchlist = useCallback(
     (fromIndex: number, toIndex: number) => {
-      updateWorkspaceMeta((prev) => {
-        if (
-          fromIndex < 0 ||
-          toIndex < 0 ||
-          fromIndex >= prev.watchlist.length ||
-          toIndex >= prev.watchlist.length
-        ) {
-          return prev;
-        }
-        const next = [...prev.watchlist];
-        const [moved] = next.splice(fromIndex, 1);
-        next.splice(toIndex, 0, moved);
-        return { ...prev, watchlist: next };
-      });
+      const prev = workspaceRef.current;
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= prev.watchlist.length ||
+        toIndex >= prev.watchlist.length
+      ) {
+        return;
+      }
+      const reordered = [...prev.watchlist];
+      const [moved] = reordered.splice(fromIndex, 1);
+      reordered.splice(toIndex, 0, moved);
+      const next: WorkspaceState = {
+        ...prev,
+        watchlist: reordered,
+        updatedAt: Date.now(),
+      };
+      workspaceRef.current = next;
+      saveLocalWorkspace(next);
+      setWorkspace(next);
+      persistImmediateWatchlistChange(next, undefined, 'reorder watchlist');
     },
-    [updateWorkspaceMeta]
+    [persistImmediateWatchlistChange]
   );
 
   // Portfolio CRUD + Weighted-Average Transaction Handlers

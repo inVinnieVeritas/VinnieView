@@ -6,8 +6,11 @@ import {
   isDexSymbol,
   isOkxSymbol,
   isStockSymbol,
+  normalizeBinanceSymbol,
   OKX_SYMBOL_REGEX,
   STOCK_SYMBOL_REGEX,
+  TRADINGVIEW_FUTURES_REGEX,
+  YAHOO_FUTURES_REGEX,
 } from './market';
 import type {
   CandleStyleType,
@@ -193,6 +196,52 @@ export function migrateLegacySymbol(raw: unknown): string | null {
   return isValidSymbol(trimmed) ? trimmed : null;
 }
 
+/**
+ * Normalizes any user-selected or typed symbol (Binance slash pairs like HYPE/USDT,
+ * OKX pairs, DEX pool IDs, stocks, ETFs like SPY, or continuous futures like ES1!)
+ * into its canonical persisted form.
+ */
+export function normalizeWatchlistSymbol(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const binance = normalizeBinanceSymbol(raw);
+  if (binance) return binance;
+  return migrateLegacySymbol(raw);
+}
+
+export interface PendingWatchlistMutations {
+  adds: ReadonlySet<string>;
+  removals: ReadonlySet<string>;
+}
+
+/**
+ * Reconciles an incoming Firestore watchlist snapshot against unconfirmed local
+ * additions/removals so stale snapshots or failed-write rollbacks never silently
+ * delete newly added Watchlist symbols.
+ */
+export function reconcileRemoteWatchlist(
+  remoteWatchlist: readonly string[],
+  pending: PendingWatchlistMutations
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+
+  for (const sym of remoteWatchlist) {
+    if (pending.removals.has(sym) || seen.has(sym)) continue;
+    seen.add(sym);
+    result.push(sym);
+    if (result.length >= MAX_WATCHLIST_ITEMS) return result;
+  }
+
+  for (const added of pending.adds) {
+    if (pending.removals.has(added) || seen.has(added)) continue;
+    seen.add(added);
+    result.push(added);
+    if (result.length >= MAX_WATCHLIST_ITEMS) break;
+  }
+
+  return result;
+}
+
 export function migrateLegacyInterval(raw: unknown): TimeframeInterval {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     return LEGACY_INTERVAL_MAP[String(Math.trunc(raw))] ?? '1h';
@@ -246,6 +295,14 @@ export function symbolToDocKey(symbol: string): string {
       .slice(0, 120);
   }
   const normalized = migrated.trim().toUpperCase();
+  const tvFuturesMatch = TRADINGVIEW_FUTURES_REGEX.exec(normalized);
+  if (tvFuturesMatch) {
+    return `FUT_${tvFuturesMatch[1]}_1`;
+  }
+  const yahooFuturesMatch = YAHOO_FUTURES_REGEX.exec(normalized);
+  if (yahooFuturesMatch) {
+    return `FUT_${yahooFuturesMatch[1]}_F`;
+  }
   const prefixed = normalized.startsWith('^') ? `IDX_${normalized.slice(1)}` : normalized;
   return prefixed
     .replace(/[^A-Z0-9]+/g, '_')
@@ -262,6 +319,13 @@ export function isValidSymbol(symbol: unknown): symbol is string {
     return symbol.length <= 40 && isOkxSymbol(symbol) && OKX_SYMBOL_REGEX.test(symbol);
   }
   if (symbol.length >= 4 && symbol.length <= 24 && BINANCE_SYMBOL_REGEX.test(symbol)) {
+    return true;
+  }
+  if (
+    symbol.length >= 3 &&
+    symbol.length <= 14 &&
+    (TRADINGVIEW_FUTURES_REGEX.test(symbol) || YAHOO_FUTURES_REGEX.test(symbol))
+  ) {
     return true;
   }
   return symbol.length >= 1 && symbol.length <= 20 && STOCK_SYMBOL_REGEX.test(symbol);

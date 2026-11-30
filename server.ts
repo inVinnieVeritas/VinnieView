@@ -47,8 +47,75 @@ const OKX_BAR_MAP: Record<string, string> = {
   '1M': '1Mutc',
   '1Mutc': '1Mutc',
 };
-const ALLOWED_STOCK_QUOTE_TYPES = new Set(['EQUITY', 'ETF', 'INDEX', 'MUTUALFUND']);
+const ALLOWED_STOCK_QUOTE_TYPES = new Set(['EQUITY', 'ETF', 'INDEX', 'MUTUALFUND', 'FUTURE']);
 const STOCK_SYMBOL_REGEX = /^[A-Z0-9^][A-Z0-9.\-^]{0,19}$/;
+const TRADINGVIEW_FUTURES_REGEX = /^([A-Z0-9]{1,10})1!$/;
+const YAHOO_FUTURES_REGEX = /^([A-Z0-9]{1,10})=F$/;
+
+const KNOWN_FUTURES_METADATA: Record<string, { name: string; exchange: string }> = {
+  ES: { name: 'E-Mini S&P 500 Futures', exchange: 'CME' },
+  NQ: { name: 'E-Mini Nasdaq-100 Futures', exchange: 'CME' },
+  YM: { name: 'Mini Dow Jones Futures', exchange: 'CBOT' },
+  RTY: { name: 'E-Mini Russell 2000 Futures', exchange: 'CME' },
+  MES: { name: 'Micro E-Mini S&P 500 Futures', exchange: 'CME' },
+  MNQ: { name: 'Micro E-Mini Nasdaq-100 Futures', exchange: 'CME' },
+  MYM: { name: 'Micro E-Mini Dow Futures', exchange: 'CBOT' },
+  M2K: { name: 'Micro E-Mini Russell 2000 Futures', exchange: 'CME' },
+  GC: { name: 'Gold Futures', exchange: 'COMEX' },
+  SI: { name: 'Silver Futures', exchange: 'COMEX' },
+  HG: { name: 'Copper Futures', exchange: 'COMEX' },
+  PL: { name: 'Platinum Futures', exchange: 'NYMEX' },
+  PA: { name: 'Palladium Futures', exchange: 'NYMEX' },
+  CL: { name: 'WTI Crude Oil Futures', exchange: 'NYMEX' },
+  BZ: { name: 'Brent Crude Oil Futures', exchange: 'NYMEX' },
+  NG: { name: 'Natural Gas Futures', exchange: 'NYMEX' },
+  RB: { name: 'RBOB Gasoline Futures', exchange: 'NYMEX' },
+  HO: { name: 'Heating Oil Futures', exchange: 'NYMEX' },
+  ZB: { name: '30-Year U.S. Treasury Bond Futures', exchange: 'CBOT' },
+  ZN: { name: '10-Year U.S. Treasury Note Futures', exchange: 'CBOT' },
+  ZF: { name: '5-Year U.S. Treasury Note Futures', exchange: 'CBOT' },
+  ZT: { name: '2-Year U.S. Treasury Note Futures', exchange: 'CBOT' },
+  ZC: { name: 'Corn Futures', exchange: 'CBOT' },
+  ZW: { name: 'Wheat Futures', exchange: 'CBOT' },
+  ZS: { name: 'Soybean Futures', exchange: 'CBOT' },
+  '6E': { name: 'Euro FX Futures', exchange: 'CME' },
+  '6J': { name: 'Japanese Yen Futures', exchange: 'CME' },
+  '6B': { name: 'British Pound Futures', exchange: 'CME' },
+  '6A': { name: 'Australian Dollar Futures', exchange: 'CME' },
+  '6C': { name: 'Canadian Dollar Futures', exchange: 'CME' },
+  '6S': { name: 'Swiss Franc Futures', exchange: 'CME' },
+  DX: { name: 'US Dollar Index Futures', exchange: 'ICE' },
+  BTC: { name: 'CME Bitcoin Futures', exchange: 'CME' },
+  ETH: { name: 'CME Ether Futures', exchange: 'CME' },
+  VX: { name: 'Cboe VIX Futures', exchange: 'CFE' },
+};
+
+function isYahooInstrumentSymbol(symbol: string): boolean {
+  return (
+    STOCK_SYMBOL_REGEX.test(symbol) ||
+    TRADINGVIEW_FUTURES_REGEX.test(symbol) ||
+    YAHOO_FUTURES_REGEX.test(symbol)
+  );
+}
+
+function getFuturesRootServer(symbol: string): string | null {
+  const upper = symbol.trim().toUpperCase();
+  const tvMatch = TRADINGVIEW_FUTURES_REGEX.exec(upper);
+  if (tvMatch) return tvMatch[1];
+  const yahooMatch = YAHOO_FUTURES_REGEX.exec(upper);
+  if (yahooMatch) return yahooMatch[1];
+  return null;
+}
+
+function toYahooFinanceSymbol(symbol: string): string {
+  const upper = symbol.trim().toUpperCase();
+  const tvMatch = TRADINGVIEW_FUTURES_REGEX.exec(upper);
+  if (tvMatch) {
+    return `${tvMatch[1]}=F`;
+  }
+  return upper;
+}
+
 const DEFAULT_PRIORITY = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'BTCEUR'];
 const DEFAULT_OKX_PRIORITY = ['OKX:LIT-USDT', 'OKX:BTC-USDT', 'OKX:ETH-USDT', 'OKX:SOL-USDT', 'OKX:HYPE-USDT', 'OKX:SUI-USDT'];
 const DEFAULT_EVM_NETWORKS: DexNetwork[] = ['eth', 'base', 'arbitrum', 'bsc'];
@@ -1275,7 +1342,18 @@ function getYahooIntervalSpec(interval: string): {
 
 async function searchYahooStocks(query: string): Promise<StockSearchItem[]> {
   const cleanQuery = query.trim();
-  const cacheKey = cleanQuery.toLowerCase();
+  const upperQuery = cleanQuery.toUpperCase();
+  const tvFuturesMatch = TRADINGVIEW_FUTURES_REGEX.exec(upperQuery);
+  const yahooFuturesMatch = YAHOO_FUTURES_REGEX.exec(upperQuery);
+  const futuresRoot = tvFuturesMatch ? tvFuturesMatch[1] : yahooFuturesMatch ? yahooFuturesMatch[1] : null;
+  const preferredFuturesSymbol = tvFuturesMatch
+    ? `${tvFuturesMatch[1]}1!`
+    : yahooFuturesMatch
+      ? `${yahooFuturesMatch[1]}=F`
+      : null;
+  const upstreamQuery = futuresRoot ? `${futuresRoot}=F` : cleanQuery;
+
+  const cacheKey = upperQuery;
   const now = Date.now();
   const cached = stockSearchCache.get(cacheKey);
   if (cached && now - cached.cachedAt < STOCK_SEARCH_CACHE_TTL_MS) {
@@ -1283,66 +1361,124 @@ async function searchYahooStocks(query: string): Promise<StockSearchItem[]> {
   }
 
   const url = new URL(YAHOO_SEARCH_URL);
-  url.searchParams.set('q', cleanQuery);
+  url.searchParams.set('q', upstreamQuery);
   url.searchParams.set('quotesCount', '16');
   url.searchParams.set('newsCount', '0');
   url.searchParams.set('listsCount', '0');
 
-  const { status, data } = await fetchYahooJson(url.toString(), 8000);
-  if (status !== 200 || !data || typeof data !== 'object') {
-    throw new Error(`Yahoo Finance search HTTP ${status}`);
+  let rawQuotes: YahooSearchQuoteRaw[] = [];
+  let searchFailed = false;
+  try {
+    const { status, data } = await fetchYahooJson(url.toString(), 8000);
+    if (status === 200 && data && typeof data === 'object') {
+      const payload = data as { quotes?: YahooSearchQuoteRaw[] };
+      rawQuotes = Array.isArray(payload.quotes) ? payload.quotes : [];
+    } else if (!futuresRoot) {
+      throw new Error(`Yahoo Finance search HTTP ${status}`);
+    } else {
+      searchFailed = true;
+    }
+  } catch (err) {
+    if (!futuresRoot) throw err;
+    searchFailed = true;
   }
 
-  const payload = data as { quotes?: YahooSearchQuoteRaw[] };
-  const rawQuotes = Array.isArray(payload.quotes) ? payload.quotes : [];
   const seen = new Set<string>();
   const results: StockSearchItem[] = [];
+  let matchedFuturesItem: StockSearchItem | null = null;
+  const targetYahooFuturesSymbol = futuresRoot ? `${futuresRoot}=F` : null;
 
   for (const item of rawQuotes) {
     if (!item || typeof item !== 'object') continue;
     const quoteType = typeof item.quoteType === 'string' ? item.quoteType.trim().toUpperCase() : '';
     if (!ALLOWED_STOCK_QUOTE_TYPES.has(quoteType)) continue;
 
-    const symbol = typeof item.symbol === 'string' ? item.symbol.trim().toUpperCase() : '';
-    if (!STOCK_SYMBOL_REGEX.test(symbol)) continue;
-    if (seen.has(symbol)) continue;
-    seen.add(symbol);
+    const rawSym = typeof item.symbol === 'string' ? item.symbol.trim().toUpperCase() : '';
+    if (!isYahooInstrumentSymbol(rawSym)) continue;
+
+    const mappedSymbol =
+      tvFuturesMatch && rawSym === targetYahooFuturesSymbol && preferredFuturesSymbol
+        ? preferredFuturesSymbol
+        : rawSym;
+
+    if (seen.has(mappedSymbol)) continue;
+    seen.add(mappedSymbol);
+
+    const knownFut =
+      futuresRoot && (rawSym === targetYahooFuturesSymbol || mappedSymbol === preferredFuturesSymbol)
+        ? KNOWN_FUTURES_METADATA[futuresRoot]
+        : undefined;
 
     const name = (
       typeof item.shortname === 'string' && item.shortname.trim()
         ? item.shortname
         : typeof item.longname === 'string' && item.longname.trim()
           ? item.longname
-          : symbol
+          : knownFut?.name ?? mappedSymbol
     )
       .trim()
       .slice(0, 100);
     const exchange = (
       typeof item.exchDisp === 'string' && item.exchDisp.trim()
         ? item.exchDisp
-        : typeof item.exchange === 'string'
+        : typeof item.exchange === 'string' && item.exchange.trim()
           ? item.exchange
-          : ''
+          : knownFut?.exchange ?? ''
     )
       .trim()
       .slice(0, 32);
 
-    results.push({
-      symbol,
+    const entry: StockSearchItem = {
+      symbol: mappedSymbol,
       name,
       exchange,
-      quoteType,
+      quoteType: rawSym === targetYahooFuturesSymbol ? 'FUTURE' : quoteType,
       assetType: 'stock',
-    });
+    };
+
+    if (preferredFuturesSymbol && mappedSymbol === preferredFuturesSymbol) {
+      matchedFuturesItem = entry;
+      continue;
+    }
+
+    results.push(entry);
     if (results.length >= 12) break;
   }
+
+  if (futuresRoot && preferredFuturesSymbol) {
+    if (matchedFuturesItem) {
+      results.unshift(matchedFuturesItem);
+    } else {
+      const known = KNOWN_FUTURES_METADATA[futuresRoot];
+      let liveMeta: StockQuoteRecord | null = null;
+      try {
+        liveMeta = await fetchYahooStockQuote(preferredFuturesSymbol);
+      } catch {
+        liveMeta = null;
+      }
+
+      if (liveMeta || known) {
+        results.unshift({
+          symbol: preferredFuturesSymbol,
+          name: (liveMeta?.name || known?.name || `${futuresRoot} Continuous Futures`).slice(0, 100),
+          exchange: (liveMeta?.exchange || known?.exchange || 'Futures').slice(0, 32),
+          quoteType: 'FUTURE',
+          assetType: 'stock',
+        });
+      } else if (searchFailed) {
+        throw new Error('Yahoo Finance futures lookup unavailable');
+      }
+    }
+  }
+
+  const trimmedResults = results.slice(0, 12);
 
   if (stockSearchCache.size > 150) {
     const oldest = stockSearchCache.keys().next().value;
     if (oldest) stockSearchCache.delete(oldest);
   }
-  stockSearchCache.set(cacheKey, { results, cachedAt: now });
-  return results;
+  stockSearchCache.set(cacheKey, { results: trimmedResults, cachedAt: now });
+  return trimmedResults;
 }
 
 async function fetchYahooStockKlines(
@@ -1356,9 +1492,10 @@ async function fetchYahooStockKlines(
   volumePrecision: number;
   hasMore: boolean;
 }> {
+  const yahooSymbol = toYahooFinanceSymbol(symbol);
   const spec = getYahooIntervalSpec(interval);
   const nowSec = Math.floor(Date.now() / 1000);
-  const url = new URL(`${YAHOO_CHART_BASE_URL}/${encodeURIComponent(symbol)}`);
+  const url = new URL(`${YAHOO_CHART_BASE_URL}/${encodeURIComponent(yahooSymbol)}`);
   url.searchParams.set('interval', spec.yahooInterval);
   url.searchParams.set('includePrePost', 'false');
 
@@ -1424,13 +1561,15 @@ async function fetchYahooStockKlines(
 }
 
 async function fetchYahooStockQuote(symbol: string): Promise<StockQuoteRecord | null> {
+  const requestedSymbol = symbol.trim().toUpperCase();
+  const yahooSymbol = toYahooFinanceSymbol(requestedSymbol);
   const now = Date.now();
-  const cached = stockQuoteCache.get(symbol);
+  const cached = stockQuoteCache.get(yahooSymbol);
   if (cached && now - cached.cachedAt < STOCK_QUOTE_CACHE_TTL_MS) {
-    return cached.quote;
+    return { ...cached.quote, symbol: requestedSymbol };
   }
 
-  const url = `${YAHOO_CHART_BASE_URL}/${encodeURIComponent(symbol)}?interval=1d&range=5d`;
+  const url = `${YAHOO_CHART_BASE_URL}/${encodeURIComponent(yahooSymbol)}?interval=1d&range=5d`;
   const { status, data } = await fetchYahooJson(url, 8000);
   if (status !== 200 || !data || typeof data !== 'object') return null;
 
@@ -1469,16 +1608,18 @@ async function fetchYahooStockQuote(symbol: string): Promise<StockQuoteRecord | 
 
   const changePct = previousClose > 0 ? ((price - previousClose) / previousClose) * 100 : 0;
   const currency = typeof meta.currency === 'string' && meta.currency ? meta.currency.toUpperCase() : 'USD';
+  const futuresRoot = getFuturesRootServer(requestedSymbol);
+  const knownFut = futuresRoot ? KNOWN_FUTURES_METADATA[futuresRoot] : undefined;
   const name =
     typeof meta.shortName === 'string' && meta.shortName.trim()
       ? meta.shortName.trim().slice(0, 100)
       : typeof meta.longName === 'string' && meta.longName.trim()
         ? meta.longName.trim().slice(0, 100)
-        : undefined;
+        : knownFut?.name;
   const exchange =
     typeof meta.exchangeName === 'string' && meta.exchangeName.trim()
       ? meta.exchangeName.trim().slice(0, 32)
-      : undefined;
+      : knownFut?.exchange;
 
   const quoteArr = result.indicators?.quote?.[0];
   const highs = (quoteArr?.high ?? []).filter(
@@ -1517,7 +1658,7 @@ async function fetchYahooStockQuote(symbol: string): Promise<StockQuoteRecord | 
         : undefined;
 
   const quote: StockQuoteRecord = {
-    symbol,
+    symbol: requestedSymbol,
     price,
     previousClose,
     changePct: Number.isFinite(changePct) ? changePct : 0,
@@ -1534,7 +1675,7 @@ async function fetchYahooStockQuote(symbol: string): Promise<StockQuoteRecord | 
     const oldest = stockQuoteCache.keys().next().value;
     if (oldest) stockQuoteCache.delete(oldest);
   }
-  stockQuoteCache.set(symbol, { quote, cachedAt: now });
+  stockQuoteCache.set(yahooSymbol, { quote, cachedAt: now });
   return quote;
 }
 
@@ -1557,6 +1698,22 @@ const FX_RATE_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const BINANCE_SYMBOL_REGEX = /^[A-Z0-9]{1,16}(USDT|USDC|EUR)$/;
 const OKX_SYMBOL_REGEX = /^OKX:([A-Z0-9]{1,20}-(USDT|USDC|EUR))$/;
 const CURRENCY_CODE_REGEX = /^[A-Z]{3,6}$/;
+
+function normalizeBinanceSymbolServer(raw: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('DEX:') || trimmed.startsWith('OKX:')) return null;
+  const upper = trimmed.toUpperCase();
+  if (upper.includes('/')) {
+    const parts = upper.split('/');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const base = parts[0] === 'XBT' ? 'BTC' : parts[0];
+    const quote = parts[1] === 'USD' ? 'USDT' : parts[1];
+    const compact = `${base}${quote}`;
+    return BINANCE_SYMBOL_REGEX.test(compact) ? compact : null;
+  }
+  return BINANCE_SYMBOL_REGEX.test(upper) ? upper : null;
+}
 
 const FALLBACK_FX_RATES_TO_USD: Record<string, number> = {
   USD: 1,
@@ -1625,10 +1782,10 @@ function enqueueDexAnalyticsFetch<T>(task: () => Promise<T>): Promise<T> {
 function isValidAnalyticsSymbol(symbol: string): boolean {
   if (!symbol || symbol.length > 110) return false;
   return (
-    BINANCE_SYMBOL_REGEX.test(symbol) ||
+    normalizeBinanceSymbolServer(symbol) !== null ||
     OKX_SYMBOL_REGEX.test(symbol) ||
     DEX_SYMBOL_REGEX.test(symbol) ||
-    STOCK_SYMBOL_REGEX.test(symbol)
+    isYahooInstrumentSymbol(symbol)
   );
 }
 
@@ -1736,12 +1893,13 @@ async function fetchPortfolioSymbolBars(
     return bars;
   }
 
-  // 3. Binance Spot pair
-  if (assetType === 'crypto' && BINANCE_SYMBOL_REGEX.test(symbol)) {
+  // 3. Binance Spot pair (also accepts slash-formatted pairs like HYPE/USDT)
+  const normalizedBinance = assetType === 'crypto' ? normalizeBinanceSymbolServer(symbol) : null;
+  if (normalizedBinance) {
     const interval = granularity === 'hourly' ? '1h' : '1d';
     const limit = granularity === 'hourly' ? '750' : '1000';
     const url = new URL(`${BINANCE_BASE_URL}/klines`);
-    url.searchParams.set('symbol', symbol);
+    url.searchParams.set('symbol', normalizedBinance);
     url.searchParams.set('interval', interval);
     url.searchParams.set('limit', limit);
     const { status, data } = await fetchJsonWithTimeout(url.toString(), 10000);
@@ -1752,9 +1910,10 @@ async function fetchPortfolioSymbolBars(
     return bars;
   }
 
-  // 4. Yahoo Finance Stock / ETF
-  if (STOCK_SYMBOL_REGEX.test(symbol)) {
-    const url = new URL(`${YAHOO_CHART_BASE_URL}/${encodeURIComponent(symbol)}`);
+  // 4. Yahoo Finance Stock / ETF / Futures
+  if (isYahooInstrumentSymbol(symbol)) {
+    const yahooSymbol = toYahooFinanceSymbol(symbol);
+    const url = new URL(`${YAHOO_CHART_BASE_URL}/${encodeURIComponent(yahooSymbol)}`);
     if (granularity === 'hourly') {
       url.searchParams.set('interval', '1h');
       url.searchParams.set('range', '1mo');
@@ -2649,8 +2808,8 @@ async function startServer() {
       typeof req.query.interval === 'string' ? req.query.interval.trim() : '1d';
     const rawEndTime = req.query.endTime !== undefined ? Number(req.query.endTime) : undefined;
 
-    if (!STOCK_SYMBOL_REGEX.test(rawSymbol)) {
-      res.status(400).json({ error: 'Invalid stock/ETF symbol parameter.' });
+    if (!isYahooInstrumentSymbol(rawSymbol)) {
+      res.status(400).json({ error: 'Invalid stock, ETF, or futures symbol parameter.' });
       return;
     }
 
@@ -2728,9 +2887,9 @@ async function startServer() {
         rawList
           .split(',')
           .map((s) => s.trim().toUpperCase())
-          .filter((s) => STOCK_SYMBOL_REGEX.test(s))
+          .filter((s) => isYahooInstrumentSymbol(s))
       )
-    ).slice(0, 25);
+    ).slice(0, 50);
 
     if (requested.length === 0) {
       res.json({ quotes: {} });
@@ -2835,9 +2994,9 @@ async function startServer() {
       return;
     }
 
-    // Route 2: Binance Spot Symbol
-    const rawSymbol = rawSymbolParam.toUpperCase();
-    if (!/^[A-Z0-9]{2,20}(USDT|USDC|EUR)$/.test(rawSymbol)) {
+    // Route 2: Binance Spot Symbol (normalizes slash pairs like HYPE/USDT -> HYPEUSDT)
+    const rawSymbol = normalizeBinanceSymbolServer(rawSymbolParam);
+    if (!rawSymbol) {
       res.status(400).json({ error: 'Invalid symbol parameter.' });
       return;
     }

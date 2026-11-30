@@ -47,6 +47,7 @@ service cloud.firestore {
           sym.matches('^[A-Z0-9]{1,16}(USDT|USDC|EUR)$') ||
           sym.matches('^OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)$') ||
           sym.matches('^DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}$') ||
+          (sym.size() <= 14 && (sym.matches('^[A-Z0-9]{1,10}1!$') || sym.matches('^[A-Z0-9]{1,10}=F$'))) ||
           (sym.size() <= 20 && sym.matches('^[A-Z0-9^][A-Z0-9.\\-^]{0,19}$'))
         );
     }

@@ -22,6 +22,7 @@ import {
   formatSymbolDisplay,
   getCurrencySymbol,
   getSymbolChainBadge,
+  isFuturesSymbol,
   isOkxSymbol,
   isStockSymbol,
   TIMEFRAMES,
@@ -147,8 +148,12 @@ export function TopBar({
             </span>
           )}
           {isStock && (
-            <span className="font-mono text-[10px] font-medium text-[#868993]">
-              {liveQuote?.currency || 'STOCK'}
+            <span
+              className={`font-mono text-[10px] font-medium ${
+                isFuturesSymbol(activeSymbol) ? 'text-[#f59e0b]' : 'text-[#868993]'
+              }`}
+            >
+              {isFuturesSymbol(activeSymbol) ? 'FUTURES' : liveQuote?.currency || 'STOCK'}
             </span>
           )}
         </button>

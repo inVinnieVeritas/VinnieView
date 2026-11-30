@@ -28,6 +28,8 @@ test('firestore.rules validates Binance, OKX, DEX, and stock/ETF symbols, portfo
   assert.match(rulesContent, /\(USDT\|USDC\|EUR\)/);
   assert.match(rulesContent, /\^OKX:\[A-Z0-9\]\{1,20\}-\(USDT\|USDC\|EUR\)\$/);
   assert.match(rulesContent, /DEX:\(solana\|eth\|base/);
+  assert.match(rulesContent, /\^\[A-Z0-9\]\{1,10\}1!\$/);
+  assert.match(rulesContent, /\^\[A-Z0-9\]\{1,10\}=F\$/);
   assert.match(rulesContent, /\^\[A-Z0-9\^\]\[A-Z0-9\.\\\\-\^\]\{0,19\}\$/);
   assert.match(rulesContent, /\['1m', '5m', '15m', '1h', '4h', '1d', '1w', '1M'\]/);
   assert.match(rulesContent, /\['normal', 'logarithm'\]/);

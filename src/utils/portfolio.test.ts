@@ -488,6 +488,39 @@ describe('Portfolio & Holdings utilities', () => {
 
     // Unowned symbol returns null
     assert.equal(resolveWatchlistHoldingBadge('SOLUSDT', lookup), null);
+
+    // Continuous futures (BTC1!, ES1!, CL1!, ES=F) must NEVER falsely match spot crypto (BTCUSDT) or equities unless manually held
+    assert.equal(normalizePortfolioMatchKey('BTC1!'), 'futures:BTC1!');
+    assert.equal(normalizePortfolioMatchKey('ES1!'), 'futures:ES1!');
+    assert.equal(normalizePortfolioMatchKey('ES=F'), 'futures:ES=F');
+    assert.equal(resolveWatchlistHoldingBadge('BTC1!', lookup), null);
+    assert.equal(resolveWatchlistHoldingBadge('ES1!', lookup), null);
+    assert.equal(resolveWatchlistHoldingBadge('ES=F', lookup), null);
+
+    // When a user manually adds a futures position (e.g. ES1!) to Portfolio, exact match succeeds cleanly
+    const lookupWithFuture = buildWatchlistHoldingsLookup(
+      [
+        ...holdings,
+        {
+          id: 'h_es_fut',
+          symbol: 'ES1!',
+          assetType: 'stock',
+          quantity: 2,
+          avgBuyPrice: 5900,
+          currency: 'USD',
+        },
+      ],
+      {
+        ...quotes,
+        'ES1!': { symbol: 'ES1!', price: 6000, changePct: 0.8, updatedAt: Date.now() },
+      }
+    );
+    const esFutBadge = resolveWatchlistHoldingBadge('ES1!', lookupWithFuture);
+    assert.ok(esFutBadge);
+    assert.equal(esFutBadge.formattedQty, '2');
+    assert.equal(esFutBadge.tooltip, 'In Portfolio: 2 ES1! ($12,000.00)');
+    // And ES=F still does not collide with ES1!
+    assert.equal(resolveWatchlistHoldingBadge('ES=F', lookupWithFuture), null);
   });
 });
 

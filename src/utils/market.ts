@@ -295,11 +295,95 @@ export interface ParsedDexSymbol {
 export const BINANCE_SYMBOL_REGEX = /^[A-Z0-9]{1,16}(USDT|USDC|EUR)$/;
 export const OKX_SYMBOL_REGEX = /^OKX:([A-Z0-9]{1,20})-(USDT|USDC|EUR)$/;
 export const STOCK_SYMBOL_REGEX = /^[A-Z0-9^][A-Z0-9.\-^]{0,19}$/;
+export const TRADINGVIEW_FUTURES_REGEX = /^([A-Z0-9]{1,10})1!$/;
+export const YAHOO_FUTURES_REGEX = /^([A-Z0-9]{1,10})=F$/;
+
+export interface FuturesContractInfo {
+  root: string;
+  name: string;
+  exchange: string;
+}
+
+export const KNOWN_FUTURES_CONTRACTS: Record<string, FuturesContractInfo> = {
+  ES: { root: 'ES', name: 'E-Mini S&P 500 Futures', exchange: 'CME' },
+  NQ: { root: 'NQ', name: 'E-Mini Nasdaq-100 Futures', exchange: 'CME' },
+  YM: { root: 'YM', name: 'Mini Dow Jones Futures', exchange: 'CBOT' },
+  RTY: { root: 'RTY', name: 'E-Mini Russell 2000 Futures', exchange: 'CME' },
+  MES: { root: 'MES', name: 'Micro E-Mini S&P 500 Futures', exchange: 'CME' },
+  MNQ: { root: 'MNQ', name: 'Micro E-Mini Nasdaq-100 Futures', exchange: 'CME' },
+  MYM: { root: 'MYM', name: 'Micro E-Mini Dow Futures', exchange: 'CBOT' },
+  M2K: { root: 'M2K', name: 'Micro E-Mini Russell 2000 Futures', exchange: 'CME' },
+  GC: { root: 'GC', name: 'Gold Futures', exchange: 'COMEX' },
+  SI: { root: 'SI', name: 'Silver Futures', exchange: 'COMEX' },
+  HG: { root: 'HG', name: 'Copper Futures', exchange: 'COMEX' },
+  PL: { root: 'PL', name: 'Platinum Futures', exchange: 'NYMEX' },
+  PA: { root: 'PA', name: 'Palladium Futures', exchange: 'NYMEX' },
+  CL: { root: 'CL', name: 'WTI Crude Oil Futures', exchange: 'NYMEX' },
+  BZ: { root: 'BZ', name: 'Brent Crude Oil Futures', exchange: 'NYMEX' },
+  NG: { root: 'NG', name: 'Natural Gas Futures', exchange: 'NYMEX' },
+  RB: { root: 'RB', name: 'RBOB Gasoline Futures', exchange: 'NYMEX' },
+  HO: { root: 'HO', name: 'Heating Oil Futures', exchange: 'NYMEX' },
+  ZB: { root: 'ZB', name: '30-Year U.S. Treasury Bond Futures', exchange: 'CBOT' },
+  ZN: { root: 'ZN', name: '10-Year U.S. Treasury Note Futures', exchange: 'CBOT' },
+  ZF: { root: 'ZF', name: '5-Year U.S. Treasury Note Futures', exchange: 'CBOT' },
+  ZT: { root: 'ZT', name: '2-Year U.S. Treasury Note Futures', exchange: 'CBOT' },
+  ZC: { root: 'ZC', name: 'Corn Futures', exchange: 'CBOT' },
+  ZW: { root: 'ZW', name: 'Wheat Futures', exchange: 'CBOT' },
+  ZS: { root: 'ZS', name: 'Soybean Futures', exchange: 'CBOT' },
+  '6E': { root: '6E', name: 'Euro FX Futures', exchange: 'CME' },
+  '6J': { root: '6J', name: 'Japanese Yen Futures', exchange: 'CME' },
+  '6B': { root: '6B', name: 'British Pound Futures', exchange: 'CME' },
+  '6A': { root: '6A', name: 'Australian Dollar Futures', exchange: 'CME' },
+  '6C': { root: '6C', name: 'Canadian Dollar Futures', exchange: 'CME' },
+  '6S': { root: '6S', name: 'Swiss Franc Futures', exchange: 'CME' },
+  DX: { root: 'DX', name: 'US Dollar Index Futures', exchange: 'ICE' },
+  BTC: { root: 'BTC', name: 'CME Bitcoin Futures', exchange: 'CME' },
+  ETH: { root: 'ETH', name: 'CME Ether Futures', exchange: 'CME' },
+  VX: { root: 'VX', name: 'Cboe VIX Futures', exchange: 'CFE' },
+};
 
 export interface ParsedOkxSymbol {
   instId: string;
   base: string;
   quote: QuoteAsset;
+}
+
+export function isTradingViewFuturesSymbol(symbol: string): boolean {
+  if (!symbol) return false;
+  return TRADINGVIEW_FUTURES_REGEX.test(symbol.trim().toUpperCase());
+}
+
+export function isYahooFuturesSymbol(symbol: string): boolean {
+  if (!symbol) return false;
+  return YAHOO_FUTURES_REGEX.test(symbol.trim().toUpperCase());
+}
+
+export function isFuturesSymbol(symbol: string): boolean {
+  return isTradingViewFuturesSymbol(symbol) || isYahooFuturesSymbol(symbol);
+}
+
+export function getFuturesRoot(symbol: string): string | null {
+  if (!symbol) return null;
+  const upper = symbol.trim().toUpperCase();
+  const tvMatch = TRADINGVIEW_FUTURES_REGEX.exec(upper);
+  if (tvMatch) return tvMatch[1];
+  const yahooMatch = YAHOO_FUTURES_REGEX.exec(upper);
+  if (yahooMatch) return yahooMatch[1];
+  return null;
+}
+
+/**
+ * Normalizes TradingView continuous futures notation (`ES1!`, `NQ1!`, `GC1!`, `CL1!`)
+ * to Yahoo Finance futures notation (`ES=F`, `NQ=F`, `GC=F`, `CL=F`), while preserving
+ * direct `=F` symbols and standard stock/ETF/index tickers.
+ */
+export function toYahooFinanceSymbol(symbol: string): string {
+  const upper = (symbol || '').trim().toUpperCase();
+  const tvMatch = TRADINGVIEW_FUTURES_REGEX.exec(upper);
+  if (tvMatch) {
+    return `${tvMatch[1]}=F`;
+  }
+  return upper;
 }
 
 export function isDexSymbol(symbol: string): boolean {
@@ -322,23 +406,54 @@ export function parseOkxSymbol(symbol: string): ParsedOkxSymbol | null {
   };
 }
 
+/**
+ * Normalizes Binance spot pairs, including slash-formatted pairs like
+ * `HYPE/USDT` -> `HYPEUSDT`, `BTC/EUR` -> `BTCEUR`, `ETH/USDC` -> `ETHUSDC`,
+ * `HYPE/USD` -> `HYPEUSDT`, and `XBT/USD` -> `BTCUSDT`.
+ * Returns null for non-Binance symbols (DEX, OKX, stocks, ETFs, futures).
+ */
+export function normalizeBinanceSymbol(symbol: string): string | null {
+  if (typeof symbol !== 'string') return null;
+  const trimmed = symbol.trim();
+  if (!trimmed || trimmed.startsWith('DEX:') || trimmed.startsWith('OKX:')) {
+    return null;
+  }
+  const upper = trimmed.toUpperCase();
+  if (upper.includes('/')) {
+    const parts = upper.split('/');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const base = parts[0] === 'XBT' ? 'BTC' : parts[0];
+    const quote = parts[1] === 'USD' ? 'USDT' : parts[1];
+    const compact = `${base}${quote}`;
+    return BINANCE_SYMBOL_REGEX.test(compact) ? compact : null;
+  }
+  return BINANCE_SYMBOL_REGEX.test(upper) ? upper : null;
+}
+
 export function isBinanceSymbol(symbol: string): boolean {
   return !symbol.startsWith('DEX:') && !symbol.startsWith('OKX:') && BINANCE_SYMBOL_REGEX.test(symbol);
 }
 
 export function isStockSymbol(symbol: string): boolean {
   if (!symbol || symbol.startsWith('DEX:') || symbol.startsWith('OKX:')) return false;
-  if (BINANCE_SYMBOL_REGEX.test(symbol)) return false;
-  return STOCK_SYMBOL_REGEX.test(symbol);
+  if (BINANCE_SYMBOL_REGEX.test(symbol) || normalizeBinanceSymbol(symbol) !== null) return false;
+  return (
+    STOCK_SYMBOL_REGEX.test(symbol) ||
+    TRADINGVIEW_FUTURES_REGEX.test(symbol) ||
+    YAHOO_FUTURES_REGEX.test(symbol)
+  );
 }
 
 export function getAssetType(symbol: string): AssetType {
   return isStockSymbol(symbol) ? 'stock' : 'crypto';
 }
 
-export function getSymbolSourceLabel(symbol: string): 'Binance' | 'OKX' | 'DEX' | 'Stock' {
+export function getSymbolSourceLabel(
+  symbol: string
+): 'Binance' | 'OKX' | 'DEX' | 'Stock' | 'Futures' {
   if (isOkxSymbol(symbol)) return 'OKX';
   if (isDexSymbol(symbol)) return 'DEX';
+  if (isFuturesSymbol(symbol)) return 'Futures';
   if (isStockSymbol(symbol)) return 'Stock';
   return 'Binance';
 }
@@ -363,6 +478,9 @@ export function extractBaseTicker(symbol: string, assetType?: AssetType): string
   if (okx) return okx.base.toUpperCase();
 
   const upper = trimmed.toUpperCase();
+  const futuresRoot = getFuturesRoot(upper);
+  if (futuresRoot) return futuresRoot;
+
   const resolvedType = assetType ?? getAssetType(upper);
   if (resolvedType === 'stock') {
     const cleanStock = upper.replace(/^\^/, '').split('.')[0];

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { AssetType } from '../types/trading';
-import { extractBaseTicker, isStockSymbol } from '../utils/market';
+import { extractBaseTicker, isFuturesSymbol, isStockSymbol } from '../utils/market';
 
 interface AssetIconProps {
   symbol: string;
@@ -100,8 +100,13 @@ export function AssetIcon({
 
     if (resolvedType === 'stock') {
       const fullTicker = symbol.trim().toUpperCase();
-      // Skip market indices (e.g. ^GSPC) that don't have company logos
-      if (fullTicker && !fullTicker.startsWith('^') && /^[A-Z0-9.\-]{1,20}$/.test(fullTicker)) {
+      // Skip market indices (e.g. ^GSPC) and continuous futures (e.g. ES1!, ES=F) that don't have company logos
+      if (
+        fullTicker &&
+        !fullTicker.startsWith('^') &&
+        !isFuturesSymbol(fullTicker) &&
+        /^[A-Z0-9.\-]{1,20}$/.test(fullTicker)
+      ) {
         urls.push(
           `https://api.elbstream.com/logos/symbol/${encodeURIComponent(fullTicker)}?format=png`
         );

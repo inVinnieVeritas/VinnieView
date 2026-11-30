@@ -1,5 +1,9 @@
 import type { OhlcBar, TickerQuote, TimeframeInterval } from '../types/trading';
-import { isBinanceSymbol, parseBinanceWsKline, parseBinanceWsTicker } from '../utils/market';
+import {
+  normalizeBinanceSymbol,
+  parseBinanceWsKline,
+  parseBinanceWsTicker,
+} from '../utils/market';
 
 const BINANCE_WS_SINGLE = 'wss://data-stream.binance.vision:443/ws';
 const BINANCE_WS_COMBINED = 'wss://data-stream.binance.vision:443/stream';
@@ -102,12 +106,11 @@ class BinanceWebSocketManager {
   }
 
   subscribeKline(symbol: string, interval: TimeframeInterval, listener: KlineListener): void {
-    const trimmed = symbol.trim();
-    if (!isBinanceSymbol(trimmed.toUpperCase())) {
+    const normalizedSymbol = normalizeBinanceSymbol(symbol);
+    if (!normalizedSymbol) {
       this.unsubscribeKline();
       return;
     }
-    const normalizedSymbol = trimmed.toUpperCase();
     const isSame =
       this.activeKline &&
       this.activeKline.symbol === normalizedSymbol &&
@@ -130,13 +133,11 @@ class BinanceWebSocketManager {
 
   unsubscribeKline(symbol?: string, interval?: TimeframeInterval): void {
     if (!this.activeKline) return;
-    if (
-      symbol !== undefined &&
-      interval !== undefined &&
-      (this.activeKline.symbol !== symbol.trim().toUpperCase() ||
-        this.activeKline.interval !== interval)
-    ) {
-      return;
+    if (symbol !== undefined && interval !== undefined) {
+      const normalizedSymbol = normalizeBinanceSymbol(symbol) ?? symbol.trim().toUpperCase();
+      if (this.activeKline.symbol !== normalizedSymbol || this.activeKline.interval !== interval) {
+        return;
+      }
     }
     this.activeKline = null;
     this.closeKlineSocket();
@@ -219,10 +220,8 @@ class BinanceWebSocketManager {
     const normalized = Array.from(
       new Set(
         symbols
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0 && !s.startsWith('DEX:'))
-          .map((s) => s.toUpperCase())
-          .filter((s) => isBinanceSymbol(s))
+          .map((s) => normalizeBinanceSymbol(s))
+          .filter((s): s is string => s !== null)
       )
     ).sort();
     const nextKey = normalized.join(',');

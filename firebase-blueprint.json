@@ -14,10 +14,10 @@
         },
         "activeSymbol": {
           "type": "string",
-          "description": "Currently selected Binance spot pair (e.g., BTCUSDT), OKX spot pair (e.g., OKX:LIT-USDT), canonical on-chain DEX symbol (e.g., DEX:solana:GRASS:<poolAddress>), or stock/ETF ticker (e.g., AAPL, BRK-B, IWDA.AS).",
+          "description": "Currently selected Binance spot pair (e.g., BTCUSDT), OKX spot pair (e.g., OKX:LIT-USDT), canonical on-chain DEX symbol (e.g., DEX:solana:GRASS:<poolAddress>), stock/ETF ticker (e.g., AAPL, BRK-B, IWDA.AS), or continuous futures symbol (e.g., ES1!, NQ1!, GC1!, CL1!, ES=F).",
           "minLength": 1,
           "maxLength": 110,
-          "pattern": "^([A-Z0-9]{1,16}(USDT|USDC|EUR)|OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)|DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}|[A-Z0-9^][A-Z0-9.\\-^]{0,19})$"
+          "pattern": "^([A-Z0-9]{1,16}(USDT|USDC|EUR)|OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)|DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}|[A-Z0-9]{1,10}1!|[A-Z0-9]{1,10}=F|[A-Z0-9^][A-Z0-9.\\-^]{0,19})$"
         },
         "activeInterval": {
           "type": "string",
@@ -84,10 +84,10 @@
         },
         "symbol": {
           "type": "string",
-          "description": "Binance spot trading pair (e.g., BTCUSDT), OKX spot pair (e.g., OKX:LIT-USDT), canonical DEX symbol, or stock/ETF ticker (e.g., AAPL, BRK-B, IWDA.AS).",
+          "description": "Binance spot trading pair (e.g., BTCUSDT), OKX spot pair (e.g., OKX:LIT-USDT), canonical DEX symbol, stock/ETF ticker (e.g., AAPL, BRK-B, IWDA.AS), or continuous futures contract (e.g., ES1!, NQ1!, ES=F).",
           "minLength": 1,
           "maxLength": 110,
-          "pattern": "^([A-Z0-9]{1,16}(USDT|USDC|EUR)|OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)|DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}|[A-Z0-9^][A-Z0-9.\\-^]{0,19})$"
+          "pattern": "^([A-Z0-9]{1,16}(USDT|USDC|EUR)|OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)|DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}|[A-Z0-9]{1,10}1!|[A-Z0-9]{1,10}=F|[A-Z0-9^][A-Z0-9.\\-^]{0,19})$"
         },
         "drawings": {
           "type": "array",
@@ -160,10 +160,10 @@
         },
         "symbol": {
           "type": "string",
-          "description": "Canonical symbol for Binance, OKX, GeckoTerminal DEX, or Yahoo Finance stock/ETF.",
+          "description": "Canonical symbol for Binance, OKX, GeckoTerminal DEX, or Yahoo Finance stock/ETF/futures (e.g., AAPL, ES1!, ES=F).",
           "minLength": 1,
           "maxLength": 110,
-          "pattern": "^([A-Z0-9]{1,16}(USDT|USDC|EUR)|OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)|DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}|[A-Z0-9^][A-Z0-9.\\-^]{0,19})$"
+          "pattern": "^([A-Z0-9]{1,16}(USDT|USDC|EUR)|OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)|DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}|[A-Z0-9]{1,10}1!|[A-Z0-9]{1,10}=F|[A-Z0-9^][A-Z0-9.\\-^]{0,19})$"
         },
         "source": {
           "type": "string",

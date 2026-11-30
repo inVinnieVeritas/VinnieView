@@ -8,11 +8,14 @@ import {
   DEFAULT_SMA_COLORS,
   getWatchlistSectionKey,
   hasUnmergedLocalDifferences,
+  isValidSymbol,
   MAX_BRUSH_POINTS,
   mergeWorkspaces,
   migrateLegacyInterval,
   migrateLegacySymbol,
   nextWatchlistFlagColor,
+  normalizeWatchlistSymbol,
+  reconcileRemoteWatchlist,
   resolveIndicatorLegendTypography,
   resolveMovingAverageColors,
   resolveMovingAverageLines,
@@ -398,10 +401,26 @@ describe('Workspace migration, sanitization, and backup validation', () => {
       getWatchlistSectionKey('DEX:solana:GRASS:GTJ2S27UL7yZ3TdTwpKjfNcxeEZRkRPHjpj5Fubwb8Mk'),
       'crypto'
     );
-    // Stocks & ETFs -> stocks
+    // Stocks, ETFs & continuous futures -> stocks
     assert.equal(getWatchlistSectionKey('AAPL'), 'stocks');
     assert.equal(getWatchlistSectionKey('IWDA.AS'), 'stocks');
     assert.equal(getWatchlistSectionKey('BRK-B'), 'stocks');
+    assert.equal(getWatchlistSectionKey('ES1!'), 'stocks');
+    assert.equal(getWatchlistSectionKey('NQ1!'), 'stocks');
+    assert.equal(getWatchlistSectionKey('GC1!'), 'stocks');
+    assert.equal(getWatchlistSectionKey('CL1!'), 'stocks');
+    assert.equal(getWatchlistSectionKey('BTC1!'), 'stocks');
+    assert.equal(getWatchlistSectionKey('ES=F'), 'stocks');
+
+    // Futures symbols pass validation and map to collision-free Firestore doc keys
+    assert.equal(isValidSymbol('ES1!'), true);
+    assert.equal(isValidSymbol('NQ1!'), true);
+    assert.equal(isValidSymbol('ES=F'), true);
+    assert.equal(isValidSymbol('ES2!'), false);
+    assert.equal(isValidSymbol('ES=X'), false);
+    assert.equal(symbolToDocKey('ES1!'), 'FUT_ES_1');
+    assert.equal(symbolToDocKey('ES=F'), 'FUT_ES_F');
+    assert.equal(symbolToDocKey('BTC1!'), 'FUT_BTC_1');
   });
 
   it('sanitizes watchlist flags and collapsed sections cleanly while remaining backward-compatible', () => {
@@ -530,6 +549,33 @@ describe('Workspace migration, sanitization, and backup validation', () => {
       ),
       true
     );
+  });
+
+  it('normalizes Binance slash pairs and ETFs for watchlist persistence and protects pending local adds from stale snapshots', () => {
+    assert.equal(normalizeWatchlistSymbol('HYPE/USDT'), 'HYPEUSDT');
+    assert.equal(normalizeWatchlistSymbol('spy'), 'SPY');
+    assert.equal(normalizeWatchlistSymbol('ES1!'), 'ES1!');
+    assert.equal(normalizeWatchlistSymbol('OKX:LIT-USDT'), 'OKX:LIT-USDT');
+    assert.equal(
+      normalizeWatchlistSymbol('DEX:solana:GRASS:GTJ2S27UL7yZ3TdTwpKjfNcxeEZRkRPHjpj5Fubwb8Mk'),
+      'DEX:solana:GRASS:GTJ2S27UL7yZ3TdTwpKjfNcxeEZRkRPHjpj5Fubwb8Mk'
+    );
+
+    // Stale remote snapshot missing newly added HYPEUSDT and SPY must NOT drop them
+    const staleRemote = ['BTCUSDT', 'ETHUSDT', 'XRPUSDT'];
+    const reconciled = reconcileRemoteWatchlist(staleRemote, {
+      adds: new Set(['HYPEUSDT', 'SPY']),
+      removals: new Set(['XRPUSDT']),
+    });
+    assert.deepEqual(reconciled, ['BTCUSDT', 'ETHUSDT', 'HYPEUSDT', 'SPY']);
+
+    // Once server confirms HYPEUSDT and SPY, no duplicates are introduced
+    const confirmedRemote = ['BTCUSDT', 'ETHUSDT', 'HYPEUSDT', 'SPY'];
+    const reconciledAfterConfirm = reconcileRemoteWatchlist(confirmedRemote, {
+      adds: new Set(['HYPEUSDT']),
+      removals: new Set(),
+    });
+    assert.deepEqual(reconciledAfterConfirm, ['BTCUSDT', 'ETHUSDT', 'HYPEUSDT', 'SPY']);
   });
 });
 

@@ -32,6 +32,7 @@ import {
   getSymbolChainBadge,
   getSymbolSourceLabel,
   inferPricePrecision,
+  isFuturesSymbol,
 } from '../utils/market';
 import {
   buildAssetsCsv,
@@ -818,9 +819,11 @@ export function PortfolioView({
                           enrichedAssetRows.length >= 3 && idx >= enrichedAssetRows.length - 2;
                         const sourceLabel =
                           h.assetType === 'stock'
-                            ? stockInfo?.quoteType === 'ETF'
-                              ? 'ETF'
-                              : 'Stock'
+                            ? isFuturesSymbol(h.symbol) || stockInfo?.quoteType === 'FUTURE'
+                              ? 'Futures'
+                              : stockInfo?.quoteType === 'ETF'
+                                ? 'ETF'
+                                : 'Stock'
                             : chainBadge
                               ? `${chainBadge} DEX`
                               : getSymbolSourceLabel(h.symbol);
@@ -1017,7 +1020,12 @@ export function PortfolioView({
                                 </span>
                                 <span className="text-[11px] text-[#787b86]">
                                   {h.assetType === 'stock'
-                                    ? 'Stock'
+                                    ? isFuturesSymbol(h.symbol) ||
+                                      stockMeta[h.symbol]?.quoteType === 'FUTURE'
+                                      ? 'Futures'
+                                      : stockMeta[h.symbol]?.quoteType === 'ETF'
+                                        ? 'ETF'
+                                        : 'Stock'
                                     : chainBadge
                                       ? `${chainBadge} DEX`
                                       : getSymbolSourceLabel(h.symbol)}

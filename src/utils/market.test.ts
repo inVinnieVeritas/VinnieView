@@ -9,16 +9,22 @@ import {
   formatSymbolDisplay,
   getAssetType,
   getDefaultCurrencyForSymbol,
+  getFuturesRoot,
   getSymbolChainBadge,
   getSymbolSourceLabel,
+  getSymbolVenueLabel,
   intervalToOkxBar,
   intervalToPeriod,
   isBinanceSymbol,
   isDexSymbol,
+  isFuturesSymbol,
   isOkxSymbol,
   isStockSymbol,
+  isTradingViewFuturesSymbol,
+  isYahooFuturesSymbol,
   normalizeBinanceKlines,
   normalizeBinancePairs,
+  normalizeBinanceSymbol,
   normalizeGeckoTerminalOhlcv,
   normalizeOkxCandles,
   parseBinanceWsKline,
@@ -27,6 +33,7 @@ import {
   parseOkxSymbol,
   periodToInterval,
   stepSizeToPrecision,
+  toYahooFinanceSymbol,
 } from './market';
 
 describe('Binance market utilities', () => {
@@ -312,5 +319,66 @@ describe('Binance market utilities', () => {
     // Narrow viewport enforces minimum 8px barSpace
     assert.equal(computeAutoFitBarSpace(600, 500), 8);
     assert.equal(computeAutoFitBarSpace(400, 85), 8);
+  });
+
+  it('normalizes TradingView 1! continuous futures and direct =F tickers to Yahoo Finance symbols', () => {
+    assert.equal(isTradingViewFuturesSymbol('ES1!'), true);
+    assert.equal(isTradingViewFuturesSymbol('nq1!'), true);
+    assert.equal(isTradingViewFuturesSymbol('GC1!'), true);
+    assert.equal(isTradingViewFuturesSymbol('CL1!'), true);
+    assert.equal(isTradingViewFuturesSymbol('BTC1!'), true);
+    assert.equal(isTradingViewFuturesSymbol('ES=F'), false);
+    assert.equal(isYahooFuturesSymbol('ES=F'), true);
+    assert.equal(isYahooFuturesSymbol('gc=f'), true);
+    assert.equal(isFuturesSymbol('ES1!'), true);
+    assert.equal(isFuturesSymbol('ES=F'), true);
+    assert.equal(isFuturesSymbol('AAPL'), false);
+
+    assert.equal(getFuturesRoot('ES1!'), 'ES');
+    assert.equal(getFuturesRoot('nq1!'), 'NQ');
+    assert.equal(getFuturesRoot('GC=F'), 'GC');
+    assert.equal(getFuturesRoot('AAPL'), null);
+
+    assert.equal(toYahooFinanceSymbol('ES1!'), 'ES=F');
+    assert.equal(toYahooFinanceSymbol('nq1!'), 'NQ=F');
+    assert.equal(toYahooFinanceSymbol('GC1!'), 'GC=F');
+    assert.equal(toYahooFinanceSymbol('CL1!'), 'CL=F');
+    assert.equal(toYahooFinanceSymbol('BTC1!'), 'BTC=F');
+    assert.equal(toYahooFinanceSymbol('ES=F'), 'ES=F');
+    assert.equal(toYahooFinanceSymbol('aapl'), 'AAPL');
+
+    // Routed through Yahoo Finance feed & displays user's chosen symbol cleanly
+    assert.equal(isStockSymbol('ES1!'), true);
+    assert.equal(isStockSymbol('ES=F'), true);
+    assert.equal(getAssetType('ES1!'), 'stock');
+    assert.equal(getSymbolSourceLabel('ES1!'), 'Futures');
+    assert.equal(getSymbolSourceLabel('ES=F'), 'Futures');
+    assert.equal(getSymbolVenueLabel('ES1!'), 'Yahoo');
+    assert.equal(getSymbolVenueLabel('NQ=F'), 'Yahoo');
+    assert.equal(formatSymbolDisplay('ES1!'), 'ES1!');
+    assert.equal(formatSymbolDisplay('ES=F'), 'ES=F');
+  });
+
+  it('normalizes Binance slash pairs (HYPE/USDT -> HYPEUSDT) and accepts ETFs (SPY, QQQ) as Yahoo stocks', () => {
+    assert.equal(normalizeBinanceSymbol('HYPE/USDT'), 'HYPEUSDT');
+    assert.equal(normalizeBinanceSymbol('hype/usdt'), 'HYPEUSDT');
+    assert.equal(normalizeBinanceSymbol('HYPE/USD'), 'HYPEUSDT');
+    assert.equal(normalizeBinanceSymbol('BTC/EUR'), 'BTCEUR');
+    assert.equal(normalizeBinanceSymbol('ETH/USDC'), 'ETHUSDC');
+    assert.equal(normalizeBinanceSymbol('XBT/USD'), 'BTCUSDT');
+    assert.equal(normalizeBinanceSymbol('HYPEUSDT'), 'HYPEUSDT');
+    assert.equal(normalizeBinanceSymbol('SPY'), null);
+    assert.equal(normalizeBinanceSymbol('QQQ'), null);
+    assert.equal(normalizeBinanceSymbol('OKX:HYPE-USDT'), null);
+    assert.equal(
+      normalizeBinanceSymbol('DEX:solana:GRASS:GTJ2S27UL7yZ3TdTwpKjfNcxeEZRkRPHjpj5Fubwb8Mk'),
+      null
+    );
+
+    assert.equal(isStockSymbol('HYPE/USDT'), false);
+    assert.equal(isStockSymbol('SPY'), true);
+    assert.equal(isStockSymbol('QQQ'), true);
+    assert.equal(getAssetType('SPY'), 'stock');
+    assert.equal(getSymbolVenueLabel('SPY'), 'Yahoo');
   });
 });

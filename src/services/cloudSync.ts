@@ -1,4 +1,5 @@
 import {
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
@@ -37,6 +38,7 @@ import {
   MAX_DRAWINGS_PER_SYMBOL,
   migrateLegacyInterval,
   migrateLegacySymbol,
+  normalizeWatchlistSymbol,
   sanitizeCollapsedWatchlistSections,
   sanitizeDisplay,
   sanitizeDrawing,
@@ -113,6 +115,30 @@ function cleanDrawingsForFirestore(drawings: SerializedDrawing[]): SerializedDra
   return cleaned;
 }
 
+const knownUserDocs = new Set<string>();
+const userWorkspaceWriteQueues = new Map<string, Promise<void>>();
+
+/**
+ * Serializes all writes to /users/{uid} per user so overlapping metadata and
+ * watchlist mutations always commit in strict chronological order.
+ */
+function enqueueUserWorkspaceWrite<T>(uid: string, task: () => Promise<T>): Promise<T> {
+  const previous = userWorkspaceWriteQueues.get(uid) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  userWorkspaceWriteQueues.set(uid, tail);
+  return run;
+}
+
+function isFirestoreNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: unknown }).code;
+  return code === 'not-found';
+}
+
 export async function loadCloudWorkspace(uid: string): Promise<CloudWorkspaceLoadResult> {
   const userDocPath = `users/${uid}`;
   const userRef = doc(db, 'users', uid);
@@ -125,11 +151,14 @@ export async function loadCloudWorkspace(uid: string): Promise<CloudWorkspaceLoa
   }
 
   if (!userSnap.exists()) {
+    knownUserDocs.delete(uid);
     return {
       exists: false,
       workspace: createDefaultWorkspace(),
     };
   }
+
+  knownUserDocs.add(uid);
 
   const userData = userSnap.data();
   const drawingsCollectionPath = `users/${uid}/symbolDrawings`;
@@ -192,6 +221,7 @@ export function subscribeToWorkspaceMeta(
       if (snapshot.metadata.hasPendingWrites) return;
       if (!snapshot.exists()) return;
 
+      knownUserDocs.add(uid);
       const data = snapshot.data();
       const defaults = createDefaultWorkspace();
       const watchlist = Array.isArray(data.watchlist)
@@ -268,12 +298,37 @@ export function subscribeToSymbolDrawings(
   );
 }
 
-export async function saveCloudWorkspaceMeta(
+async function upsertUserWorkspaceFields(
   uid: string,
-  workspace: WorkspaceState
+  fields: Record<string, unknown>,
+  workspaceFallback: WorkspaceState
 ): Promise<void> {
   const userDocPath = `users/${uid}`;
   const userRef = doc(db, 'users', uid);
+
+  if (knownUserDocs.has(uid)) {
+    try {
+      await setDoc(userRef, fields, { merge: true });
+      return;
+    } catch (error) {
+      // If the document was externally deleted, fall through to create it with full required fields.
+      try {
+        const checkSnap = await getDoc(userRef);
+        if (!checkSnap.exists()) {
+          knownUserDocs.delete(uid);
+          await setDoc(userRef, buildWorkspaceCreatePayload(uid, workspaceFallback));
+          knownUserDocs.add(uid);
+          return;
+        }
+      } catch {
+        // Report the original write error below
+      }
+      if (isFirestoreNotFoundError(error)) {
+        knownUserDocs.delete(uid);
+      }
+      handleFirestoreError(error, OperationType.UPDATE, userDocPath);
+    }
+  }
 
   let existingSnap;
   try {
@@ -283,18 +338,79 @@ export async function saveCloudWorkspaceMeta(
   }
 
   if (existingSnap.exists()) {
+    knownUserDocs.add(uid);
     try {
-      await updateDoc(userRef, buildWorkspaceUpdatePayload(workspace));
+      await setDoc(userRef, fields, { merge: true });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, userDocPath);
     }
   } else {
     try {
-      await setDoc(userRef, buildWorkspaceCreatePayload(uid, workspace));
+      await setDoc(userRef, buildWorkspaceCreatePayload(uid, workspaceFallback));
+      knownUserDocs.add(uid);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, userDocPath);
     }
   }
+}
+
+export async function saveCloudWorkspaceMeta(
+  uid: string,
+  workspace: WorkspaceState
+): Promise<void> {
+  return enqueueUserWorkspaceWrite(uid, async () => {
+    await upsertUserWorkspaceFields(uid, buildWorkspaceUpdatePayload(workspace), workspace);
+  });
+}
+
+/**
+ * Atomically appends a normalized symbol to the user's Firestore watchlist using
+ * setDoc(..., { merge: true }) + arrayUnion so concurrent device edits or pending
+ * metadata saves cannot drop the newly added ticker.
+ */
+export async function addCloudWatchlistSymbol(
+  uid: string,
+  symbol: string,
+  workspaceFallback: WorkspaceState
+): Promise<void> {
+  const normalized = normalizeWatchlistSymbol(symbol);
+  if (!normalized) {
+    console.error('[cloudSync] Refusing to persist invalid watchlist symbol:', symbol);
+    return;
+  }
+
+  return enqueueUserWorkspaceWrite(uid, async () => {
+    await upsertUserWorkspaceFields(
+      uid,
+      {
+        watchlist: arrayUnion(normalized),
+        updatedAt: serverTimestamp(),
+      },
+      workspaceFallback
+    );
+  });
+}
+
+/**
+ * Immediately persists Watchlist removals, reordering, or flag changes via
+ * serialized setDoc(..., { merge: true }).
+ */
+export async function saveCloudWatchlistUpdate(
+  uid: string,
+  workspace: WorkspaceState
+): Promise<void> {
+  const clean = sanitizeWorkspace(workspace);
+  return enqueueUserWorkspaceWrite(uid, async () => {
+    await upsertUserWorkspaceFields(
+      uid,
+      {
+        watchlist: clean.watchlist,
+        watchlistFlags: clean.watchlistFlags ?? {},
+        updatedAt: serverTimestamp(),
+      },
+      clean
+    );
+  });
 }
 
 export async function saveCloudSymbolDrawings(
@@ -755,34 +871,15 @@ export async function saveCloudPushSubscription(
   subscription: PushSubscriptionRecord | null,
   workspaceFallback: WorkspaceState
 ): Promise<void> {
-  const userDocPath = `users/${uid}`;
-  const userRef = doc(db, 'users', uid);
   const cleanSub = subscription ? parsePushSubscriptionRecord(subscription) : null;
-
-  let existingSnap;
-  try {
-    existingSnap = await getDoc(userRef);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, userDocPath);
-  }
-
-  if (existingSnap.exists()) {
-    try {
-      await updateDoc(userRef, {
+  return enqueueUserWorkspaceWrite(uid, async () => {
+    await upsertUserWorkspaceFields(
+      uid,
+      {
         pushSubscription: cleanSub,
         updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, userDocPath);
-    }
-  } else {
-    try {
-      await setDoc(userRef, {
-        ...buildWorkspaceCreatePayload(uid, workspaceFallback),
-        pushSubscription: cleanSub,
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, userDocPath);
-    }
-  }
+      },
+      workspaceFallback
+    );
+  });
 }

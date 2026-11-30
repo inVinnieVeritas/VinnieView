@@ -9,6 +9,7 @@ import {
   getCurrencySymbol,
   getSymbolChainBadge,
   getSymbolVenueLabel,
+  isFuturesSymbol,
   isStockSymbol,
 } from '../utils/market';
 import { AssetIcon } from './AssetIcon';
@@ -78,7 +79,10 @@ export function SymbolDetailsCard({
       : 50;
 
   const subtitle = isStock
-    ? stockInfo?.name || quote?.name || stockInfo?.exchange || 'Equity'
+    ? stockInfo?.name ||
+      quote?.name ||
+      stockInfo?.exchange ||
+      (isFuturesSymbol(symbol) ? 'Continuous Futures' : 'Equity')
     : chainBadge
       ? `${chainBadge}${pair?.dexId ? ` · ${pair.dexId}` : ' · On-Chain Pool'}`
       : pair?.base && pair?.quote

@@ -13,6 +13,7 @@ import {
   getAssetType,
   getDefaultCurrencyForSymbol,
   getSymbolSourceLabel,
+  isFuturesSymbol,
 } from './market';
 import { migrateLegacySymbol } from './storage';
 
@@ -843,6 +844,9 @@ export function normalizePortfolioMatchKey(symbol: string, assetType?: AssetType
   const trimmed = (symbol || '').trim();
   if (!trimmed) return '';
   const upper = trimmed.toUpperCase();
+  if (isFuturesSymbol(upper)) {
+    return `futures:${upper}`;
+  }
   const resolvedType: AssetType =
     assetType ?? (CRYPTO_PAIR_DELIM_REGEX.test(upper) ? 'crypto' : getAssetType(trimmed));
   const base = extractBaseTicker(trimmed, resolvedType).toUpperCase();
@@ -896,11 +900,14 @@ export function buildWatchlistHoldingsLookup(
 
   for (const h of holdings) {
     if (!Number.isFinite(h.quantity) || h.quantity <= ZERO_QTY_EPSILON) continue;
-    const baseTicker = extractBaseTicker(h.symbol, h.assetType).toUpperCase();
+    const upperSym = h.symbol.toUpperCase();
+    const baseTicker = isFuturesSymbol(upperSym)
+      ? upperSym
+      : extractBaseTicker(h.symbol, h.assetType).toUpperCase();
     const val = computeHoldingValuation(h, quotes[h.symbol], fxRatesToUsd);
     const usdVal = val.marketValueUsd ?? (val.costBasisUsd > 0 ? val.costBasisUsd : null);
 
-    accumulate(byExactSymbol, h.symbol.toUpperCase(), h.quantity, usdVal, baseTicker);
+    accumulate(byExactSymbol, upperSym, h.quantity, usdVal, baseTicker);
     const normKey = normalizePortfolioMatchKey(h.symbol, h.assetType);
     if (normKey) {
       accumulate(byNormalizedKey, normKey, h.quantity, usdVal, baseTicker);
@@ -915,8 +922,34 @@ export function resolveWatchlistHoldingBadge(
   lookup: WatchlistHoldingsLookup,
   livePriceUsd?: number
 ): WatchlistHoldingBadgeInfo | null {
+  const upperSym = symbol.toUpperCase();
+  const exact = lookup.byExactSymbol.get(upperSym);
+  // Continuous futures (e.g. ES1!, CL1!, BTC1!) must ONLY match an exact Portfolio holding for that contract
+  // so they never collide with spot crypto (BTCUSDT) or identically-rooted equities (ES, CL).
+  if (isFuturesSymbol(upperSym)) {
+    if (!exact || exact.quantity <= ZERO_QTY_EPSILON) return null;
+    const formattedQty = formatCompactHoldingQuantity(exact.quantity);
+    if (!formattedQty) return null;
+    const resolvedUsdValue =
+      exact.usdValue !== null
+        ? exact.usdValue
+        : livePriceUsd !== undefined && Number.isFinite(livePriceUsd) && livePriceUsd > 0
+          ? exact.quantity * livePriceUsd
+          : null;
+    const valueText =
+      resolvedUsdValue !== null
+        ? ` (${formatCurrencyAmount(resolvedUsdValue, 'USD', 2)})`
+        : '';
+    return {
+      quantity: exact.quantity,
+      usdValue: resolvedUsdValue,
+      baseTicker: exact.baseTicker,
+      formattedQty,
+      tooltip: `In Portfolio: ${formatQuantity(exact.quantity)} ${exact.baseTicker}${valueText}`,
+    };
+  }
+
   const assetType = getAssetType(symbol);
-  const exact = lookup.byExactSymbol.get(symbol.toUpperCase());
   const normKey = normalizePortfolioMatchKey(symbol, assetType);
   const normalized = normKey ? lookup.byNormalizedKey.get(normKey) : undefined;
 

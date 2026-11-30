@@ -7,6 +7,7 @@ import {
   formatSymbolDisplay,
   formatVolume,
   getCurrencySymbol,
+  isFuturesSymbol,
   shortenAddress,
 } from '../utils/market';
 import { AssetIcon } from './AssetIcon';
@@ -34,6 +35,10 @@ const POPULAR_STOCKS: StockSearchResult[] = [
   { symbol: 'VOO', name: 'Vanguard S&P 500 ETF', exchange: 'NYSE ARCA', quoteType: 'ETF', assetType: 'stock' },
   { symbol: 'BRK-B', name: 'Berkshire Hathaway Inc.', exchange: 'NYSE', quoteType: 'EQUITY', assetType: 'stock' },
   { symbol: 'IWDA.AS', name: 'iShares Core MSCI World UCITS ETF', exchange: 'Amsterdam', quoteType: 'ETF', assetType: 'stock' },
+  { symbol: 'ES1!', name: 'E-Mini S&P 500 Futures', exchange: 'CME', quoteType: 'FUTURE', assetType: 'stock' },
+  { symbol: 'NQ1!', name: 'E-Mini Nasdaq-100 Futures', exchange: 'CME', quoteType: 'FUTURE', assetType: 'stock' },
+  { symbol: 'GC1!', name: 'Gold Futures', exchange: 'COMEX', quoteType: 'FUTURE', assetType: 'stock' },
+  { symbol: 'CL1!', name: 'WTI Crude Oil Futures', exchange: 'NYMEX', quoteType: 'FUTURE', assetType: 'stock' },
 ];
 
 function isContractAddressQuery(q: string): boolean {
@@ -102,6 +107,7 @@ export function SymbolSearchModal({
   }, [isOpen, onClose]);
 
   const queryIsAddress = useMemo(() => isContractAddressQuery(query), [query]);
+  const queryIsFutures = useMemo(() => isFuturesSymbol(query.trim()), [query]);
 
   // Debounced live Yahoo Finance Stocks & ETFs search
   useEffect(() => {
@@ -164,7 +170,11 @@ export function SymbolSearchModal({
   useEffect(() => {
     if (!isOpen) return;
     const trimmed = query.trim();
-    if (trimmed.length < 2 || (activeTab !== 'ALL' && activeTab !== 'DEX')) {
+    if (
+      trimmed.length < 2 ||
+      (activeTab !== 'ALL' && activeTab !== 'DEX') ||
+      (activeTab === 'ALL' && queryIsFutures)
+    ) {
       setDexResults([]);
       setDexLoading(false);
       setDexError(null);
@@ -204,13 +214,13 @@ export function SymbolSearchModal({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [isOpen, query, activeTab, dexNetwork]);
+  }, [isOpen, query, activeTab, dexNetwork, queryIsFutures]);
 
   const watchlistSet = useMemo(() => new Set(watchlist), [watchlist]);
 
   const filteredBinance = useMemo(() => {
     if (activeTab !== 'ALL' && activeTab !== 'BINANCE') return [];
-    if (queryIsAddress) return [];
+    if (queryIsAddress || queryIsFutures) return [];
     const q = query.trim().toUpperCase().replace(/[/-]/g, '');
     return pairs
       .filter((p) => {
@@ -218,11 +228,11 @@ export function SymbolSearchModal({
         return p.symbol.includes(q) || p.base.includes(q) || p.quote.includes(q);
       })
       .slice(0, activeTab === 'ALL' && q ? 40 : 120);
-  }, [pairs, query, activeTab, queryIsAddress]);
+  }, [pairs, query, activeTab, queryIsAddress, queryIsFutures]);
 
   const filteredOkx = useMemo(() => {
     if (activeTab !== 'ALL' && activeTab !== 'OKX') return [];
-    if (queryIsAddress) return [];
+    if (queryIsAddress || queryIsFutures) return [];
     const q = query.trim().toUpperCase().replace(/[/-]/g, '');
     return okxPairs
       .filter((p) => {
@@ -231,20 +241,24 @@ export function SymbolSearchModal({
         return compact.includes(q) || p.base.includes(q) || p.quote.includes(q);
       })
       .slice(0, activeTab === 'ALL' && q ? 40 : 120);
-  }, [okxPairs, query, activeTab, queryIsAddress]);
+  }, [okxPairs, query, activeTab, queryIsAddress, queryIsFutures]);
 
   const showBinanceSection =
     (activeTab === 'BINANCE' || (activeTab === 'ALL' && filteredBinance.length > 0)) &&
-    !queryIsAddress;
+    !queryIsAddress &&
+    !queryIsFutures;
   const showOkxSection =
     (activeTab === 'OKX' ||
       (activeTab === 'ALL' && (query.trim().length > 0 ? filteredOkx.length > 0 : filteredOkx.length > 0))) &&
-    !queryIsAddress;
+    !queryIsAddress &&
+    !queryIsFutures;
   const showStockSection =
     activeTab === 'STOCK' ||
     (activeTab === 'ALL' && query.trim().length >= 1 && !queryIsAddress);
   const showDexSection =
-    (activeTab === 'ALL' || activeTab === 'DEX') && query.trim().length >= 2;
+    (activeTab === 'ALL' || activeTab === 'DEX') &&
+    query.trim().length >= 2 &&
+    !(activeTab === 'ALL' && queryIsFutures);
   const showChainSelector = activeTab === 'DEX' || queryIsAddress;
 
   const totalCount =
@@ -284,7 +298,7 @@ export function SymbolSearchModal({
           <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-2.5 h-4 w-4 text-[#868993]" />
             <label htmlFor="symbol-search-input" className="sr-only">
-              Search crypto pairs, OKX spot, stocks, ETFs, or paste an EVM/Solana contract address
+              Search crypto pairs, OKX spot, stocks, ETFs, futures (ES1!, NQ1!, GC1!), or paste an EVM/Solana contract address
             </label>
             <input
               id="symbol-search-input"
@@ -292,7 +306,7 @@ export function SymbolSearchModal({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search ticker (BTC, LIT, AAPL) or paste EVM (0x...) / Solana contract address..."
+              placeholder="Search ticker (BTC, LIT, AAPL, ES1!) or paste EVM (0x...) / Solana contract address..."
               className="w-full rounded border border-[#2a2e39] bg-[#0b0e11] py-2 pl-9 pr-3 text-sm text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
             />
           </div>
@@ -309,7 +323,7 @@ export function SymbolSearchModal({
                   { id: 'BINANCE', label: 'Binance' },
                   { id: 'OKX', label: 'OKX' },
                   { id: 'DEX', label: 'On-Chain DEX' },
-                  { id: 'STOCK', label: 'Stocks & ETFs' },
+                  { id: 'STOCK', label: 'Stocks & Futures' },
                 ] as const
               ).map((tab) => (
                 <button
@@ -562,12 +576,14 @@ export function SymbolSearchModal({
                 </div>
               )}
 
-              {/* Stocks & ETFs Matches (Yahoo Finance) */}
+              {/* Stocks, ETFs & Futures Matches (Yahoo Finance) */}
               {showStockSection && (
                 <div data-testid="stock-search-results">
                   <div className="flex items-center justify-between border-y border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
                     <span>
-                      {query.trim().length === 0 ? 'Popular Stocks & ETFs' : 'Stocks & ETFs'}
+                      {query.trim().length === 0
+                        ? 'Popular Stocks, ETFs & Futures'
+                        : 'Stocks, ETFs & Futures'}
                     </span>
                     {stockLoading && <Loader2 className="h-3 w-3 animate-spin text-[#5b8cff]" />}
                   </div>
@@ -576,12 +592,12 @@ export function SymbolSearchModal({
                     <div className="px-4 py-3 text-center text-xs text-[#f23645]">{stockError}</div>
                   ) : stockLoading && stockResults.length === 0 ? (
                     <div className="px-4 py-3 text-center text-xs text-[#868993]">
-                      Searching stocks &amp; ETFs...
+                      Searching stocks, ETFs &amp; futures...
                     </div>
                   ) : stockResults.length === 0 ? (
                     activeTab === 'STOCK' ? (
                       <div className="p-6 text-center text-xs text-[#868993]">
-                        No matching stocks or ETFs found for &ldquo;{query.trim()}&rdquo;.
+                        No matching stocks, ETFs, or futures found for &ldquo;{query.trim()}&rdquo;.
                       </div>
                     ) : null
                   ) : (
@@ -591,6 +607,8 @@ export function SymbolSearchModal({
                         const inWatchlist = watchlistSet.has(item.symbol);
                         const isSelected = item.symbol === activeSymbol;
                         const isUp = (quote?.changePct ?? 0) >= 0;
+                        const isFuture =
+                          item.quoteType === 'FUTURE' || isFuturesSymbol(item.symbol);
 
                         return (
                           <li
@@ -611,13 +629,26 @@ export function SymbolSearchModal({
                               <div className="flex min-w-0 items-center gap-2.5">
                                 <AssetIcon symbol={item.symbol} assetType="stock" size={22} />
                                 <div className="min-w-0">
-                                  <div className="flex items-center gap-2">
+                                  <div className="flex items-center gap-1.5">
                                     <span className="font-mono text-xs font-semibold text-white">
                                       {item.symbol}
                                     </span>
-                                    <span className="text-[11px] font-medium text-[#5b8cff]">
-                                      {item.quoteType === 'ETF' ? 'ETF' : 'Stock'}
+                                    <span
+                                      className={`font-mono text-[10px] font-semibold uppercase ${
+                                        isFuture ? 'text-[#f59e0b]' : 'text-[#5b8cff]'
+                                      }`}
+                                    >
+                                      {isFuture
+                                        ? 'FUTURES'
+                                        : item.quoteType === 'ETF'
+                                          ? 'ETF'
+                                          : 'Stock'}
                                     </span>
+                                    {isFuture && (
+                                      <span className="font-mono text-[10px] text-[#787b86]">
+                                        · YAHOO
+                                      </span>
+                                    )}
                                     {item.exchange && (
                                       <span className="truncate text-[11px] text-[#787b86]">
                                         · {item.exchange}
