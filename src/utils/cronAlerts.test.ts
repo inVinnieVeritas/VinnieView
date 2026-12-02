@@ -15,6 +15,8 @@ import {
 test('resolveServerAlertSource routes all 4 market feeds including continuous futures and slash pairs', () => {
   assert.equal(resolveServerAlertSource('BTCUSDT'), 'binance');
   assert.equal(resolveServerAlertSource('HYPE/USDT'), 'binance');
+  assert.equal(resolveServerAlertSource('KRAKEN:XMR-USD'), 'kraken');
+  assert.equal(resolveServerAlertSource('KUCOIN:XMR-USDT'), 'kucoin');
   assert.equal(resolveServerAlertSource('OKX:SOL-USDT'), 'okx');
   assert.equal(
     resolveServerAlertSource('DEX:solana:BONK:DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'),
@@ -96,6 +98,8 @@ test('evaluateServerAlertTrigger evaluates above, below, and cross conditions wh
 test('Telegram message formatting escapes HTML and renders clean ticker labels including dynamic EMA alerts', () => {
   assert.equal(escapeTelegramHtml('<script>alert("x") & 1</script>'), '&lt;script&gt;alert("x") &amp; 1&lt;/script&gt;');
   assert.equal(formatTelegramSymbolLabel('BTCUSDT'), 'BTC/USDT');
+  assert.equal(formatTelegramSymbolLabel('KRAKEN:XMR-USD'), 'XMR/USD (Kraken)');
+  assert.equal(formatTelegramSymbolLabel('KUCOIN:XMR-USDT'), 'XMR/USDT (KuCoin)');
   assert.equal(formatTelegramSymbolLabel('OKX:ETH-USDT'), 'ETH/USDT (OKX)');
   assert.equal(
     formatTelegramSymbolLabel('DEX:solana:BONK:DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'),

@@ -14,11 +14,16 @@ import {
   getSymbolChainBadge,
   getSymbolSourceLabel,
   getSymbolVenueLabel,
+  intervalToKrakenMinutes,
+  intervalToKucoinType,
   intervalToOkxBar,
   intervalToPeriod,
   isBinanceSymbol,
   isDexSymbol,
+  isExplicitDexOrAddressQuery,
   isFuturesSymbol,
+  isKrakenSymbol,
+  isKucoinSymbol,
   isOkxSymbol,
   isStockSymbol,
   isTradingViewFuturesSymbol,
@@ -28,10 +33,15 @@ import {
   normalizeBinancePairs,
   normalizeBinanceSymbol,
   normalizeGeckoTerminalOhlcv,
+  normalizeKrakenAssetCode,
+  normalizeKrakenOhlc,
+  normalizeKucoinCandles,
   normalizeOkxCandles,
   parseBinanceWsKline,
   parseBinanceWsTicker,
   parseDexSymbol,
+  parseKrakenSymbol,
+  parseKucoinSymbol,
   parseOkxSymbol,
   periodToInterval,
   stepSizeToPrecision,
@@ -458,5 +468,97 @@ describe('Binance market utilities', () => {
     assert.equal(isStockSymbol('QQQ'), true);
     assert.equal(getAssetType('SPY'), 'stock');
     assert.equal(getSymbolVenueLabel('SPY'), 'Yahoo');
+  });
+
+  it('classifies Kraken Spot and KuCoin Spot symbols, normalizes asset codes & candles, and detects explicit DEX/CA queries', () => {
+    // Kraken Spot
+    assert.equal(isKrakenSymbol('KRAKEN:XMR-USD'), true);
+    assert.equal(isKrakenSymbol('KRAKEN:XMR-EUR'), true);
+    assert.equal(isKrakenSymbol('BTCUSDT'), false);
+    assert.equal(isBinanceSymbol('KRAKEN:XMR-USD'), false);
+    assert.equal(isStockSymbol('KRAKEN:XMR-USD'), false);
+    assert.equal(getAssetType('KRAKEN:XMR-USD'), 'crypto');
+    assert.equal(formatSymbolDisplay('KRAKEN:XMR-USD'), 'XMRUSD');
+    assert.equal(getSymbolSourceLabel('KRAKEN:XMR-USD'), 'Kraken Spot');
+    assert.equal(getSymbolVenueLabel('KRAKEN:XMR-USD'), 'Kraken Spot');
+    assert.equal(getDefaultCurrencyForSymbol('KRAKEN:XMR-USD'), 'USD');
+    assert.equal(getDefaultCurrencyForSymbol('KRAKEN:XMR-EUR'), 'EUR');
+
+    const parsedKraken = parseKrakenSymbol('KRAKEN:XMR-USD');
+    assert.ok(parsedKraken);
+    assert.equal(parsedKraken.pairId, 'XMR-USD');
+    assert.equal(parsedKraken.base, 'XMR');
+    assert.equal(parsedKraken.quote, 'USD');
+
+    assert.equal(normalizeKrakenAssetCode('XXMR'), 'XMR');
+    assert.equal(normalizeKrakenAssetCode('XXBT'), 'BTC');
+    assert.equal(normalizeKrakenAssetCode('XBT'), 'BTC');
+    assert.equal(normalizeKrakenAssetCode('XDG'), 'DOGE');
+    assert.equal(normalizeKrakenAssetCode('ZUSD'), 'USD');
+    assert.equal(normalizeKrakenAssetCode('ZEUR'), 'EUR');
+
+    assert.equal(intervalToKrakenMinutes('1m'), 1);
+    assert.equal(intervalToKrakenMinutes('1h'), 60);
+    assert.equal(intervalToKrakenMinutes('4h'), 240);
+    assert.equal(intervalToKrakenMinutes('1d'), 1440);
+    assert.equal(intervalToKrakenMinutes('1w'), 10080);
+
+    const krakenBars = normalizeKrakenOhlc([
+      [1700003600, '165.0', '168.5', '164.0', '167.2', '166.1', '120.5', 45],
+      [1700000000, '160.0', '166.0', '159.5', '165.0', '163.0', '95.0', 30],
+    ]);
+    assert.equal(krakenBars.length, 2);
+    assert.equal(krakenBars[0].timestamp, 1700000000000);
+    assert.equal(krakenBars[1].timestamp, 1700003600000);
+    assert.equal(krakenBars[1].close, 167.2);
+    assert.equal(krakenBars[1].volume, 120.5);
+
+    // KuCoin Spot
+    assert.equal(isKucoinSymbol('KUCOIN:XMR-USDT'), true);
+    assert.equal(isKucoinSymbol('KUCOIN:XMR-EUR'), true);
+    assert.equal(isKucoinSymbol('BTCUSDT'), false);
+    assert.equal(isBinanceSymbol('KUCOIN:XMR-USDT'), false);
+    assert.equal(isStockSymbol('KUCOIN:XMR-USDT'), false);
+    assert.equal(getAssetType('KUCOIN:XMR-USDT'), 'crypto');
+    assert.equal(formatSymbolDisplay('KUCOIN:XMR-USDT'), 'XMRUSDT');
+    assert.equal(getSymbolSourceLabel('KUCOIN:XMR-USDT'), 'KuCoin Spot');
+    assert.equal(getSymbolVenueLabel('KUCOIN:XMR-USDT'), 'KuCoin Spot');
+    assert.equal(getDefaultCurrencyForSymbol('KUCOIN:XMR-USDT'), 'USD');
+    assert.equal(getDefaultCurrencyForSymbol('KUCOIN:XMR-EUR'), 'EUR');
+
+    const parsedKucoin = parseKucoinSymbol('KUCOIN:XMR-USDT');
+    assert.ok(parsedKucoin);
+    assert.equal(parsedKucoin.instId, 'XMR-USDT');
+    assert.equal(parsedKucoin.base, 'XMR');
+    assert.equal(parsedKucoin.quote, 'USDT');
+
+    assert.equal(intervalToKucoinType('1m'), '1min');
+    assert.equal(intervalToKucoinType('1h'), '1hour');
+    assert.equal(intervalToKucoinType('4h'), '4hour');
+    assert.equal(intervalToKucoinType('1d'), '1day');
+    assert.equal(intervalToKucoinType('1w'), '1week');
+    assert.equal(intervalToKucoinType('1M'), '1month');
+
+    // KuCoin row order is [timeSec, open, close, high, low, volume, turnover], newest first
+    const kucoinBars = normalizeKucoinCandles([
+      ['1700003600', '165.0', '167.2', '168.5', '164.0', '120.5', '20000'],
+      ['1700000000', '160.0', '165.0', '166.0', '159.5', '95.0', '15500'],
+    ]);
+    assert.equal(kucoinBars.length, 2);
+    assert.equal(kucoinBars[0].timestamp, 1700000000000);
+    assert.equal(kucoinBars[1].timestamp, 1700003600000);
+    assert.equal(kucoinBars[1].open, 165.0);
+    assert.equal(kucoinBars[1].high, 168.5);
+    assert.equal(kucoinBars[1].low, 164.0);
+    assert.equal(kucoinBars[1].close, 167.2);
+    assert.equal(kucoinBars[1].volume, 120.5);
+
+    // Explicit DEX / contract-address query detection
+    assert.equal(isExplicitDexOrAddressQuery('XMR'), false);
+    assert.equal(isExplicitDexOrAddressQuery('BTC'), false);
+    assert.equal(isExplicitDexOrAddressQuery('0x232cebd95a33941247d97268e5059268432b4ee2'), true);
+    assert.equal(isExplicitDexOrAddressQuery('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'), true);
+    assert.equal(isExplicitDexOrAddressQuery('dex:pepe'), true);
+    assert.equal(isExplicitDexOrAddressQuery('ca:0x1234'), true);
   });
 });

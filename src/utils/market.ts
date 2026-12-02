@@ -294,6 +294,8 @@ export interface ParsedDexSymbol {
 }
 
 export const BINANCE_SYMBOL_REGEX = /^[A-Z0-9]{1,16}(USDT|USDC|EUR)$/;
+export const KRAKEN_SYMBOL_REGEX = /^KRAKEN:([A-Z0-9]{1,20})-(USD|USDT|USDC|EUR)$/;
+export const KUCOIN_SYMBOL_REGEX = /^KUCOIN:([A-Z0-9]{1,20})-(USDT|USDC|EUR)$/;
 export const OKX_SYMBOL_REGEX = /^OKX:([A-Z0-9]{1,20})-(USDT|USDC|EUR)$/;
 export const STOCK_SYMBOL_REGEX = /^[A-Z0-9^][A-Z0-9.\-^]{0,19}$/;
 export const TRADINGVIEW_FUTURES_REGEX = /^([A-Z0-9]{1,10})1!$/;
@@ -345,6 +347,20 @@ export const KNOWN_FUTURES_CONTRACTS: Record<string, FuturesContractInfo> = {
 
 export interface ParsedOkxSymbol {
   instId: string;
+  base: string;
+  quote: QuoteAsset;
+}
+
+export interface ParsedKrakenSymbol {
+  pairId: string;
+  compact: string;
+  base: string;
+  quote: 'USD' | QuoteAsset;
+}
+
+export interface ParsedKucoinSymbol {
+  instId: string;
+  compact: string;
   base: string;
   quote: QuoteAsset;
 }
@@ -547,6 +563,40 @@ export function isDexSymbol(symbol: string): boolean {
   return DEX_SYMBOL_REGEX.test(symbol);
 }
 
+export function isKrakenSymbol(symbol: string): boolean {
+  return KRAKEN_SYMBOL_REGEX.test(symbol);
+}
+
+export function parseKrakenSymbol(symbol: string): ParsedKrakenSymbol | null {
+  const match = KRAKEN_SYMBOL_REGEX.exec(symbol);
+  if (!match) return null;
+  const base = match[1];
+  const quote = match[2] as 'USD' | QuoteAsset;
+  return {
+    pairId: `${base}-${quote}`,
+    compact: `${base}${quote}`,
+    base,
+    quote,
+  };
+}
+
+export function isKucoinSymbol(symbol: string): boolean {
+  return KUCOIN_SYMBOL_REGEX.test(symbol);
+}
+
+export function parseKucoinSymbol(symbol: string): ParsedKucoinSymbol | null {
+  const match = KUCOIN_SYMBOL_REGEX.exec(symbol);
+  if (!match) return null;
+  const base = match[1];
+  const quote = match[2] as QuoteAsset;
+  return {
+    instId: `${base}-${quote}`,
+    compact: `${base}${quote}`,
+    base,
+    quote,
+  };
+}
+
 export function isOkxSymbol(symbol: string): boolean {
   return OKX_SYMBOL_REGEX.test(symbol);
 }
@@ -563,16 +613,72 @@ export function parseOkxSymbol(symbol: string): ParsedOkxSymbol | null {
   };
 }
 
+const KRAKEN_ASSET_ALIASES: Record<string, string> = {
+  XBT: 'BTC',
+  XXBT: 'BTC',
+  XDG: 'DOGE',
+  XXDG: 'DOGE',
+  XETH: 'ETH',
+  XXMR: 'XMR',
+  XLTC: 'LTC',
+  XXRP: 'XRP',
+  XETC: 'ETC',
+  XXLM: 'XLM',
+  XZEC: 'ZEC',
+  XMLN: 'MLN',
+  XREP: 'REP',
+  ZUSD: 'USD',
+  ZEUR: 'EUR',
+  ZGBP: 'GBP',
+  ZJPY: 'JPY',
+  ZCAD: 'CAD',
+  ZAUD: 'AUD',
+};
+
+/**
+ * Normalizes Kraken legacy asset codes (e.g. `XXBT` -> `BTC`, `XXMR` -> `XMR`,
+ * `ZUSD` -> `USD`, `XDG` -> `DOGE`) into standard ticker symbols.
+ */
+export function normalizeKrakenAssetCode(raw: string): string {
+  const upper = (raw || '').trim().toUpperCase();
+  if (!upper) return '';
+  if (KRAKEN_ASSET_ALIASES[upper]) return KRAKEN_ASSET_ALIASES[upper];
+  if (upper.length === 4 && (upper.startsWith('X') || upper.startsWith('Z'))) {
+    const stripped = upper.slice(1);
+    return KRAKEN_ASSET_ALIASES[stripped] ?? stripped;
+  }
+  return upper;
+}
+
+/**
+ * Returns true when a user explicitly searches for a blockchain contract address
+ * (EVM 0x... or Solana Base58 mint/pool) or explicitly targets a DEX pair (`DEX:` / `ca:`).
+ */
+export function isExplicitDexOrAddressQuery(query: string): boolean {
+  const trimmed = (query || '').trim();
+  if (!trimmed) return false;
+  if (/^0x[a-fA-F0-9]{40}$/.test(trimmed)) return true;
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) return true;
+  if (/^(dex|ca):/i.test(trimmed)) return true;
+  return false;
+}
+
 /**
  * Normalizes Binance spot pairs, including slash-formatted pairs like
  * `HYPE/USDT` -> `HYPEUSDT`, `BTC/EUR` -> `BTCEUR`, `ETH/USDC` -> `ETHUSDC`,
  * `HYPE/USD` -> `HYPEUSDT`, and `XBT/USD` -> `BTCUSDT`.
- * Returns null for non-Binance symbols (DEX, OKX, stocks, ETFs, futures).
+ * Returns null for non-Binance symbols (DEX, Kraken, KuCoin, OKX, stocks, ETFs, futures).
  */
 export function normalizeBinanceSymbol(symbol: string): string | null {
   if (typeof symbol !== 'string') return null;
   const trimmed = symbol.trim();
-  if (!trimmed || trimmed.startsWith('DEX:') || trimmed.startsWith('OKX:')) {
+  if (
+    !trimmed ||
+    trimmed.startsWith('DEX:') ||
+    trimmed.startsWith('KRAKEN:') ||
+    trimmed.startsWith('KUCOIN:') ||
+    trimmed.startsWith('OKX:')
+  ) {
     return null;
   }
   const upper = trimmed.toUpperCase();
@@ -588,11 +694,25 @@ export function normalizeBinanceSymbol(symbol: string): string | null {
 }
 
 export function isBinanceSymbol(symbol: string): boolean {
-  return !symbol.startsWith('DEX:') && !symbol.startsWith('OKX:') && BINANCE_SYMBOL_REGEX.test(symbol);
+  return (
+    !symbol.startsWith('DEX:') &&
+    !symbol.startsWith('KRAKEN:') &&
+    !symbol.startsWith('KUCOIN:') &&
+    !symbol.startsWith('OKX:') &&
+    BINANCE_SYMBOL_REGEX.test(symbol)
+  );
 }
 
 export function isStockSymbol(symbol: string): boolean {
-  if (!symbol || symbol.startsWith('DEX:') || symbol.startsWith('OKX:')) return false;
+  if (
+    !symbol ||
+    symbol.startsWith('DEX:') ||
+    symbol.startsWith('KRAKEN:') ||
+    symbol.startsWith('KUCOIN:') ||
+    symbol.startsWith('OKX:')
+  ) {
+    return false;
+  }
   if (BINANCE_SYMBOL_REGEX.test(symbol) || normalizeBinanceSymbol(symbol) !== null) return false;
   return STOCK_SYMBOL_REGEX.test(symbol) || isFuturesSymbol(symbol);
 }
@@ -603,7 +723,9 @@ export function getAssetType(symbol: string): AssetType {
 
 export function getSymbolSourceLabel(
   symbol: string
-): 'Binance' | 'OKX' | 'DEX' | 'Stock' | 'Futures' {
+): 'Binance' | 'Kraken Spot' | 'KuCoin Spot' | 'OKX' | 'DEX' | 'Stock' | 'Futures' {
+  if (isKrakenSymbol(symbol)) return 'Kraken Spot';
+  if (isKucoinSymbol(symbol)) return 'KuCoin Spot';
   if (isOkxSymbol(symbol)) return 'OKX';
   if (isDexSymbol(symbol)) return 'DEX';
   if (isFuturesSymbol(symbol)) return 'Futures';
@@ -611,7 +733,11 @@ export function getSymbolSourceLabel(
   return 'Binance';
 }
 
-export function getSymbolVenueLabel(symbol: string): 'Binance' | 'OKX' | 'DEX' | 'Yahoo' {
+export function getSymbolVenueLabel(
+  symbol: string
+): 'Binance' | 'Kraken Spot' | 'KuCoin Spot' | 'OKX' | 'DEX' | 'Yahoo' {
+  if (isKrakenSymbol(symbol)) return 'Kraken Spot';
+  if (isKucoinSymbol(symbol)) return 'KuCoin Spot';
   if (isOkxSymbol(symbol)) return 'OKX';
   if (isDexSymbol(symbol)) return 'DEX';
   if (isStockSymbol(symbol)) return 'Yahoo';
@@ -626,6 +752,12 @@ export function extractBaseTicker(symbol: string, assetType?: AssetType): string
 
   const dex = parseDexSymbol(trimmed);
   if (dex) return dex.ticker.toUpperCase();
+
+  const kraken = parseKrakenSymbol(trimmed);
+  if (kraken) return kraken.base.toUpperCase();
+
+  const kucoin = parseKucoinSymbol(trimmed);
+  if (kucoin) return kucoin.base.toUpperCase();
 
   const okx = parseOkxSymbol(trimmed);
   if (okx) return okx.base.toUpperCase();
@@ -723,11 +855,157 @@ export function normalizeOkxCandles(rows: unknown[]): OhlcBar[] {
   return deduped;
 }
 
+export function intervalToKrakenMinutes(interval: TimeframeInterval): number {
+  switch (interval) {
+    case '1m':
+      return 1;
+    case '5m':
+      return 5;
+    case '15m':
+      return 15;
+    case '1h':
+      return 60;
+    case '4h':
+      return 240;
+    case '1d':
+      return 1440;
+    case '1w':
+      return 10080;
+    case '1M':
+      return 10080; // Kraken max native interval is 15d (21600); fetch weekly/daily and aggregate to UTC months
+    default:
+      return 60;
+  }
+}
+
+export function intervalToKucoinType(interval: TimeframeInterval): string {
+  switch (interval) {
+    case '1m':
+      return '1min';
+    case '5m':
+      return '5min';
+    case '15m':
+      return '15min';
+    case '1h':
+      return '1hour';
+    case '4h':
+      return '4hour';
+    case '1d':
+      return '1day';
+    case '1w':
+      return '1week';
+    case '1M':
+      return '1month';
+    default:
+      return '1hour';
+  }
+}
+
+/**
+ * Normalizes Kraken `/0/public/OHLC` rows:
+ * `[timeSec, open, high, low, close, vwap, volume, count]`
+ */
+export function normalizeKrakenOhlc(rows: unknown[]): OhlcBar[] {
+  const bars: OhlcBar[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 7) continue;
+    const tsSec = Number(row[0]);
+    const open = Number(row[1]);
+    const high = Number(row[2]);
+    const low = Number(row[3]);
+    const close = Number(row[4]);
+    const volume = Number(row[6]);
+
+    if (
+      !Number.isFinite(tsSec) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      continue;
+    }
+
+    bars.push({
+      timestamp: Math.trunc(tsSec) * 1000,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    });
+  }
+
+  bars.sort((a, b) => a.timestamp - b.timestamp);
+  const deduped: OhlcBar[] = [];
+  for (const bar of bars) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
+/**
+ * Normalizes KuCoin `/api/v1/market/candles` rows (returned newest-first):
+ * `[timeSec, open, close, high, low, volume, turnover]`
+ */
+export function normalizeKucoinCandles(rows: unknown[]): OhlcBar[] {
+  const bars: OhlcBar[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const tsSec = Number(row[0]);
+    const open = Number(row[1]);
+    const close = Number(row[2]);
+    const high = Number(row[3]);
+    const low = Number(row[4]);
+    const volume = Number(row[5]);
+
+    if (
+      !Number.isFinite(tsSec) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      continue;
+    }
+
+    bars.push({
+      timestamp: Math.trunc(tsSec) * 1000,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    });
+  }
+
+  bars.sort((a, b) => a.timestamp - b.timestamp);
+  const deduped: OhlcBar[] = [];
+  for (const bar of bars) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
 export function getDefaultCurrencyForSymbol(symbol: string, quoteCurrency?: string): string {
   if (quoteCurrency && /^[A-Z]{3,6}$/.test(quoteCurrency.trim().toUpperCase())) {
     return quoteCurrency.trim().toUpperCase();
   }
   if (isDexSymbol(symbol)) return 'USD';
+  const kraken = parseKrakenSymbol(symbol);
+  if (kraken) return kraken.quote === 'EUR' ? 'EUR' : 'USD';
+  const kucoin = parseKucoinSymbol(symbol);
+  if (kucoin) return kucoin.quote === 'EUR' ? 'EUR' : 'USD';
   const okx = parseOkxSymbol(symbol);
   if (okx) return okx.quote === 'EUR' ? 'EUR' : 'USD';
   if (symbol.endsWith('EUR')) return 'EUR';
@@ -758,6 +1036,10 @@ export function parseDexSymbol(symbol: string): ParsedDexSymbol | null {
 export function formatSymbolDisplay(symbol: string): string {
   const dex = parseDexSymbol(symbol);
   if (dex) return `${dex.ticker}/USD`;
+  const kraken = parseKrakenSymbol(symbol);
+  if (kraken) return kraken.compact;
+  const kucoin = parseKucoinSymbol(symbol);
+  if (kucoin) return kucoin.compact;
   const okx = parseOkxSymbol(symbol);
   if (okx) return okx.instId;
   return symbol;

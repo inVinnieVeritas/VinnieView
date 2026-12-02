@@ -37,12 +37,14 @@ test('firestore.rules enforces strict owner isolation while allowing flexible wo
   assert.match(rulesContent, /allow list:\s*if false;/);
   assert.match(rulesContent, /resource\.data\.ownerId\s*==\s*request\.auth\.uid/);
   assert.match(rulesContent, /\(USDT\|USDC\|EUR\)/);
+  assert.match(rulesContent, /\^KRAKEN:\[A-Z0-9\]\{1,20\}-\(USD\|USDT\|USDC\|EUR\)\$/);
+  assert.match(rulesContent, /\^KUCOIN:\[A-Z0-9\]\{1,20\}-\(USDT\|USDC\|EUR\)\$/);
   assert.match(rulesContent, /\^OKX:\[A-Z0-9\]\{1,20\}-\(USDT\|USDC\|EUR\)\$/);
   assert.match(rulesContent, /DEX:\(solana\|eth\|base/);
   assert.match(rulesContent, /\^\[A-Z0-9\]\{1,10\}1!\$/);
   assert.match(rulesContent, /\^\[A-Z0-9\]\{1,10\}=F\$/);
   assert.match(rulesContent, /docId\s*==\s*'holdings'/);
-  assert.match(rulesContent, /\['binance', 'okx', 'dex', 'yahoo'\]/);
+  assert.match(rulesContent, /\['binance', 'kraken', 'kucoin', 'okx', 'dex', 'yahoo'\]/);
   assert.match(
     rulesContent,
     /\['above', 'below', 'cross', 'crosses_above', 'crosses_below', 'within_pct'\]/

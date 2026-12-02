@@ -23,6 +23,8 @@ import {
   getCurrencySymbol,
   getSymbolChainBadge,
   isFuturesSymbol,
+  isKrakenSymbol,
+  isKucoinSymbol,
   isOkxSymbol,
   isStockSymbol,
   TIMEFRAMES,
@@ -97,6 +99,8 @@ export function TopBar({
   const isUp = (liveQuote?.changePct ?? 0) >= 0;
   const displaySymbol = formatSymbolDisplay(activeSymbol);
   const chainBadge = getSymbolChainBadge(activeSymbol);
+  const isKraken = isKrakenSymbol(activeSymbol);
+  const isKucoin = isKucoinSymbol(activeSymbol);
   const isOkx = isOkxSymbol(activeSymbol);
   const isStock = isStockSymbol(activeSymbol);
   const stockCurrencyPrefix = isStock ? getCurrencySymbol(liveQuote?.currency) : '';
@@ -142,6 +146,16 @@ export function TopBar({
           {chainBadge && (
             <span className="shrink-0 font-mono text-[10px] font-medium text-[#5b8cff]">
               {chainBadge}
+            </span>
+          )}
+          {isKraken && (
+            <span className="shrink-0 font-mono text-[10px] font-medium text-[#a78bfa]">
+              KRAKEN
+            </span>
+          )}
+          {isKucoin && (
+            <span className="shrink-0 font-mono text-[10px] font-medium text-[#10b981]">
+              KUCOIN
             </span>
           )}
           {isOkx && (

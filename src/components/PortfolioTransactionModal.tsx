@@ -45,6 +45,8 @@ interface PortfolioTransactionModalProps {
   holdings: PortfolioHolding[];
   quotes: Record<string, TickerQuote>;
   pairs: MarketPair[];
+  krakenPairs: MarketPair[];
+  kucoinPairs: MarketPair[];
   okxPairs: MarketPair[];
   dexPairs: Record<string, MarketPair>;
   onClose: () => void;
@@ -92,6 +94,8 @@ export function PortfolioTransactionModal({
   holdings,
   quotes,
   pairs,
+  krakenPairs,
+  kucoinPairs,
   okxPairs,
   dexPairs,
   onClose,
@@ -100,7 +104,9 @@ export function PortfolioTransactionModal({
   onUpdateHolding,
 }: PortfolioTransactionModalProps) {
   const [assetSearch, setAssetSearch] = useState('');
-  const [assetTab, setAssetTab] = useState<'crypto' | 'okx' | 'dex' | 'stock'>('crypto');
+  const [assetTab, setAssetTab] = useState<'crypto' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'stock'>(
+    'crypto'
+  );
   const [pickedAsset, setPickedAsset] = useState<PickedAsset | null>(null);
   const [stockResults, setStockResults] = useState<StockSearchResult[]>([]);
   const [dexResults, setDexResults] = useState<MarketPair[]>([]);
@@ -191,7 +197,12 @@ export function PortfolioTransactionModal({
   useEffect(() => {
     if (modal.kind !== 'addTransaction' || pickedAsset) return;
     const trimmed = assetSearch.trim();
-    if (assetTab === 'crypto' || assetTab === 'okx') {
+    if (
+      assetTab === 'crypto' ||
+      assetTab === 'kraken' ||
+      assetTab === 'kucoin' ||
+      assetTab === 'okx'
+    ) {
       setStockResults([]);
       setDexResults([]);
       setSearchingRemote(false);
@@ -247,6 +258,38 @@ export function PortfolioTransactionModal({
     const q = assetSearch.trim().toUpperCase().replace(/[/-]/g, '');
     return pairs.filter((p) => !q || p.symbol.includes(q) || p.base.includes(q)).slice(0, 12);
   }, [pairs, assetSearch, assetTab]);
+
+  const filteredKrakenPairs = useMemo(() => {
+    if (assetTab !== 'kraken') return [];
+    const q = assetSearch
+      .trim()
+      .toUpperCase()
+      .replace(/^KRAKEN:/, '')
+      .replace(/[/-]/g, '');
+    return krakenPairs
+      .filter((p) => {
+        if (!q) return true;
+        const compact = `${p.base}${p.quote}`;
+        return compact.includes(q) || p.base.includes(q);
+      })
+      .slice(0, 12);
+  }, [krakenPairs, assetSearch, assetTab]);
+
+  const filteredKucoinPairs = useMemo(() => {
+    if (assetTab !== 'kucoin') return [];
+    const q = assetSearch
+      .trim()
+      .toUpperCase()
+      .replace(/^KUCOIN:/, '')
+      .replace(/[/-]/g, '');
+    return kucoinPairs
+      .filter((p) => {
+        if (!q) return true;
+        const compact = (p.instId ?? `${p.base}-${p.quote}`).replace('-', '');
+        return compact.includes(q) || p.base.includes(q);
+      })
+      .slice(0, 12);
+  }, [kucoinPairs, assetSearch, assetTab]);
 
   const filteredOkxPairs = useMemo(() => {
     if (assetTab !== 'okx') return [];
@@ -463,10 +506,12 @@ export function PortfolioTransactionModal({
                 </div>
               ) : (
                 <div className="mt-1.5 space-y-2">
-                  <div className="flex items-center gap-1 rounded border border-[#2a2e39] bg-[#0b0e11] p-0.5">
+                  <div className="flex items-center gap-0.5 overflow-x-auto rounded border border-[#2a2e39] bg-[#0b0e11] p-0.5 no-scrollbar">
                     {(
                       [
                         { id: 'crypto', label: 'Binance' },
+                        { id: 'kraken', label: 'Kraken' },
+                        { id: 'kucoin', label: 'KuCoin' },
                         { id: 'okx', label: 'OKX' },
                         { id: 'dex', label: 'DEX' },
                         { id: 'stock', label: 'Stocks' },
@@ -476,7 +521,7 @@ export function PortfolioTransactionModal({
                         key={t.id}
                         type="button"
                         onClick={() => setAssetTab(t.id)}
-                        className={`flex-1 rounded py-1 text-[11px] font-medium transition-colors ${
+                        className={`flex-1 rounded px-1.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
                           assetTab === t.id
                             ? 'bg-[#2962ff]/20 text-[#5b8cff]'
                             : 'text-[#868993] hover:text-white'
@@ -499,9 +544,13 @@ export function PortfolioTransactionModal({
                           ? 'Search stock or ETF (AAPL, NVDA, IWDA.AS)...'
                           : assetTab === 'dex'
                             ? 'Paste EVM (0x...) / Solana CA or search DEX token...'
-                            : assetTab === 'okx'
-                              ? 'Search OKX spot pair (LIT, HYPE, BTC)...'
-                              : 'Search Binance pair (BTC, ETH, SOL)...'
+                            : assetTab === 'kraken'
+                              ? 'Search Kraken spot pair (XMR, BTC, ETH)...'
+                              : assetTab === 'kucoin'
+                                ? 'Search KuCoin spot pair (XMR, KCS, BTC)...'
+                                : assetTab === 'okx'
+                                  ? 'Search OKX spot pair (LIT, HYPE, BTC)...'
+                                  : 'Search Binance pair (BTC, ETH, SOL)...'
                       }
                       className="w-full rounded border border-[#2a2e39] bg-[#0b0e11] py-1.5 pl-8 pr-3 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
                     />
@@ -545,6 +594,88 @@ export function PortfolioTransactionModal({
                           </button>
                         );
                       })}
+
+                    {assetTab === 'kraken' &&
+                      (filteredKrakenPairs.length === 0 ? (
+                        <div className="px-3 py-2 text-xs text-[#787b86]">
+                          No matching Kraken spot pairs found.
+                        </div>
+                      ) : (
+                        filteredKrakenPairs.map((pair) => {
+                          const price = quotes[pair.symbol]?.price ?? pair.priceUsd;
+                          return (
+                            <button
+                              key={pair.symbol}
+                              type="button"
+                              onClick={() =>
+                                handleSelectAsset({
+                                  symbol: pair.symbol,
+                                  assetType: 'crypto',
+                                  currency: getDefaultCurrencyForSymbol(pair.symbol),
+                                  label: formatSymbolDisplay(pair.symbol),
+                                  pairMeta: pair,
+                                })
+                              }
+                              className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-[#1e222d]"
+                            >
+                              <div className="flex items-center gap-2">
+                                <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
+                                <span className="font-mono font-semibold text-white">
+                                  {formatSymbolDisplay(pair.symbol)}
+                                </span>
+                                <span className="text-[10px] text-[#a78bfa]">Kraken Spot</span>
+                              </div>
+                              {price !== undefined && (
+                                <span className="font-mono text-[11px] text-[#d1d4dc] tabular-nums">
+                                  {pair.quote === 'EUR' ? '€' : '$'}
+                                  {formatPrice(price, pair.pricePrecision)}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      ))}
+
+                    {assetTab === 'kucoin' &&
+                      (filteredKucoinPairs.length === 0 ? (
+                        <div className="px-3 py-2 text-xs text-[#787b86]">
+                          No matching KuCoin spot pairs found.
+                        </div>
+                      ) : (
+                        filteredKucoinPairs.map((pair) => {
+                          const price = quotes[pair.symbol]?.price ?? pair.priceUsd;
+                          return (
+                            <button
+                              key={pair.symbol}
+                              type="button"
+                              onClick={() =>
+                                handleSelectAsset({
+                                  symbol: pair.symbol,
+                                  assetType: 'crypto',
+                                  currency: getDefaultCurrencyForSymbol(pair.symbol),
+                                  label: formatSymbolDisplay(pair.symbol),
+                                  pairMeta: pair,
+                                })
+                              }
+                              className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-[#1e222d]"
+                            >
+                              <div className="flex items-center gap-2">
+                                <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
+                                <span className="font-mono font-semibold text-white">
+                                  {formatSymbolDisplay(pair.symbol)}
+                                </span>
+                                <span className="text-[10px] text-[#10b981]">KuCoin Spot</span>
+                              </div>
+                              {price !== undefined && (
+                                <span className="font-mono text-[11px] text-[#d1d4dc] tabular-nums">
+                                  {pair.quote === 'EUR' ? '€' : '$'}
+                                  {formatPrice(price, pair.pricePrecision)}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      ))}
 
                     {assetTab === 'okx' &&
                       (filteredOkxPairs.length === 0 ? (

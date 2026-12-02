@@ -29,7 +29,10 @@ import {
   getCurrencySymbol,
   getSymbolChainBadge,
   getSymbolSourceLabel,
+  isExplicitDexOrAddressQuery,
   isFuturesSymbol,
+  isKrakenSymbol,
+  isKucoinSymbol,
   isOkxSymbol,
   isStockSymbol,
   mergeStockAndFuturesResults,
@@ -78,6 +81,8 @@ interface WatchlistSidebarProps {
   activePricePrecision: number;
   activeBarsSummary?: ActiveBarsSummary | null;
   pairs: MarketPair[];
+  krakenPairs: MarketPair[];
+  kucoinPairs: MarketPair[];
   okxPairs: MarketPair[];
   dexPairs: Record<string, MarketPair>;
   stockMeta: Record<string, StockSearchResult>;
@@ -103,6 +108,8 @@ export function WatchlistSidebar({
   activePricePrecision,
   activeBarsSummary,
   pairs,
+  krakenPairs,
+  kucoinPairs,
   okxPairs,
   dexPairs,
   stockMeta,
@@ -151,17 +158,23 @@ export function WatchlistSidebar({
   const pairMap = useMemo(() => {
     const map = new Map<string, MarketPair>();
     for (const p of pairs) map.set(p.symbol, p);
+    for (const p of krakenPairs) map.set(p.symbol, p);
+    for (const p of kucoinPairs) map.set(p.symbol, p);
     for (const p of okxPairs) map.set(p.symbol, p);
     for (const [sym, p] of Object.entries(dexPairs)) map.set(sym, p);
     return map;
-  }, [pairs, okxPairs, dexPairs]);
+  }, [pairs, krakenPairs, kucoinPairs, okxPairs, dexPairs]);
 
   const watchlistSet = useMemo(() => new Set(watchlist), [watchlist]);
 
   const queryIsFutures = useMemo(() => isFuturesSymbol(searchQuery.trim()), [searchQuery]);
+  const queryIsExplicitDex = useMemo(
+    () => isExplicitDexOrAddressQuery(searchQuery),
+    [searchQuery]
+  );
 
   const binanceSearchResults = useMemo(() => {
-    if (queryIsFutures) return [];
+    if (queryIsFutures || queryIsExplicitDex) return [];
     const q = searchQuery.trim().toUpperCase().replace(/[/-]/g, '');
     if (!q) return [];
     return pairs
@@ -171,11 +184,55 @@ export function WatchlistSidebar({
           (p.symbol.includes(q) || p.base.includes(q) || p.quote.includes(q))
       )
       .slice(0, 5);
-  }, [pairs, searchQuery, watchlistSet, queryIsFutures]);
+  }, [pairs, searchQuery, watchlistSet, queryIsFutures, queryIsExplicitDex]);
+
+  const krakenSearchResults = useMemo(() => {
+    if (queryIsFutures || queryIsExplicitDex) return [];
+    const q = searchQuery
+      .trim()
+      .toUpperCase()
+      .replace(/^KRAKEN:/, '')
+      .replace(/[/-]/g, '');
+    if (!q) return [];
+    return krakenPairs
+      .filter((p) => {
+        if (watchlistSet.has(p.symbol)) return false;
+        const compact = `${p.base}${p.quote}`;
+        const pairCompact = (p.instId ?? '').replace(/[/-]/g, '');
+        return (
+          compact.includes(q) ||
+          pairCompact.includes(q) ||
+          p.base.includes(q) ||
+          p.quote.includes(q)
+        );
+      })
+      .slice(0, 5);
+  }, [krakenPairs, searchQuery, watchlistSet, queryIsFutures, queryIsExplicitDex]);
+
+  const kucoinSearchResults = useMemo(() => {
+    if (queryIsFutures || queryIsExplicitDex) return [];
+    const q = searchQuery
+      .trim()
+      .toUpperCase()
+      .replace(/^KUCOIN:/, '')
+      .replace(/[/-]/g, '');
+    if (!q) return [];
+    return kucoinPairs
+      .filter((p) => {
+        if (watchlistSet.has(p.symbol)) return false;
+        const compact = (p.instId ?? `${p.base}-${p.quote}`).replace('-', '');
+        return compact.includes(q) || p.base.includes(q) || p.quote.includes(q);
+      })
+      .slice(0, 5);
+  }, [kucoinPairs, searchQuery, watchlistSet, queryIsFutures, queryIsExplicitDex]);
 
   const okxSearchResults = useMemo(() => {
-    if (queryIsFutures) return [];
-    const q = searchQuery.trim().toUpperCase().replace(/[/-]/g, '');
+    if (queryIsFutures || queryIsExplicitDex) return [];
+    const q = searchQuery
+      .trim()
+      .toUpperCase()
+      .replace(/^OKX:/, '')
+      .replace(/[/-]/g, '');
     if (!q) return [];
     return okxPairs
       .filter((p) => {
@@ -184,17 +241,33 @@ export function WatchlistSidebar({
         return compact.includes(q) || p.base.includes(q) || p.quote.includes(q);
       })
       .slice(0, 5);
-  }, [okxPairs, searchQuery, watchlistSet, queryIsFutures]);
+  }, [okxPairs, searchQuery, watchlistSet, queryIsFutures, queryIsExplicitDex]);
+
+  const hasAnyCexMatch = useMemo(() => {
+    if (queryIsFutures || queryIsExplicitDex) return false;
+    const q = searchQuery
+      .trim()
+      .toUpperCase()
+      .replace(/^(KRAKEN|KUCOIN|OKX):/, '')
+      .replace(/[/-]/g, '');
+    if (!q) return false;
+    return (
+      pairs.some((p) => p.symbol.includes(q) || p.base.includes(q)) ||
+      krakenPairs.some((p) => `${p.base}${p.quote}`.includes(q) || p.base.includes(q)) ||
+      kucoinPairs.some((p) => `${p.base}${p.quote}`.includes(q) || p.base.includes(q)) ||
+      okxPairs.some((p) => `${p.base}${p.quote}`.includes(q) || p.base.includes(q))
+    );
+  }, [pairs, krakenPairs, kucoinPairs, okxPairs, searchQuery, queryIsFutures, queryIsExplicitDex]);
 
   const mergedStockSearchResults = useMemo(() => {
     const trimmed = searchQuery.trim();
-    if (!trimmed) return [];
+    if (!trimmed || queryIsExplicitDex) return [];
     return mergeStockAndFuturesResults(trimmed, stockSearchResults)
       .filter((s) => !watchlistSet.has(s.symbol))
       .slice(0, 6);
-  }, [searchQuery, stockSearchResults, watchlistSet]);
+  }, [searchQuery, stockSearchResults, watchlistSet, queryIsExplicitDex]);
 
-  // Debounced Yahoo Stocks/ETFs + On-Chain DEX lookup right from Watchlist search input
+  // Debounced Yahoo Stocks/ETFs + gated On-Chain DEX lookup right from Watchlist search input
   useEffect(() => {
     const trimmed = searchQuery.trim();
     if (!isOpen || sidebarTab !== 'watchlist' || trimmed.length < 1) {
@@ -206,54 +279,67 @@ export function WatchlistSidebar({
 
     const controller = new AbortController();
     setRemoteSearching(true);
-    const looksLikeAddress = trimmed.length > 24 && /^[a-zA-Z0-9]+$/.test(trimmed);
+    const looksLikeAddress =
+      /^0x[a-fA-F0-9]{40}$/.test(trimmed) ||
+      /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed) ||
+      (trimmed.length > 24 && /^[a-zA-Z0-9]+$/.test(trimmed));
+    const explicitDex = isExplicitDexOrAddressQuery(trimmed);
     const looksLikeFutures = isFuturesSymbol(trimmed);
 
     const timer = window.setTimeout(async () => {
       try {
-        const tasks: Promise<void>[] = [];
-
-        if (!looksLikeAddress) {
-          tasks.push(
-            fetch(`/api/stocks/search?q=${encodeURIComponent(trimmed)}`, {
+        let fetchedStocks: StockSearchResult[] = [];
+        if (!explicitDex && !looksLikeAddress) {
+          try {
+            const res = await fetch(`/api/stocks/search?q=${encodeURIComponent(trimmed)}`, {
               signal: controller.signal,
-            })
-              .then((res) => (res.ok ? res.json() : { results: [] }))
-              .then((data: { results?: StockSearchResult[] }) => {
-                const items = Array.isArray(data.results)
-                  ? data.results.filter((s) => !watchlistSet.has(s.symbol)).slice(0, 5)
-                  : [];
-                setStockSearchResults(items);
-              })
-              .catch((err) => {
-                if ((err as Error)?.name !== 'AbortError') setStockSearchResults([]);
-              })
-          );
+            });
+            const data = res.ok
+              ? ((await res.json()) as { results?: StockSearchResult[] })
+              : { results: [] };
+            fetchedStocks = Array.isArray(data.results) ? data.results : [];
+            setStockSearchResults(
+              fetchedStocks.filter((s) => !watchlistSet.has(s.symbol)).slice(0, 5)
+            );
+          } catch (err) {
+            if ((err as Error)?.name !== 'AbortError') setStockSearchResults([]);
+          }
         } else {
           setStockSearchResults([]);
         }
 
-        if (trimmed.length >= 2 && !looksLikeFutures) {
-          tasks.push(
-            fetch(`/api/dex/search?q=${encodeURIComponent(trimmed)}`, {
+        const mergedStockCount =
+          !explicitDex && !looksLikeAddress
+            ? mergeStockAndFuturesResults(trimmed, fetchedStocks).length
+            : 0;
+        const shouldSearchDex =
+          trimmed.length >= 2 &&
+          (explicitDex || (!hasAnyCexMatch && !looksLikeFutures && mergedStockCount === 0));
+
+        if (shouldSearchDex) {
+          try {
+            const res = await fetch(`/api/dex/search?q=${encodeURIComponent(trimmed)}`, {
               signal: controller.signal,
-            })
-              .then((res) => (res.ok ? res.json() : { pairs: [] }))
-              .then((data: { pairs?: MarketPair[] }) => {
-                const items = Array.isArray(data.pairs)
-                  ? data.pairs.filter((p) => !watchlistSet.has(p.symbol)).slice(0, 5)
-                  : [];
-                setDexSearchResults(items);
-              })
-              .catch((err) => {
-                if ((err as Error)?.name !== 'AbortError') setDexSearchResults([]);
-              })
-          );
+            });
+            const data = res.ok
+              ? ((await res.json()) as { pairs?: MarketPair[] })
+              : { pairs: [] };
+            const items = Array.isArray(data.pairs)
+              ? data.pairs
+                  .filter(
+                    (p) =>
+                      !watchlistSet.has(p.symbol) &&
+                      (looksLikeAddress || (p.liquidityUsd ?? 0) >= 50_000)
+                  )
+                  .slice(0, 5)
+              : [];
+            setDexSearchResults(items);
+          } catch (err) {
+            if ((err as Error)?.name !== 'AbortError') setDexSearchResults([]);
+          }
         } else {
           setDexSearchResults([]);
         }
-
-        await Promise.all(tasks);
       } finally {
         if (!controller.signal.aborted) setRemoteSearching(false);
       }
@@ -263,7 +349,7 @@ export function WatchlistSidebar({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [isOpen, sidebarTab, searchQuery, watchlistSet]);
+  }, [isOpen, sidebarTab, searchQuery, watchlistSet, hasAnyCexMatch]);
 
   const portfolioSummary = useMemo(
     () => computePortfolioSummary(holdings, quotes),
@@ -418,6 +504,8 @@ export function WatchlistSidebar({
               {searchQuery.trim().length > 0 && (
                 <div className="absolute right-2 left-2 top-10 z-20 max-h-72 overflow-y-auto rounded border border-[#2a2e39] bg-[#0b0e11] shadow-2xl">
                   {binanceSearchResults.length === 0 &&
+                  krakenSearchResults.length === 0 &&
+                  kucoinSearchResults.length === 0 &&
                   okxSearchResults.length === 0 &&
                   mergedStockSearchResults.length === 0 &&
                   dexSearchResults.length === 0 &&
@@ -425,46 +513,6 @@ export function WatchlistSidebar({
                     <div className="px-3 py-2 text-xs text-[#787b86]">No new symbols match</div>
                   ) : (
                     <ul className="divide-y divide-[#1e222d]">
-                      {mergedStockSearchResults.map((st) => {
-                        const isFuture = st.quoteType === 'FUTURE' || isFuturesSymbol(st.symbol);
-                        return (
-                          <li key={st.symbol}>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onAddSymbol(st.symbol, undefined, st);
-                                setSearchQuery('');
-                              }}
-                              className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
-                            >
-                              <div className="flex min-w-0 items-center gap-2">
-                                <AssetIcon symbol={st.symbol} assetType="stock" size={18} />
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="font-mono font-medium">{st.symbol}</span>
-                                    <span
-                                      className={`font-mono text-[9px] font-semibold uppercase ${
-                                        isFuture ? 'text-[#f59e0b]' : 'text-[#5b8cff]'
-                                      }`}
-                                    >
-                                      {isFuture
-                                        ? 'FUTURES · YAHOO'
-                                        : st.quoteType === 'ETF'
-                                          ? 'ETF'
-                                          : 'Stock'}
-                                    </span>
-                                  </div>
-                                  <div className="truncate text-[10px] text-[#787b86]">
-                                    {st.name}
-                                  </div>
-                                </div>
-                              </div>
-                              <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
-                            </button>
-                          </li>
-                        );
-                      })}
-
                       {binanceSearchResults.map((pair) => (
                         <li key={pair.symbol}>
                           <button
@@ -480,11 +528,75 @@ export function WatchlistSidebar({
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5">
                                   <span className="font-mono font-medium">{pair.symbol}</span>
-                                  <span className="text-[9px] text-[#787b86]">Binance</span>
+                                  <span className="text-[9px] text-[#eab308]">Binance</span>
                                 </div>
                                 {pair.priceUsd !== undefined && (
                                   <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
                                     ${formatPrice(pair.priceUsd, pair.pricePrecision)}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                          </button>
+                        </li>
+                      ))}
+
+                      {krakenSearchResults.map((pair) => (
+                        <li key={pair.symbol}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onAddSymbol(pair.symbol, pair);
+                              setSearchQuery('');
+                            }}
+                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono font-medium">
+                                    {formatSymbolDisplay(pair.symbol)}
+                                  </span>
+                                  <span className="text-[9px] text-[#a78bfa]">Kraken</span>
+                                </div>
+                                {pair.priceUsd !== undefined && (
+                                  <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
+                                    {pair.quote === 'EUR' ? '€' : '$'}
+                                    {formatPrice(pair.priceUsd, pair.pricePrecision)}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                          </button>
+                        </li>
+                      ))}
+
+                      {kucoinSearchResults.map((pair) => (
+                        <li key={pair.symbol}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onAddSymbol(pair.symbol, pair);
+                              setSearchQuery('');
+                            }}
+                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono font-medium">
+                                    {formatSymbolDisplay(pair.symbol)}
+                                  </span>
+                                  <span className="text-[9px] text-[#10b981]">KuCoin</span>
+                                </div>
+                                {pair.priceUsd !== undefined && (
+                                  <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
+                                    {pair.quote === 'EUR' ? '€' : '$'}
+                                    {formatPrice(pair.priceUsd, pair.pricePrecision)}
                                   </div>
                                 )}
                               </div>
@@ -525,12 +637,52 @@ export function WatchlistSidebar({
                         </li>
                       ))}
 
+                      {mergedStockSearchResults.map((st) => {
+                        const isFuture = st.quoteType === 'FUTURE' || isFuturesSymbol(st.symbol);
+                        return (
+                          <li key={st.symbol}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onAddSymbol(st.symbol, undefined, st);
+                                setSearchQuery('');
+                              }}
+                              className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <AssetIcon symbol={st.symbol} assetType="stock" size={18} />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-mono font-medium">{st.symbol}</span>
+                                    <span
+                                      className={`font-mono text-[9px] font-semibold uppercase ${
+                                        isFuture ? 'text-[#f59e0b]' : 'text-[#5b8cff]'
+                                      }`}
+                                    >
+                                      {isFuture
+                                        ? 'FUTURES · YAHOO'
+                                        : st.quoteType === 'ETF'
+                                          ? 'ETF'
+                                          : 'Stock'}
+                                    </span>
+                                  </div>
+                                  <div className="truncate text-[10px] text-[#787b86]">
+                                    {st.name}
+                                  </div>
+                                </div>
+                              </div>
+                              <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                            </button>
+                          </li>
+                        );
+                      })}
+
                       {remoteSearching &&
                         stockSearchResults.length === 0 &&
                         dexSearchResults.length === 0 && (
                           <li className="flex items-center gap-1.5 px-2.5 py-2 text-[11px] text-[#787b86]">
                             <Loader2 className="h-3 w-3 animate-spin text-[#5b8cff]" />
-                            <span>Searching stocks &amp; DEX...</span>
+                            <span>Searching stocks &amp; markets...</span>
                           </li>
                         )}
 
@@ -804,14 +956,18 @@ export function WatchlistSidebar({
                                         <div className="truncate font-mono text-[9px] text-[#787b86]">
                                           {chainBadge
                                             ? `${chainBadge} DEX`
-                                            : isOkx
-                                              ? 'OKX Spot'
-                                              : isFuturesSymbol(symbol) ||
-                                                  stockInfo?.quoteType === 'FUTURE'
-                                                ? `Futures · ${quote?.currency || 'USD'}`
-                                                : isStock
-                                                  ? `${stockInfo?.quoteType === 'ETF' ? 'ETF' : 'Stock'} · ${quote?.currency || 'USD'}`
-                                                  : 'Binance Spot'}
+                                            : isKrakenSymbol(symbol)
+                                              ? 'Kraken Spot'
+                                              : isKucoinSymbol(symbol)
+                                                ? 'KuCoin Spot'
+                                                : isOkx
+                                                  ? 'OKX Spot'
+                                                  : isFuturesSymbol(symbol) ||
+                                                      stockInfo?.quoteType === 'FUTURE'
+                                                    ? `Futures · ${quote?.currency || 'USD'}`
+                                                    : isStock
+                                                      ? `${stockInfo?.quoteType === 'ETF' ? 'ETF' : 'Stock'} · ${quote?.currency || 'USD'}`
+                                                      : 'Binance Spot'}
                                         </div>
                                       </div>
                                     </div>

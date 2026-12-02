@@ -7,14 +7,17 @@ import {
   formatSymbolDisplay,
   formatVolume,
   getCurrencySymbol,
+  isExplicitDexOrAddressQuery,
   isFuturesSymbol,
   mergeStockAndFuturesResults,
   shortenAddress,
 } from '../utils/market';
 import { AssetIcon } from './AssetIcon';
 
-type SearchTab = 'ALL' | 'BINANCE' | 'OKX' | 'DEX' | 'STOCK';
+type SearchTab = 'ALL' | 'BINANCE' | 'KRAKEN' | 'KUCOIN' | 'OKX' | 'DEX' | 'STOCK';
 type DexNetworkFilter = 'all' | 'eth' | 'base' | 'arbitrum' | 'bsc' | 'solana';
+
+const DEX_MIN_LIQUIDITY_USD = 50_000;
 
 const DEX_NETWORK_OPTIONS: Array<{ id: DexNetworkFilter; label: string }> = [
   { id: 'all', label: 'All Chains' },
@@ -56,6 +59,8 @@ function isContractAddressQuery(q: string): boolean {
 interface SymbolSearchModalProps {
   isOpen: boolean;
   pairs: MarketPair[];
+  krakenPairs: MarketPair[];
+  kucoinPairs: MarketPair[];
   okxPairs: MarketPair[];
   activeSymbol: string;
   watchlist: string[];
@@ -69,6 +74,8 @@ interface SymbolSearchModalProps {
 export function SymbolSearchModal({
   isOpen,
   pairs,
+  krakenPairs,
+  kucoinPairs,
   okxPairs,
   activeSymbol,
   watchlist,
@@ -114,6 +121,7 @@ export function SymbolSearchModal({
   }, [isOpen, onClose]);
 
   const queryIsAddress = useMemo(() => isContractAddressQuery(query), [query]);
+  const queryIsExplicitDex = useMemo(() => isExplicitDexOrAddressQuery(query), [query]);
   const queryIsFutures = useMemo(() => isFuturesSymbol(query.trim()), [query]);
 
   // Debounced live Yahoo Finance Stocks & ETFs search
@@ -134,8 +142,8 @@ export function SymbolSearchModal({
       return;
     }
 
-    // Skip Yahoo search if the query looks like a blockchain contract address
-    if (queryIsAddress || (trimmed.length > 24 && /^[a-zA-Z0-9]+$/.test(trimmed))) {
+    // Skip Yahoo search if the query looks like a blockchain contract address or explicit DEX query
+    if (queryIsExplicitDex || (trimmed.length > 24 && /^[a-zA-Z0-9]+$/.test(trimmed))) {
       setStockResults([]);
       setStockLoading(false);
       setStockError(null);
@@ -171,23 +179,126 @@ export function SymbolSearchModal({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [isOpen, query, activeTab, queryIsAddress]);
+  }, [isOpen, query, activeTab, queryIsExplicitDex]);
+
+  const watchlistSet = useMemo(() => new Set(watchlist), [watchlist]);
+
+  const filteredBinance = useMemo(() => {
+    if (activeTab !== 'ALL' && activeTab !== 'BINANCE') return [];
+    if (queryIsExplicitDex || queryIsFutures) return [];
+    const q = query.trim().toUpperCase().replace(/[/-]/g, '');
+    return pairs
+      .filter((p) => {
+        if (!q) return true;
+        return p.symbol.includes(q) || p.base.includes(q) || p.quote.includes(q);
+      })
+      .slice(0, activeTab === 'ALL' && q ? 40 : 120);
+  }, [pairs, query, activeTab, queryIsExplicitDex, queryIsFutures]);
+
+  const filteredKraken = useMemo(() => {
+    if (activeTab !== 'ALL' && activeTab !== 'KRAKEN') return [];
+    if (queryIsExplicitDex || queryIsFutures) return [];
+    const q = query
+      .trim()
+      .toUpperCase()
+      .replace(/^KRAKEN:/, '')
+      .replace(/[/-]/g, '');
+    return krakenPairs
+      .filter((p) => {
+        if (!q) return true;
+        const compact = `${p.base}${p.quote}`;
+        const pairCompact = (p.instId ?? '').replace(/[/-]/g, '');
+        return (
+          compact.includes(q) ||
+          pairCompact.includes(q) ||
+          p.base.includes(q) ||
+          p.quote.includes(q)
+        );
+      })
+      .slice(0, activeTab === 'ALL' && q ? 40 : 120);
+  }, [krakenPairs, query, activeTab, queryIsExplicitDex, queryIsFutures]);
+
+  const filteredKucoin = useMemo(() => {
+    if (activeTab !== 'ALL' && activeTab !== 'KUCOIN') return [];
+    if (queryIsExplicitDex || queryIsFutures) return [];
+    const q = query
+      .trim()
+      .toUpperCase()
+      .replace(/^KUCOIN:/, '')
+      .replace(/[/-]/g, '');
+    return kucoinPairs
+      .filter((p) => {
+        if (!q) return true;
+        const compact = (p.instId ?? `${p.base}-${p.quote}`).replace('-', '');
+        return compact.includes(q) || p.base.includes(q) || p.quote.includes(q);
+      })
+      .slice(0, activeTab === 'ALL' && q ? 40 : 120);
+  }, [kucoinPairs, query, activeTab, queryIsExplicitDex, queryIsFutures]);
+
+  const filteredOkx = useMemo(() => {
+    if (activeTab !== 'ALL' && activeTab !== 'OKX') return [];
+    if (queryIsExplicitDex || queryIsFutures) return [];
+    const q = query
+      .trim()
+      .toUpperCase()
+      .replace(/^OKX:/, '')
+      .replace(/[/-]/g, '');
+    return okxPairs
+      .filter((p) => {
+        if (!q) return true;
+        const compact = (p.instId ?? '').replace('-', '');
+        return compact.includes(q) || p.base.includes(q) || p.quote.includes(q);
+      })
+      .slice(0, activeTab === 'ALL' && q ? 40 : 120);
+  }, [okxPairs, query, activeTab, queryIsExplicitDex, queryIsFutures]);
+
+  const mergedStockResults = useMemo(() => {
+    const trimmed = query.trim();
+    if (trimmed.length === 0) {
+      return activeTab === 'STOCK' ? POPULAR_STOCKS : [];
+    }
+    if (queryIsExplicitDex) return [];
+    return mergeStockAndFuturesResults(trimmed, stockResults);
+  }, [query, activeTab, queryIsExplicitDex, stockResults]);
+
+  const hasCexOrStockMatch =
+    filteredBinance.length > 0 ||
+    filteredKraken.length > 0 ||
+    filteredKucoin.length > 0 ||
+    filteredOkx.length > 0 ||
+    mergedStockResults.length > 0;
+
+  // Only query DexScreener if user explicitly chose DEX tab, pasted a contract address / DEX query,
+  // or NO major CEX (Binance, Kraken, KuCoin, OKX) and NO Yahoo Finance symbol matched.
+  const shouldFetchDex = useMemo(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) return false;
+    if (activeTab === 'DEX') return true;
+    if (activeTab !== 'ALL') return false;
+    if (queryIsExplicitDex) return true;
+    if (queryIsFutures) return false;
+    if (loadingPairs || stockLoading) return false;
+    return !hasCexOrStockMatch;
+  }, [
+    query,
+    activeTab,
+    queryIsExplicitDex,
+    queryIsFutures,
+    loadingPairs,
+    stockLoading,
+    hasCexOrStockMatch,
+  ]);
 
   // Debounced live on-chain DEX token / contract-address search (GeckoTerminal + DexScreener)
   useEffect(() => {
-    if (!isOpen) return;
-    const trimmed = query.trim();
-    if (
-      trimmed.length < 2 ||
-      (activeTab !== 'ALL' && activeTab !== 'DEX') ||
-      (activeTab === 'ALL' && queryIsFutures)
-    ) {
+    if (!isOpen || !shouldFetchDex) {
       setDexResults([]);
       setDexLoading(false);
       setDexError(null);
       return;
     }
 
+    const trimmed = query.trim();
     const controller = new AbortController();
     setDexLoading(true);
     setDexError(null);
@@ -205,7 +316,11 @@ export function SymbolSearchModal({
         if (!res.ok) {
           throw new Error(data.error || `HTTP ${res.status}`);
         }
-        setDexResults(Array.isArray(data.pairs) ? data.pairs : []);
+        const rawPairs = Array.isArray(data.pairs) ? data.pairs : [];
+        const filtered = queryIsAddress
+          ? rawPairs
+          : rawPairs.filter((p) => (p.liquidityUsd ?? 0) >= DEX_MIN_LIQUIDITY_USD);
+        setDexResults(filtered);
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') return;
         setDexResults([]);
@@ -221,64 +336,37 @@ export function SymbolSearchModal({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [isOpen, query, activeTab, dexNetwork, queryIsFutures]);
-
-  const watchlistSet = useMemo(() => new Set(watchlist), [watchlist]);
-
-  const filteredBinance = useMemo(() => {
-    if (activeTab !== 'ALL' && activeTab !== 'BINANCE') return [];
-    if (queryIsAddress || queryIsFutures) return [];
-    const q = query.trim().toUpperCase().replace(/[/-]/g, '');
-    return pairs
-      .filter((p) => {
-        if (!q) return true;
-        return p.symbol.includes(q) || p.base.includes(q) || p.quote.includes(q);
-      })
-      .slice(0, activeTab === 'ALL' && q ? 40 : 120);
-  }, [pairs, query, activeTab, queryIsAddress, queryIsFutures]);
-
-  const filteredOkx = useMemo(() => {
-    if (activeTab !== 'ALL' && activeTab !== 'OKX') return [];
-    if (queryIsAddress || queryIsFutures) return [];
-    const q = query.trim().toUpperCase().replace(/[/-]/g, '');
-    return okxPairs
-      .filter((p) => {
-        if (!q) return true;
-        const compact = (p.instId ?? '').replace('-', '');
-        return compact.includes(q) || p.base.includes(q) || p.quote.includes(q);
-      })
-      .slice(0, activeTab === 'ALL' && q ? 40 : 120);
-  }, [okxPairs, query, activeTab, queryIsAddress, queryIsFutures]);
+  }, [isOpen, shouldFetchDex, query, dexNetwork, queryIsAddress]);
 
   const showBinanceSection =
     (activeTab === 'BINANCE' || (activeTab === 'ALL' && filteredBinance.length > 0)) &&
-    !queryIsAddress &&
+    !queryIsExplicitDex &&
+    !queryIsFutures;
+  const showKrakenSection =
+    (activeTab === 'KRAKEN' ||
+      (activeTab === 'ALL' && query.trim().length > 0 && filteredKraken.length > 0)) &&
+    !queryIsExplicitDex &&
+    !queryIsFutures;
+  const showKucoinSection =
+    (activeTab === 'KUCOIN' ||
+      (activeTab === 'ALL' && query.trim().length > 0 && filteredKucoin.length > 0)) &&
+    !queryIsExplicitDex &&
     !queryIsFutures;
   const showOkxSection =
     (activeTab === 'OKX' ||
-      (activeTab === 'ALL' && (query.trim().length > 0 ? filteredOkx.length > 0 : filteredOkx.length > 0))) &&
-    !queryIsAddress &&
+      (activeTab === 'ALL' && query.trim().length > 0 && filteredOkx.length > 0)) &&
+    !queryIsExplicitDex &&
     !queryIsFutures;
   const showStockSection =
     activeTab === 'STOCK' ||
-    (activeTab === 'ALL' && query.trim().length >= 1 && !queryIsAddress);
-  const showDexSection =
-    (activeTab === 'ALL' || activeTab === 'DEX') &&
-    query.trim().length >= 2 &&
-    !(activeTab === 'ALL' && queryIsFutures);
-  const showChainSelector = activeTab === 'DEX' || queryIsAddress;
-
-  const mergedStockResults = useMemo(() => {
-    const trimmed = query.trim();
-    if (trimmed.length === 0) {
-      return activeTab === 'STOCK' ? POPULAR_STOCKS : [];
-    }
-    if (queryIsAddress) return [];
-    return mergeStockAndFuturesResults(trimmed, stockResults);
-  }, [query, activeTab, queryIsAddress, stockResults]);
+    (activeTab === 'ALL' && query.trim().length >= 1 && !queryIsExplicitDex);
+  const showDexSection = shouldFetchDex;
+  const showChainSelector = activeTab === 'DEX' || queryIsExplicitDex;
 
   const totalCount =
     (showBinanceSection ? filteredBinance.length : 0) +
+    (showKrakenSection ? filteredKraken.length : 0) +
+    (showKucoinSection ? filteredKucoin.length : 0) +
     (showOkxSection ? filteredOkx.length : 0) +
     (showStockSection ? mergedStockResults.length : 0) +
     (showDexSection ? dexResults.length : 0);
@@ -330,7 +418,7 @@ export function SymbolSearchModal({
                   onClose();
                 }
               }}
-              placeholder="Search ticker (BTC, LIT, AAPL, ES1!) or paste EVM (0x...) / Solana contract address..."
+              placeholder="Search ticker (BTC, XMR, AAPL, ES1!) or paste EVM (0x...) / Solana contract address..."
               className="w-full rounded border border-[#2a2e39] bg-[#0b0e11] py-2 pl-9 pr-3 text-sm text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
             />
           </div>
@@ -345,6 +433,8 @@ export function SymbolSearchModal({
                 [
                   { id: 'ALL', label: 'All' },
                   { id: 'BINANCE', label: 'Binance' },
+                  { id: 'KRAKEN', label: 'Kraken' },
+                  { id: 'KUCOIN', label: 'KuCoin' },
                   { id: 'OKX', label: 'OKX' },
                   { id: 'DEX', label: 'On-Chain DEX' },
                   { id: 'STOCK', label: 'Stocks & Futures' },
@@ -405,11 +495,13 @@ export function SymbolSearchModal({
             </div>
           ) : loadingPairs &&
             pairs.length === 0 &&
+            krakenPairs.length === 0 &&
+            kucoinPairs.length === 0 &&
             okxPairs.length === 0 &&
             !showStockSection &&
             !showDexSection ? (
             <div className="p-6 text-center text-xs text-[#868993]">
-              Loading Binance &amp; OKX spot pairs...
+              Loading Binance, Kraken, KuCoin &amp; OKX spot pairs...
             </div>
           ) : (
             <>
@@ -432,91 +524,7 @@ export function SymbolSearchModal({
                 />
               )}
 
-              {/* OKX Spot Matches */}
-              {showOkxSection && filteredOkx.length > 0 && (
-                <div data-testid="okx-search-results">
-                  <div className="flex items-center justify-between border-y border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
-                    <span>OKX Spot</span>
-                    <span className="font-mono text-[10px] text-[#5d606b] normal-case">
-                      {filteredOkx.length} shown
-                    </span>
-                  </div>
-                  <ul className="divide-y divide-[#1e222d]">
-                    {filteredOkx.map((pair) => {
-                      const live = quotes[pair.symbol];
-                      const price = live?.price ?? pair.priceUsd;
-                      const changePct = live?.changePct ?? pair.change24h;
-                      const inWatchlist = watchlistSet.has(pair.symbol);
-                      const isSelected = pair.symbol === activeSymbol;
-                      const isUp = (changePct ?? 0) >= 0;
-                      const displayLabel = formatSymbolDisplay(pair.symbol);
-
-                      return (
-                        <li
-                          key={pair.symbol}
-                          className={`flex items-center justify-between px-4 py-2 transition-colors ${
-                            isSelected ? 'bg-[#2962ff]/12' : 'hover:bg-[#1e222d]'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            data-testid={`okx-search-item-${pair.instId ?? pair.symbol}`}
-                            onClick={() => {
-                              onSelectSymbol(pair.symbol, pair);
-                              onClose();
-                            }}
-                            className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
-                          >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={20} />
-                              <span className="font-mono text-xs font-semibold text-white">
-                                {displayLabel}
-                              </span>
-                              <span className="text-[11px] font-medium text-[#f59e0b]">OKX</span>
-                              <span className="truncate text-[11px] text-[#787b86]">Spot</span>
-                            </div>
-                            {price !== undefined && (
-                              <div className="flex shrink-0 items-center gap-3 font-mono text-xs tabular-nums">
-                                <span className="text-[#d1d4dc]">
-                                  {pair.quote === 'EUR' ? '€' : '$'}
-                                  {formatPrice(price, pair.pricePrecision)}
-                                </span>
-                                <span className={isUp ? 'text-[#089981]' : 'text-[#f23645]'}>
-                                  {formatPercent(changePct)}
-                                </span>
-                              </div>
-                            )}
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={inWatchlist}
-                            aria-label={
-                              inWatchlist
-                                ? `${displayLabel} already in watchlist`
-                                : `Add ${displayLabel} to watchlist`
-                            }
-                            onClick={() => onAddToWatchlist(pair.symbol, pair)}
-                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors ${
-                              inWatchlist
-                                ? 'text-[#089981]'
-                                : 'text-[#868993] hover:bg-[#2a2e39] hover:text-white'
-                            }`}
-                          >
-                            {inWatchlist ? (
-                              <Check className="h-3.5 w-3.5" />
-                            ) : (
-                              <Plus className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              )}
-
-              {/* Binance Spot Matches */}
+              {/* 1. Binance Spot Matches */}
               {showBinanceSection && filteredBinance.length > 0 && (
                 <div data-testid="binance-search-results">
                   <div className="flex items-center justify-between border-y border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
@@ -579,6 +587,260 @@ export function SymbolSearchModal({
                               inWatchlist
                                 ? `${pair.symbol} already in watchlist`
                                 : `Add ${pair.symbol} to watchlist`
+                            }
+                            onClick={() => onAddToWatchlist(pair.symbol, pair)}
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors ${
+                              inWatchlist
+                                ? 'text-[#089981]'
+                                : 'text-[#868993] hover:bg-[#2a2e39] hover:text-white'
+                            }`}
+                          >
+                            {inWatchlist ? (
+                              <Check className="h-3.5 w-3.5" />
+                            ) : (
+                              <Plus className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+
+              {/* 2. Kraken Spot Matches */}
+              {showKrakenSection && filteredKraken.length > 0 && (
+                <div data-testid="kraken-search-results">
+                  <div className="flex items-center justify-between border-y border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+                    <span>Kraken Spot</span>
+                    <span className="font-mono text-[10px] text-[#5d606b] normal-case">
+                      {filteredKraken.length} shown
+                    </span>
+                  </div>
+                  <ul className="divide-y divide-[#1e222d]">
+                    {filteredKraken.map((pair) => {
+                      const live = quotes[pair.symbol];
+                      const price = live?.price ?? pair.priceUsd;
+                      const changePct = live?.changePct ?? pair.change24h;
+                      const inWatchlist = watchlistSet.has(pair.symbol);
+                      const isSelected = pair.symbol === activeSymbol;
+                      const isUp = (changePct ?? 0) >= 0;
+                      const displayLabel = formatSymbolDisplay(pair.symbol);
+
+                      return (
+                        <li
+                          key={pair.symbol}
+                          className={`flex items-center justify-between px-4 py-2 transition-colors ${
+                            isSelected ? 'bg-[#2962ff]/12' : 'hover:bg-[#1e222d]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            data-testid={`kraken-search-item-${pair.instId ?? pair.symbol}`}
+                            onClick={() => {
+                              onSelectSymbol(pair.symbol, pair);
+                              onClose();
+                            }}
+                            className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={20} />
+                              <span className="font-mono text-xs font-semibold text-white">
+                                {displayLabel}
+                              </span>
+                              <span className="text-[11px] font-medium text-[#a78bfa]">
+                                Kraken Spot
+                              </span>
+                            </div>
+                            {price !== undefined && (
+                              <div className="flex shrink-0 items-center gap-3 font-mono text-xs tabular-nums">
+                                <span className="text-[#d1d4dc]">
+                                  {pair.quote === 'EUR' ? '€' : '$'}
+                                  {formatPrice(price, pair.pricePrecision)}
+                                </span>
+                                <span className={isUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+                                  {formatPercent(changePct)}
+                                </span>
+                              </div>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={inWatchlist}
+                            aria-label={
+                              inWatchlist
+                                ? `${displayLabel} already in watchlist`
+                                : `Add ${displayLabel} to watchlist`
+                            }
+                            onClick={() => onAddToWatchlist(pair.symbol, pair)}
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors ${
+                              inWatchlist
+                                ? 'text-[#089981]'
+                                : 'text-[#868993] hover:bg-[#2a2e39] hover:text-white'
+                            }`}
+                          >
+                            {inWatchlist ? (
+                              <Check className="h-3.5 w-3.5" />
+                            ) : (
+                              <Plus className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+
+              {/* 3. KuCoin Spot Matches */}
+              {showKucoinSection && filteredKucoin.length > 0 && (
+                <div data-testid="kucoin-search-results">
+                  <div className="flex items-center justify-between border-y border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+                    <span>KuCoin Spot</span>
+                    <span className="font-mono text-[10px] text-[#5d606b] normal-case">
+                      {filteredKucoin.length} shown
+                    </span>
+                  </div>
+                  <ul className="divide-y divide-[#1e222d]">
+                    {filteredKucoin.map((pair) => {
+                      const live = quotes[pair.symbol];
+                      const price = live?.price ?? pair.priceUsd;
+                      const changePct = live?.changePct ?? pair.change24h;
+                      const inWatchlist = watchlistSet.has(pair.symbol);
+                      const isSelected = pair.symbol === activeSymbol;
+                      const isUp = (changePct ?? 0) >= 0;
+                      const displayLabel = formatSymbolDisplay(pair.symbol);
+
+                      return (
+                        <li
+                          key={pair.symbol}
+                          className={`flex items-center justify-between px-4 py-2 transition-colors ${
+                            isSelected ? 'bg-[#2962ff]/12' : 'hover:bg-[#1e222d]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            data-testid={`kucoin-search-item-${pair.instId ?? pair.symbol}`}
+                            onClick={() => {
+                              onSelectSymbol(pair.symbol, pair);
+                              onClose();
+                            }}
+                            className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={20} />
+                              <span className="font-mono text-xs font-semibold text-white">
+                                {displayLabel}
+                              </span>
+                              <span className="text-[11px] font-medium text-[#10b981]">
+                                KuCoin Spot
+                              </span>
+                            </div>
+                            {price !== undefined && (
+                              <div className="flex shrink-0 items-center gap-3 font-mono text-xs tabular-nums">
+                                <span className="text-[#d1d4dc]">
+                                  {pair.quote === 'EUR' ? '€' : '$'}
+                                  {formatPrice(price, pair.pricePrecision)}
+                                </span>
+                                <span className={isUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+                                  {formatPercent(changePct)}
+                                </span>
+                              </div>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={inWatchlist}
+                            aria-label={
+                              inWatchlist
+                                ? `${displayLabel} already in watchlist`
+                                : `Add ${displayLabel} to watchlist`
+                            }
+                            onClick={() => onAddToWatchlist(pair.symbol, pair)}
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors ${
+                              inWatchlist
+                                ? 'text-[#089981]'
+                                : 'text-[#868993] hover:bg-[#2a2e39] hover:text-white'
+                            }`}
+                          >
+                            {inWatchlist ? (
+                              <Check className="h-3.5 w-3.5" />
+                            ) : (
+                              <Plus className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+
+              {/* 4. OKX Spot Matches */}
+              {showOkxSection && filteredOkx.length > 0 && (
+                <div data-testid="okx-search-results">
+                  <div className="flex items-center justify-between border-y border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+                    <span>OKX Spot</span>
+                    <span className="font-mono text-[10px] text-[#5d606b] normal-case">
+                      {filteredOkx.length} shown
+                    </span>
+                  </div>
+                  <ul className="divide-y divide-[#1e222d]">
+                    {filteredOkx.map((pair) => {
+                      const live = quotes[pair.symbol];
+                      const price = live?.price ?? pair.priceUsd;
+                      const changePct = live?.changePct ?? pair.change24h;
+                      const inWatchlist = watchlistSet.has(pair.symbol);
+                      const isSelected = pair.symbol === activeSymbol;
+                      const isUp = (changePct ?? 0) >= 0;
+                      const displayLabel = formatSymbolDisplay(pair.symbol);
+
+                      return (
+                        <li
+                          key={pair.symbol}
+                          className={`flex items-center justify-between px-4 py-2 transition-colors ${
+                            isSelected ? 'bg-[#2962ff]/12' : 'hover:bg-[#1e222d]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            data-testid={`okx-search-item-${pair.instId ?? pair.symbol}`}
+                            onClick={() => {
+                              onSelectSymbol(pair.symbol, pair);
+                              onClose();
+                            }}
+                            className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={20} />
+                              <span className="font-mono text-xs font-semibold text-white">
+                                {displayLabel}
+                              </span>
+                              <span className="text-[11px] font-medium text-[#f59e0b]">OKX</span>
+                              <span className="truncate text-[11px] text-[#787b86]">Spot</span>
+                            </div>
+                            {price !== undefined && (
+                              <div className="flex shrink-0 items-center gap-3 font-mono text-xs tabular-nums">
+                                <span className="text-[#d1d4dc]">
+                                  {pair.quote === 'EUR' ? '€' : '$'}
+                                  {formatPrice(price, pair.pricePrecision)}
+                                </span>
+                                <span className={isUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+                                  {formatPercent(changePct)}
+                                </span>
+                              </div>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={inWatchlist}
+                            aria-label={
+                              inWatchlist
+                                ? `${displayLabel} already in watchlist`
+                                : `Add ${displayLabel} to watchlist`
                             }
                             onClick={() => onAddToWatchlist(pair.symbol, pair)}
                             className={`flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors ${
@@ -738,8 +1000,10 @@ export function SymbolSearchModal({
                   activeSymbol={activeSymbol}
                   hasOtherResults={
                     filteredBinance.length > 0 ||
+                    filteredKraken.length > 0 ||
+                    filteredKucoin.length > 0 ||
                     filteredOkx.length > 0 ||
-                    stockResults.length > 0
+                    mergedStockResults.length > 0
                   }
                   isAddressLookup={false}
                   onSelectSymbol={(sym, pair) => {
@@ -756,12 +1020,20 @@ export function SymbolSearchModal({
                   No matching Binance spot pairs found. Try{' '}
                   <button
                     type="button"
-                    onClick={() => setActiveTab('OKX')}
+                    onClick={() => setActiveTab('KRAKEN')}
                     className="text-[#5b8cff] underline hover:text-white"
                   >
-                    OKX
-                  </button>{' '}
-                  or{' '}
+                    Kraken
+                  </button>
+                  ,{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('KUCOIN')}
+                    className="text-[#5b8cff] underline hover:text-white"
+                  >
+                    KuCoin
+                  </button>
+                  , or{' '}
                   <button
                     type="button"
                     onClick={() => setActiveTab('DEX')}
@@ -770,6 +1042,50 @@ export function SymbolSearchModal({
                     On-Chain DEX
                   </button>{' '}
                   for coins not listed on Binance.
+                </div>
+              )}
+
+              {activeTab === 'KRAKEN' && filteredKraken.length === 0 && (
+                <div className="p-6 text-center text-xs text-[#868993]">
+                  No matching Kraken spot pairs found. Switch to{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('ALL')}
+                    className="text-[#5b8cff] underline hover:text-white"
+                  >
+                    All
+                  </button>{' '}
+                  or{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('KUCOIN')}
+                    className="text-[#5b8cff] underline hover:text-white"
+                  >
+                    KuCoin
+                  </button>
+                  .
+                </div>
+              )}
+
+              {activeTab === 'KUCOIN' && filteredKucoin.length === 0 && (
+                <div className="p-6 text-center text-xs text-[#868993]">
+                  No matching KuCoin spot pairs found. Switch to{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('ALL')}
+                    className="text-[#5b8cff] underline hover:text-white"
+                  >
+                    All
+                  </button>{' '}
+                  or{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('KRAKEN')}
+                    className="text-[#5b8cff] underline hover:text-white"
+                  >
+                    Kraken
+                  </button>
+                  .
                 </div>
               )}
 

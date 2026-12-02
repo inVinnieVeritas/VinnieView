@@ -32,7 +32,7 @@ export interface MarketPair {
   pricePrecision: number;
   volumePrecision: number;
   assetType?: AssetType;
-  source?: 'binance' | 'okx' | 'dex' | 'yahoo';
+  source?: 'binance' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'yahoo';
   instId?: string;
   name?: string;
   exchange?: string;
@@ -335,7 +335,7 @@ export type PriceAlertCondition = StaticPriceAlertCondition | EmaAlertCondition;
 
 export type EmaAlertTriggerOn = 'candle_close' | 'live_price';
 
-export type PriceAlertSource = 'binance' | 'okx' | 'dex' | 'yahoo';
+export type PriceAlertSource = 'binance' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'yahoo';
 
 export interface PriceAlert {
   id: string;

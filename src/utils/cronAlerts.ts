@@ -4,7 +4,7 @@ export type CronEmaAlertCondition = 'crosses_above' | 'crosses_below' | 'within_
 export type CronAlertCondition = CronStaticAlertCondition | CronEmaAlertCondition;
 export type CronAlertTriggerOn = 'candle_close' | 'live_price';
 export type CronAlertTimeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1d' | '1w' | '1M';
-export type CronAlertSource = 'binance' | 'okx' | 'dex' | 'yahoo';
+export type CronAlertSource = 'binance' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'yahoo';
 
 export const ALLOWED_EMA_ALERT_TIMEFRAMES: readonly CronAlertTimeframe[] = [
   '1m',
@@ -54,6 +54,8 @@ export interface EmaEvaluationResult {
 
 const BINANCE_COMPACT_RE = /^[A-Z0-9]{1,16}(USDT|USDC|EUR)$/;
 const BINANCE_SLASH_RE = /^([A-Z0-9]{1,16})\/(USDT|USDC|EUR|USD)$/;
+const KRAKEN_CANONICAL_RE = /^KRAKEN:([A-Z0-9]{1,20})-(USD|USDT|USDC|EUR)$/;
+const KUCOIN_CANONICAL_RE = /^KUCOIN:([A-Z0-9]{1,20})-(USDT|USDC|EUR)$/;
 const OKX_CANONICAL_RE = /^OKX:([A-Z0-9]{1,20})-(USDT|USDC|EUR)$/;
 const DEX_CANONICAL_RE =
   /^DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):([A-Z0-9]{1,16}):([a-zA-Z0-9]{20,66})$/;
@@ -121,6 +123,8 @@ export function resolveServerAlertSource(symbol: string): CronAlertSource {
   const trimmed = symbol.trim();
   if (DEX_CANONICAL_RE.test(trimmed)) return 'dex';
   const upper = trimmed.toUpperCase();
+  if (KRAKEN_CANONICAL_RE.test(upper)) return 'kraken';
+  if (KUCOIN_CANONICAL_RE.test(upper)) return 'kucoin';
   if (OKX_CANONICAL_RE.test(upper)) return 'okx';
   if (BINANCE_COMPACT_RE.test(upper) || BINANCE_SLASH_RE.test(upper)) return 'binance';
   return 'yahoo';
@@ -159,6 +163,16 @@ export function formatTelegramSymbolLabel(symbol: string): string {
   }
 
   const upper = trimmed.toUpperCase();
+  const krakenMatch = KRAKEN_CANONICAL_RE.exec(upper);
+  if (krakenMatch) {
+    return `${krakenMatch[1]}/${krakenMatch[2]} (Kraken)`;
+  }
+
+  const kucoinMatch = KUCOIN_CANONICAL_RE.exec(upper);
+  if (kucoinMatch) {
+    return `${kucoinMatch[1]}/${kucoinMatch[2]} (KuCoin)`;
+  }
+
   const okxMatch = OKX_CANONICAL_RE.exec(upper);
   if (okxMatch) {
     return `${okxMatch[1]}/${okxMatch[2]} (OKX)`;

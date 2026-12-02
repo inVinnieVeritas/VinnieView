@@ -53,6 +53,8 @@ interface PortfolioViewProps {
   holdings: PortfolioHolding[];
   quotes: Record<string, TickerQuote>;
   pairs: MarketPair[];
+  krakenPairs: MarketPair[];
+  kucoinPairs: MarketPair[];
   okxPairs: MarketPair[];
   dexPairs?: Record<string, MarketPair>;
   stockMeta: Record<string, StockSearchResult>;
@@ -119,6 +121,8 @@ export function PortfolioView({
   holdings,
   quotes,
   pairs,
+  krakenPairs,
+  kucoinPairs,
   okxPairs,
   dexPairs = {},
   stockMeta,
@@ -1247,6 +1251,8 @@ export function PortfolioView({
         holdings={holdings}
         quotes={effectiveQuotes}
         pairs={pairs}
+        krakenPairs={krakenPairs}
+        kucoinPairs={kucoinPairs}
         okxPairs={okxPairs}
         dexPairs={dexPairs}
         onClose={() => setModal({ kind: 'none' })}

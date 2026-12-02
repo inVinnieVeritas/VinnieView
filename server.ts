@@ -56,7 +56,17 @@ const OKX_BASE_URL = 'https://www.okx.com/api/v5';
 const OKX_TICKERS_CACHE_TTL_MS = 20 * 1000; // 20 seconds
 const OKX_LATEST_KLINES_CACHE_TTL_MS = 8 * 1000; // 8 seconds
 const OKX_INST_ID_REGEX = /^[A-Z0-9]{1,20}-(USDT|USDC|EUR)$/;
+const KRAKEN_BASE_URL = 'https://api.kraken.com/0/public';
+const KRAKEN_TICKERS_CACHE_TTL_MS = 20 * 1000; // 20 seconds
+const KRAKEN_LATEST_KLINES_CACHE_TTL_MS = 10 * 1000; // 10 seconds
+const KRAKEN_PAIR_ID_REGEX = /^[A-Z0-9]{1,20}-(USD|USDT|USDC|EUR)$/;
+const KRAKEN_ALLOWED_QUOTES = new Set(['USD', 'USDT', 'USDC', 'EUR']);
+const KUCOIN_BASE_URL = 'https://api.kucoin.com/api/v1';
+const KUCOIN_TICKERS_CACHE_TTL_MS = 20 * 1000; // 20 seconds
+const KUCOIN_LATEST_KLINES_CACHE_TTL_MS = 10 * 1000; // 10 seconds
+const KUCOIN_INST_ID_REGEX = /^[A-Z0-9]{1,20}-(USDT|USDC|EUR)$/;
 const DEXSCREENER_BASE_URL = 'https://api.dexscreener.com/latest/dex';
+const DEX_SEARCH_MIN_LIQUIDITY_USD = 50_000;
 const GECKOTERMINAL_BASE_URL = 'https://api.geckoterminal.com/api/v2';
 const DEX_SEARCH_CACHE_TTL_MS = 30 * 1000; // 30 seconds
 const DEX_QUOTE_CACHE_TTL_MS = 5 * 1000; // 5 seconds
@@ -86,6 +96,38 @@ const OKX_BAR_MAP: Record<string, string> = {
   '1Wutc': '1Wutc',
   '1M': '1Mutc',
   '1Mutc': '1Mutc',
+};
+const KRAKEN_INTERVAL_MAP: Record<string, { minutes: number; aggregateMonthly: boolean }> = {
+  '1m': { minutes: 1, aggregateMonthly: false },
+  '5m': { minutes: 5, aggregateMonthly: false },
+  '15m': { minutes: 15, aggregateMonthly: false },
+  '1h': { minutes: 60, aggregateMonthly: false },
+  '4h': { minutes: 240, aggregateMonthly: false },
+  '1d': { minutes: 1440, aggregateMonthly: false },
+  '1D': { minutes: 1440, aggregateMonthly: false },
+  '1w': { minutes: 10080, aggregateMonthly: false },
+  '1W': { minutes: 10080, aggregateMonthly: false },
+  '1M': { minutes: 10080, aggregateMonthly: true },
+};
+const KUCOIN_INTERVAL_MAP: Record<string, string> = {
+  '1m': '1min',
+  '1min': '1min',
+  '5m': '5min',
+  '5min': '5min',
+  '15m': '15min',
+  '15min': '15min',
+  '1h': '1hour',
+  '1hour': '1hour',
+  '4h': '4hour',
+  '4hour': '4hour',
+  '1d': '1day',
+  '1D': '1day',
+  '1day': '1day',
+  '1w': '1week',
+  '1W': '1week',
+  '1week': '1week',
+  '1M': '1month',
+  '1month': '1month',
 };
 const ALLOWED_STOCK_QUOTE_TYPES = new Set(['EQUITY', 'ETF', 'INDEX', 'MUTUALFUND', 'FUTURE']);
 const STOCK_SYMBOL_REGEX = /^[A-Z0-9^][A-Z0-9.\-^]{0,19}$/;
@@ -157,6 +199,22 @@ function toYahooFinanceSymbol(symbol: string): string {
 }
 
 const DEFAULT_PRIORITY = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'BTCEUR'];
+const DEFAULT_KRAKEN_PRIORITY = [
+  'KRAKEN:XMR-USD',
+  'KRAKEN:XMR-USDT',
+  'KRAKEN:XMR-EUR',
+  'KRAKEN:BTC-USD',
+  'KRAKEN:ETH-USD',
+  'KRAKEN:SOL-USD',
+];
+const DEFAULT_KUCOIN_PRIORITY = [
+  'KUCOIN:XMR-USDT',
+  'KUCOIN:BTC-USDT',
+  'KUCOIN:ETH-USDT',
+  'KUCOIN:SOL-USDT',
+  'KUCOIN:XMR-USDC',
+  'KUCOIN:HYPE-USDT',
+];
 const DEFAULT_OKX_PRIORITY = ['OKX:LIT-USDT', 'OKX:BTC-USDT', 'OKX:ETH-USDT', 'OKX:SOL-USDT', 'OKX:HYPE-USDT', 'OKX:SUI-USDT'];
 const DEFAULT_EVM_NETWORKS: DexNetwork[] = ['eth', 'base', 'arbitrum', 'bsc'];
 
@@ -201,8 +259,9 @@ interface MarketPairRecord {
   quote: 'USDT' | 'USDC' | 'EUR' | 'USD';
   pricePrecision: number;
   volumePrecision: number;
-  source?: 'binance' | 'okx' | 'dex';
+  source?: 'binance' | 'kraken' | 'kucoin' | 'okx' | 'dex';
   instId?: string;
+  exchange?: string;
   name?: string;
   network?: DexNetwork;
   chainLabel?: string;
@@ -401,6 +460,35 @@ let okxPairsCache: {
 
 let okxTickersCache: {
   byInstId: Map<string, TickerSnapshot>;
+  cachedAt: number;
+} | null = null;
+
+interface KrakenPairMeta {
+  pair: MarketPairRecord;
+  upstreamKey: string;
+  altname: string;
+}
+
+let krakenPairsCache: {
+  pairs: MarketPairRecord[];
+  byPairId: Map<string, KrakenPairMeta>;
+  byUpstreamKey: Map<string, KrakenPairMeta>;
+  cachedAt: number;
+} | null = null;
+
+let krakenTickersCache: {
+  byPairId: Map<string, TickerSnapshot & { quoteVolume24h?: number }>;
+  cachedAt: number;
+} | null = null;
+
+let kucoinPairsCache: {
+  pairs: MarketPairRecord[];
+  byInstId: Map<string, MarketPairRecord>;
+  cachedAt: number;
+} | null = null;
+
+let kucoinTickersCache: {
+  byInstId: Map<string, TickerSnapshot & { quoteVolume24h?: number }>;
   cachedAt: number;
 } | null = null;
 
@@ -692,6 +780,575 @@ async function getOkxTickerSnapshots(): Promise<Map<string, TickerSnapshot>> {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+const KRAKEN_ASSET_ALIASES_SERVER: Record<string, string> = {
+  XBT: 'BTC',
+  XXBT: 'BTC',
+  XDG: 'DOGE',
+  XXDG: 'DOGE',
+  XETH: 'ETH',
+  XXMR: 'XMR',
+  XLTC: 'LTC',
+  XXRP: 'XRP',
+  XETC: 'ETC',
+  XXLM: 'XLM',
+  XZEC: 'ZEC',
+  XMLN: 'MLN',
+  XREP: 'REP',
+  ZUSD: 'USD',
+  ZEUR: 'EUR',
+  ZGBP: 'GBP',
+  ZJPY: 'JPY',
+  ZCAD: 'CAD',
+  ZAUD: 'AUD',
+};
+
+function normalizeKrakenAssetCodeServer(raw: string): string {
+  const upper = (raw || '').trim().toUpperCase();
+  if (!upper) return '';
+  if (KRAKEN_ASSET_ALIASES_SERVER[upper]) return KRAKEN_ASSET_ALIASES_SERVER[upper];
+  if (upper.length === 4 && (upper.startsWith('X') || upper.startsWith('Z'))) {
+    const stripped = upper.slice(1);
+    return KRAKEN_ASSET_ALIASES_SERVER[stripped] ?? stripped;
+  }
+  return upper;
+}
+
+interface KrakenAssetPairRaw {
+  altname?: string;
+  wsname?: string;
+  base?: string;
+  quote?: string;
+  status?: string;
+  pair_decimals?: number;
+  lot_decimals?: number;
+}
+
+interface KrakenTickerRaw {
+  c?: [string, string];
+  o?: string;
+  h?: [string, string];
+  l?: [string, string];
+  v?: [string, string];
+  p?: [string, string];
+}
+
+async function getKrakenPairs(forceRefresh = false): Promise<{
+  pairs: MarketPairRecord[];
+  byPairId: Map<string, KrakenPairMeta>;
+  byUpstreamKey: Map<string, KrakenPairMeta>;
+  cachedAt: number;
+}> {
+  const now = Date.now();
+  if (!forceRefresh && krakenPairsCache && now - krakenPairsCache.cachedAt < PAIRS_CACHE_TTL_MS) {
+    return krakenPairsCache;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 14000);
+  try {
+    const response = await fetch(`${KRAKEN_BASE_URL}/AssetPairs`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+    });
+    if (!response.ok) {
+      throw new Error(`Kraken AssetPairs HTTP ${response.status}`);
+    }
+    const payload = (await response.json()) as {
+      error?: string[];
+      result?: Record<string, KrakenAssetPairRaw>;
+    };
+    if ((payload.error && payload.error.length > 0) || !payload.result || typeof payload.result !== 'object') {
+      throw new Error(payload.error?.join('; ') || 'Kraken AssetPairs returned invalid payload');
+    }
+
+    const byPairId = new Map<string, KrakenPairMeta>();
+    const byUpstreamKey = new Map<string, KrakenPairMeta>();
+    const pairs: MarketPairRecord[] = [];
+
+    for (const [upstreamKey, info] of Object.entries(payload.result)) {
+      if (!info || upstreamKey.endsWith('.d')) continue;
+      if (info.status && info.status !== 'online') continue;
+
+      let base = '';
+      let quote = '';
+      if (typeof info.wsname === 'string' && info.wsname.includes('/')) {
+        const [rawBase, rawQuote] = info.wsname.split('/');
+        base = normalizeKrakenAssetCodeServer(rawBase);
+        quote = normalizeKrakenAssetCodeServer(rawQuote);
+      } else {
+        base = normalizeKrakenAssetCodeServer(info.base ?? '');
+        quote = normalizeKrakenAssetCodeServer(info.quote ?? '');
+      }
+
+      if (!base || !quote || !KRAKEN_ALLOWED_QUOTES.has(quote)) continue;
+      const pairId = `${base}-${quote}`;
+      if (!KRAKEN_PAIR_ID_REGEX.test(pairId)) continue;
+      if (byPairId.has(pairId)) continue;
+
+      const pricePrecision =
+        typeof info.pair_decimals === 'number' && Number.isFinite(info.pair_decimals)
+          ? Math.max(0, Math.min(8, Math.trunc(info.pair_decimals)))
+          : 2;
+      const volumePrecision =
+        typeof info.lot_decimals === 'number' && Number.isFinite(info.lot_decimals)
+          ? Math.max(0, Math.min(8, Math.trunc(info.lot_decimals)))
+          : 4;
+
+      const record: MarketPairRecord = {
+        symbol: `KRAKEN:${pairId}`,
+        instId: pairId,
+        base,
+        quote: quote as 'USD' | 'USDT' | 'USDC' | 'EUR',
+        pricePrecision,
+        volumePrecision,
+        source: 'kraken',
+        exchange: 'Kraken Spot',
+      };
+
+      const meta: KrakenPairMeta = {
+        pair: record,
+        upstreamKey,
+        altname: (info.altname ?? `${base}${quote}`).trim().toUpperCase(),
+      };
+      byPairId.set(pairId, meta);
+      byUpstreamKey.set(upstreamKey.toUpperCase(), meta);
+      if (meta.altname) {
+        byUpstreamKey.set(meta.altname, meta);
+      }
+      pairs.push(record);
+    }
+
+    const priority = new Map(DEFAULT_KRAKEN_PRIORITY.map((s, idx) => [s, idx]));
+    const quoteRank: Record<string, number> = { USD: 0, USDT: 1, USDC: 2, EUR: 3 };
+    pairs.sort((a, b) => {
+      const ap = priority.get(a.symbol);
+      const bp = priority.get(b.symbol);
+      if (ap !== undefined && bp !== undefined) return ap - bp;
+      if (ap !== undefined) return -1;
+      if (bp !== undefined) return 1;
+      if (a.quote !== b.quote) return (quoteRank[a.quote] ?? 9) - (quoteRank[b.quote] ?? 9);
+      return a.symbol.localeCompare(b.symbol);
+    });
+
+    krakenPairsCache = { pairs, byPairId, byUpstreamKey, cachedAt: now };
+    return krakenPairsCache;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getKrakenTickerSnapshots(): Promise<
+  Map<string, TickerSnapshot & { quoteVolume24h?: number }>
+> {
+  const now = Date.now();
+  if (krakenTickersCache && now - krakenTickersCache.cachedAt < KRAKEN_TICKERS_CACHE_TTL_MS) {
+    return krakenTickersCache.byPairId;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const [pairsData, response] = await Promise.all([
+      getKrakenPairs(),
+      fetch(`${KRAKEN_BASE_URL}/Ticker`, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+      }),
+    ]);
+    if (!response.ok) return krakenTickersCache?.byPairId ?? new Map();
+    const payload = (await response.json()) as {
+      error?: string[];
+      result?: Record<string, KrakenTickerRaw>;
+    };
+    if (!payload.result || typeof payload.result !== 'object') {
+      return krakenTickersCache?.byPairId ?? new Map();
+    }
+
+    const byPairId = new Map<string, TickerSnapshot & { quoteVolume24h?: number }>();
+    for (const [key, row] of Object.entries(payload.result)) {
+      const meta = pairsData.byUpstreamKey.get(key.toUpperCase());
+      if (!meta || !row) continue;
+      const price = Number(row.c?.[0]);
+      const open24h = Number(row.o);
+      const high24h = Number(row.h?.[1] ?? row.h?.[0]);
+      const low24h = Number(row.l?.[1] ?? row.l?.[0]);
+      const volume24h = Number(row.v?.[1] ?? row.v?.[0]);
+      const vwap24h = Number(row.p?.[1] ?? row.p?.[0]);
+      if (!Number.isFinite(price) || price <= 0) continue;
+      const change24h =
+        Number.isFinite(open24h) && open24h > 0 ? ((price - open24h) / open24h) * 100 : 0;
+      const quoteVolume24h =
+        Number.isFinite(volume24h) && volume24h >= 0
+          ? volume24h * (Number.isFinite(vwap24h) && vwap24h > 0 ? vwap24h : price)
+          : undefined;
+      byPairId.set(meta.pair.instId!, {
+        price,
+        change24h: Number.isFinite(change24h) ? change24h : 0,
+        high24h: Number.isFinite(high24h) && high24h > 0 ? high24h : undefined,
+        low24h: Number.isFinite(low24h) && low24h > 0 ? low24h : undefined,
+        volume24h: Number.isFinite(volume24h) && volume24h >= 0 ? volume24h : undefined,
+        quoteVolume24h,
+      });
+    }
+    krakenTickersCache = { byPairId, cachedAt: now };
+    return byPairId;
+  } catch {
+    return krakenTickersCache?.byPairId ?? new Map();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function normalizeKrakenOhlcRows(rows: unknown[]): OhlcBarRecord[] {
+  const bars: OhlcBarRecord[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 7) continue;
+    const tsSec = Number(row[0]);
+    const open = Number(row[1]);
+    const high = Number(row[2]);
+    const low = Number(row[3]);
+    const close = Number(row[4]);
+    const volume = Number(row[6]);
+
+    if (
+      !Number.isFinite(tsSec) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      continue;
+    }
+
+    bars.push({
+      timestamp: Math.trunc(tsSec) * 1000,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    });
+  }
+
+  bars.sort((a, b) => a.timestamp - b.timestamp);
+  const deduped: OhlcBarRecord[] = [];
+  for (const bar of bars) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
+async function fetchKrakenKlinesServer(
+  pairId: string,
+  intervalKey: string
+): Promise<{
+  bars: OhlcBarRecord[];
+  pricePrecision: number;
+  volumePrecision: number;
+  hasMore: boolean;
+}> {
+  const mapping = KRAKEN_INTERVAL_MAP[intervalKey];
+  if (!mapping) {
+    throw new Error(`Unsupported Kraken interval: ${intervalKey}`);
+  }
+  const pairsData = await getKrakenPairs();
+  const meta = pairsData.byPairId.get(pairId);
+  if (!meta) {
+    throw new Error(`Unsupported Kraken spot pair: ${pairId}`);
+  }
+
+  const url = new URL(`${KRAKEN_BASE_URL}/OHLC`);
+  url.searchParams.set('pair', meta.upstreamKey);
+  url.searchParams.set('interval', String(mapping.minutes));
+
+  const { status, data } = await fetchJsonWithTimeout(url.toString(), 12000);
+  if (status !== 200 || !data || typeof data !== 'object') {
+    throw new Error(`Kraken OHLC HTTP ${status}`);
+  }
+  const payload = data as {
+    error?: string[];
+    result?: Record<string, unknown>;
+  };
+  if ((payload.error && payload.error.length > 0) || !payload.result) {
+    throw new Error(payload.error?.join('; ') || 'Kraken OHLC returned invalid payload');
+  }
+
+  const seriesEntry = Object.entries(payload.result).find(
+    ([k, v]) => k !== 'last' && Array.isArray(v)
+  );
+  const rawRows = Array.isArray(seriesEntry?.[1]) ? seriesEntry![1] : [];
+  let bars = normalizeKrakenOhlcRows(rawRows);
+  if (mapping.aggregateMonthly) {
+    bars = aggregateDailyToMonthly(bars);
+  }
+
+  return {
+    bars,
+    pricePrecision: meta.pair.pricePrecision,
+    volumePrecision: meta.pair.volumePrecision,
+    hasMore: false,
+  };
+}
+
+interface KucoinSymbolRaw {
+  symbol?: string;
+  baseCurrency?: string;
+  quoteCurrency?: string;
+  enableTrading?: boolean;
+  priceIncrement?: string;
+  baseIncrement?: string;
+}
+
+interface KucoinTickerRaw {
+  symbol?: string;
+  last?: string;
+  changeRate?: string;
+  high?: string;
+  low?: string;
+  vol?: string;
+  volValue?: string;
+}
+
+async function getKucoinPairs(forceRefresh = false): Promise<{
+  pairs: MarketPairRecord[];
+  byInstId: Map<string, MarketPairRecord>;
+  cachedAt: number;
+}> {
+  const now = Date.now();
+  if (!forceRefresh && kucoinPairsCache && now - kucoinPairsCache.cachedAt < PAIRS_CACHE_TTL_MS) {
+    return kucoinPairsCache;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 14000);
+  try {
+    const response = await fetch(`${KUCOIN_BASE_URL}/symbols`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+    });
+    if (!response.ok) {
+      throw new Error(`KuCoin symbols HTTP ${response.status}`);
+    }
+    const payload = (await response.json()) as {
+      code?: string;
+      msg?: string;
+      data?: KucoinSymbolRaw[];
+    };
+    if (payload.code !== '200000' || !Array.isArray(payload.data)) {
+      throw new Error(payload.msg || 'KuCoin symbols returned invalid payload');
+    }
+
+    const seen = new Set<string>();
+    const pairs: MarketPairRecord[] = [];
+    for (const info of payload.data) {
+      if (!info || info.enableTrading === false) continue;
+      const instId = typeof info.symbol === 'string' ? info.symbol.trim().toUpperCase() : '';
+      const base =
+        typeof info.baseCurrency === 'string' ? info.baseCurrency.trim().toUpperCase() : '';
+      const quote =
+        typeof info.quoteCurrency === 'string' ? info.quoteCurrency.trim().toUpperCase() : '';
+      if (!instId || !base || !ALLOWED_QUOTES.has(quote)) continue;
+      if (!KUCOIN_INST_ID_REGEX.test(instId)) continue;
+      if (seen.has(instId)) continue;
+      seen.add(instId);
+
+      pairs.push({
+        symbol: `KUCOIN:${instId}`,
+        instId,
+        base,
+        quote: quote as 'USDT' | 'USDC' | 'EUR',
+        pricePrecision: stepSizeToPrecision(info.priceIncrement, 4),
+        volumePrecision: stepSizeToPrecision(info.baseIncrement, 4),
+        source: 'kucoin',
+        exchange: 'KuCoin Spot',
+      });
+    }
+
+    const priority = new Map(DEFAULT_KUCOIN_PRIORITY.map((s, idx) => [s, idx]));
+    const quoteRank: Record<string, number> = { USDT: 0, USDC: 1, EUR: 2 };
+    pairs.sort((a, b) => {
+      const ap = priority.get(a.symbol);
+      const bp = priority.get(b.symbol);
+      if (ap !== undefined && bp !== undefined) return ap - bp;
+      if (ap !== undefined) return -1;
+      if (bp !== undefined) return 1;
+      if (a.quote !== b.quote) return (quoteRank[a.quote] ?? 9) - (quoteRank[b.quote] ?? 9);
+      return a.symbol.localeCompare(b.symbol);
+    });
+
+    const byInstId = new Map(pairs.map((p) => [p.instId!, p]));
+    kucoinPairsCache = { pairs, byInstId, cachedAt: now };
+    return kucoinPairsCache;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getKucoinTickerSnapshots(): Promise<
+  Map<string, TickerSnapshot & { quoteVolume24h?: number }>
+> {
+  const now = Date.now();
+  if (kucoinTickersCache && now - kucoinTickersCache.cachedAt < KUCOIN_TICKERS_CACHE_TTL_MS) {
+    return kucoinTickersCache.byInstId;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(`${KUCOIN_BASE_URL}/market/allTickers`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'User-Agent': 'VinnieView/2.0' },
+    });
+    if (!response.ok) return kucoinTickersCache?.byInstId ?? new Map();
+    const payload = (await response.json()) as {
+      code?: string;
+      data?: { ticker?: KucoinTickerRaw[] };
+    };
+    if (payload.code !== '200000' || !Array.isArray(payload.data?.ticker)) {
+      return kucoinTickersCache?.byInstId ?? new Map();
+    }
+
+    const byInstId = new Map<string, TickerSnapshot & { quoteVolume24h?: number }>();
+    for (const row of payload.data.ticker) {
+      const instId = typeof row?.symbol === 'string' ? row.symbol.trim().toUpperCase() : '';
+      const price = Number(row?.last);
+      const changeRate = Number(row?.changeRate);
+      const high24h = Number(row?.high);
+      const low24h = Number(row?.low);
+      const volume24h = Number(row?.vol);
+      const quoteVolume24h = Number(row?.volValue);
+      if (!instId || !Number.isFinite(price) || price <= 0) continue;
+      byInstId.set(instId, {
+        price,
+        change24h: Number.isFinite(changeRate) ? changeRate * 100 : 0,
+        high24h: Number.isFinite(high24h) && high24h > 0 ? high24h : undefined,
+        low24h: Number.isFinite(low24h) && low24h > 0 ? low24h : undefined,
+        volume24h: Number.isFinite(volume24h) && volume24h >= 0 ? volume24h : undefined,
+        quoteVolume24h:
+          Number.isFinite(quoteVolume24h) && quoteVolume24h >= 0 ? quoteVolume24h : undefined,
+      });
+    }
+    kucoinTickersCache = { byInstId, cachedAt: now };
+    return byInstId;
+  } catch {
+    return kucoinTickersCache?.byInstId ?? new Map();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function normalizeKucoinCandleRows(rows: unknown[]): OhlcBarRecord[] {
+  const bars: OhlcBarRecord[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const tsSec = Number(row[0]);
+    const open = Number(row[1]);
+    const close = Number(row[2]);
+    const high = Number(row[3]);
+    const low = Number(row[4]);
+    const volume = Number(row[5]);
+
+    if (
+      !Number.isFinite(tsSec) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      continue;
+    }
+
+    bars.push({
+      timestamp: Math.trunc(tsSec) * 1000,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+    });
+  }
+
+  bars.sort((a, b) => a.timestamp - b.timestamp);
+  const deduped: OhlcBarRecord[] = [];
+  for (const bar of bars) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && prev.timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
+async function fetchKucoinKlinesServer(
+  instId: string,
+  intervalKey: string,
+  endTimeMs?: number
+): Promise<{
+  bars: OhlcBarRecord[];
+  pricePrecision: number;
+  volumePrecision: number;
+  hasMore: boolean;
+}> {
+  const mappedType = KUCOIN_INTERVAL_MAP[intervalKey];
+  if (!mappedType) {
+    throw new Error(`Unsupported KuCoin interval: ${intervalKey}`);
+  }
+  const pairsData = await getKucoinPairs();
+  const matched = pairsData.byInstId.get(instId);
+  if (!matched) {
+    throw new Error(`Unsupported KuCoin spot pair: ${instId}`);
+  }
+
+  const stepSecondsByInterval: Record<string, number> = {
+    '1m': 60,
+    '5m': 300,
+    '15m': 900,
+    '1h': 3600,
+    '4h': 14400,
+    '1d': 86400,
+    '1w': 604800,
+    '1M': 2592000,
+  };
+  const stepSec = stepSecondsByInterval[intervalKey] ?? 86400;
+  const endSec =
+    endTimeMs !== undefined && Number.isFinite(endTimeMs) && endTimeMs > 0
+      ? Math.max(1, Math.floor(endTimeMs / 1000))
+      : Math.floor(Date.now() / 1000);
+  // Request up to 1,450 bars per KuCoin page (KuCoin caps at 1,500; omitting startAt only returns 100)
+  const startSec = Math.max(0, endSec - stepSec * 1450);
+
+  const url = new URL(`${KUCOIN_BASE_URL}/market/candles`);
+  url.searchParams.set('type', mappedType);
+  url.searchParams.set('symbol', instId);
+  url.searchParams.set('startAt', String(startSec));
+  url.searchParams.set('endAt', String(endSec));
+
+  const { status, data } = await fetchJsonWithTimeout(url.toString(), 12000);
+  if (status !== 200 || !data || typeof data !== 'object') {
+    throw new Error(`KuCoin candles HTTP ${status}`);
+  }
+  const payload = data as { code?: string; msg?: string; data?: unknown[] };
+  if (payload.code !== '200000' || !Array.isArray(payload.data)) {
+    throw new Error(payload.msg || 'KuCoin candles returned invalid payload');
+  }
+
+  const bars = normalizeKucoinCandleRows(payload.data);
+  const hasMore = payload.data.length >= 200 && bars.length > 0;
+  return {
+    bars,
+    pricePrecision: matched.pricePrecision,
+    volumePrecision: matched.volumePrecision,
+    hasMore,
+  };
 }
 
 function normalizeBinanceKlineRows(rows: unknown[]): OhlcBarRecord[] {
@@ -1075,9 +1732,12 @@ async function searchDexTokens(
   query: string,
   requestedNetwork?: DexNetwork
 ): Promise<MarketPairRecord[]> {
-  const cleanQuery = query.trim();
+  const rawTrimmed = query.trim();
+  const explicitPrefixMatch = /^(dex|ca):(.*)$/i.exec(rawTrimmed);
+  const cleanQuery = explicitPrefixMatch ? explicitPrefixMatch[2].trim() : rawTrimmed;
   const isEvmAddress = /^0x[a-fA-F0-9]{40}$/.test(cleanQuery);
   const isSolanaMint = !isEvmAddress && /^[1-9A-HJ-NP-Za-km-z]{32,48}$/.test(cleanQuery);
+  const isAddressSearch = isEvmAddress || isSolanaMint;
   const cacheKey = `${requestedNetwork ?? 'all'}:${isSolanaMint ? cleanQuery : cleanQuery.toLowerCase()}`;
   const now = Date.now();
   const cached = dexSearchCache.get(cacheKey);
@@ -1087,7 +1747,7 @@ async function searchDexTokens(
 
   let results: MarketPairRecord[] = [];
 
-  if (isEvmAddress || isSolanaMint) {
+  if (isAddressSearch) {
     const networksToQuery: DexNetwork[] = isSolanaMint
       ? ['solana']
       : requestedNetwork && requestedNetwork !== 'solana'
@@ -1145,7 +1805,10 @@ async function searchDexTokens(
             (p) => DS_CHAIN_TO_NETWORK.get((p.chainId ?? '').toLowerCase()) === requestedNetwork
           )
         : searchPayload.pairs;
-      results = normalizeDexScreenerPairs(filtered, cleanQuery);
+      // Filter out low-liquidity meme wrappers (< $50k liquidity) on general ticker searches
+      results = normalizeDexScreenerPairs(filtered, cleanQuery).filter(
+        (pair) => (pair.liquidityUsd ?? 0) >= DEX_SEARCH_MIN_LIQUIDITY_USD
+      );
     }
   }
 
@@ -1736,13 +2399,23 @@ const PORTFOLIO_24H_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
 const PORTFOLIO_LONG_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const FX_RATE_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const BINANCE_SYMBOL_REGEX = /^[A-Z0-9]{1,16}(USDT|USDC|EUR)$/;
+const KRAKEN_SYMBOL_REGEX = /^KRAKEN:([A-Z0-9]{1,20}-(USD|USDT|USDC|EUR))$/;
+const KUCOIN_SYMBOL_REGEX = /^KUCOIN:([A-Z0-9]{1,20}-(USDT|USDC|EUR))$/;
 const OKX_SYMBOL_REGEX = /^OKX:([A-Z0-9]{1,20}-(USDT|USDC|EUR))$/;
 const CURRENCY_CODE_REGEX = /^[A-Z]{3,6}$/;
 
 function normalizeBinanceSymbolServer(raw: string): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.startsWith('DEX:') || trimmed.startsWith('OKX:')) return null;
+  if (
+    !trimmed ||
+    trimmed.startsWith('DEX:') ||
+    trimmed.startsWith('KRAKEN:') ||
+    trimmed.startsWith('KUCOIN:') ||
+    trimmed.startsWith('OKX:')
+  ) {
+    return null;
+  }
   const upper = trimmed.toUpperCase();
   if (upper.includes('/')) {
     const parts = upper.split('/');
@@ -1823,6 +2496,8 @@ function isValidAnalyticsSymbol(symbol: string): boolean {
   if (!symbol || symbol.length > 110) return false;
   return (
     normalizeBinanceSymbolServer(symbol) !== null ||
+    KRAKEN_SYMBOL_REGEX.test(symbol) ||
+    KUCOIN_SYMBOL_REGEX.test(symbol) ||
     OKX_SYMBOL_REGEX.test(symbol) ||
     DEX_SYMBOL_REGEX.test(symbol) ||
     isYahooInstrumentSymbol(symbol)
@@ -1913,7 +2588,35 @@ async function fetchPortfolioSymbolBars(
     return bars;
   }
 
-  // 2. OKX Spot pair
+  // 2a. Kraken Spot pair
+  const krakenMatch = KRAKEN_SYMBOL_REGEX.exec(symbol);
+  if (krakenMatch) {
+    const intervalKey = granularity === 'hourly' ? '1h' : '1d';
+    try {
+      const res = await fetchKrakenKlinesServer(krakenMatch[1], intervalKey);
+      bars = res.bars;
+    } catch {
+      bars = [];
+    }
+    setPortfolioCandleCache(cacheKey, bars, ttlMs);
+    return bars;
+  }
+
+  // 2b. KuCoin Spot pair
+  const kucoinMatch = KUCOIN_SYMBOL_REGEX.exec(symbol);
+  if (kucoinMatch) {
+    const intervalKey = granularity === 'hourly' ? '1h' : '1d';
+    try {
+      const res = await fetchKucoinKlinesServer(kucoinMatch[1], intervalKey);
+      bars = res.bars;
+    } catch {
+      bars = [];
+    }
+    setPortfolioCandleCache(cacheKey, bars, ttlMs);
+    return bars;
+  }
+
+  // 2c. OKX Spot pair
   const okxMatch = OKX_SYMBOL_REGEX.exec(symbol);
   if (okxMatch) {
     const instId = okxMatch[1];
@@ -2224,6 +2927,8 @@ function isValidServerAlertSymbol(symbol: string): boolean {
   if (!trimmed || trimmed.length > 110) return false;
   if (DEX_SYMBOL_REGEX.test(trimmed)) return true;
   const upper = trimmed.toUpperCase();
+  if (KRAKEN_SYMBOL_REGEX.test(upper)) return true;
+  if (KUCOIN_SYMBOL_REGEX.test(upper)) return true;
   if (OKX_SYMBOL_REGEX.test(upper)) return true;
   if (normalizeBinanceSymbolServer(upper) !== null) return true;
   if (isYahooInstrumentSymbol(upper)) return true;
@@ -3126,6 +3831,8 @@ async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<stri
   if (uniqueSymbols.length === 0) return quotes;
 
   const binanceSymbols: string[] = [];
+  const krakenSymbols: string[] = [];
+  const kucoinSymbols: string[] = [];
   const okxSymbols: string[] = [];
   const dexSymbols: string[] = [];
   const yahooSymbols: string[] = [];
@@ -3133,6 +3840,8 @@ async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<stri
   for (const sym of uniqueSymbols) {
     const source = resolveServerAlertSource(sym);
     if (source === 'binance') binanceSymbols.push(sym);
+    else if (source === 'kraken') krakenSymbols.push(sym);
+    else if (source === 'kucoin') kucoinSymbols.push(sym);
     else if (source === 'okx') okxSymbols.push(sym);
     else if (source === 'dex') dexSymbols.push(sym);
     else yahooSymbols.push(sym);
@@ -3189,7 +3898,55 @@ async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<stri
     );
   }
 
-  // 2. OKX
+  // 2a. Kraken Spot
+  if (krakenSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const snapshots = await getKrakenTickerSnapshots();
+          for (const sym of krakenSymbols) {
+            const match = KRAKEN_SYMBOL_REGEX.exec(sym.trim().toUpperCase());
+            if (!match) continue;
+            const snap = snapshots.get(match[1]);
+            if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+              quotes.set(sym, {
+                price: snap.price,
+                changePct24h: Number.isFinite(snap.change24h) ? snap.change24h : null,
+              });
+            }
+          }
+        } catch {
+          // Ignore transient Kraken error
+        }
+      })()
+    );
+  }
+
+  // 2b. KuCoin Spot
+  if (kucoinSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const snapshots = await getKucoinTickerSnapshots();
+          for (const sym of kucoinSymbols) {
+            const match = KUCOIN_SYMBOL_REGEX.exec(sym.trim().toUpperCase());
+            if (!match) continue;
+            const snap = snapshots.get(match[1]);
+            if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+              quotes.set(sym, {
+                price: snap.price,
+                changePct24h: Number.isFinite(snap.change24h) ? snap.change24h : null,
+              });
+            }
+          }
+        } catch {
+          // Ignore transient KuCoin error
+        }
+      })()
+    );
+  }
+
+  // 2c. OKX
   if (okxSymbols.length > 0) {
     tasks.push(
       (async () => {
@@ -3352,6 +4109,8 @@ async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<stri
   if (uniqueSymbols.length === 0) return prices;
 
   const binanceSymbols: string[] = [];
+  const krakenSymbols: string[] = [];
+  const kucoinSymbols: string[] = [];
   const okxSymbols: string[] = [];
   const dexSymbols: string[] = [];
   const yahooSymbols: string[] = [];
@@ -3359,6 +4118,8 @@ async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<stri
   for (const sym of uniqueSymbols) {
     const source = resolveServerAlertSource(sym);
     if (source === 'binance') binanceSymbols.push(sym);
+    else if (source === 'kraken') krakenSymbols.push(sym);
+    else if (source === 'kucoin') kucoinSymbols.push(sym);
     else if (source === 'okx') okxSymbols.push(sym);
     else if (source === 'dex') dexSymbols.push(sym);
     else yahooSymbols.push(sym);
@@ -3407,7 +4168,49 @@ async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<stri
     );
   }
 
-  // 2. OKX (1 snapshot fetch for all OKX alerts)
+  // 2a. Kraken Spot (1 snapshot fetch for all Kraken alerts)
+  if (krakenSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const snapshots = await getKrakenTickerSnapshots();
+          for (const sym of krakenSymbols) {
+            const match = KRAKEN_SYMBOL_REGEX.exec(sym.trim().toUpperCase());
+            if (!match) continue;
+            const snap = snapshots.get(match[1]);
+            if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+              prices.set(sym, snap.price);
+            }
+          }
+        } catch {
+          // Ignore transient Kraken error
+        }
+      })()
+    );
+  }
+
+  // 2b. KuCoin Spot (1 snapshot fetch for all KuCoin alerts)
+  if (kucoinSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const snapshots = await getKucoinTickerSnapshots();
+          for (const sym of kucoinSymbols) {
+            const match = KUCOIN_SYMBOL_REGEX.exec(sym.trim().toUpperCase());
+            if (!match) continue;
+            const snap = snapshots.get(match[1]);
+            if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+              prices.set(sym, snap.price);
+            }
+          }
+        } catch {
+          // Ignore transient KuCoin error
+        }
+      })()
+    );
+  }
+
+  // 2c. OKX (1 snapshot fetch for all OKX alerts)
   if (okxSymbols.length > 0) {
     tasks.push(
       (async () => {
@@ -3581,6 +4384,18 @@ async function fetchAlertTimeframeBars(
         const res = await enqueueDexAnalyticsFetch(() =>
           fetchDexKlines(network, poolAddress, timeframe)
         );
+        bars = res.bars;
+      }
+    } else if (source === 'kraken') {
+      const krakenMatch = KRAKEN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+      if (krakenMatch) {
+        const res = await fetchKrakenKlinesServer(krakenMatch[1], timeframe);
+        bars = res.bars;
+      }
+    } else if (source === 'kucoin') {
+      const kucoinMatch = KUCOIN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+      if (kucoinMatch) {
+        const res = await fetchKucoinKlinesServer(kucoinMatch[1], timeframe);
         bars = res.bars;
       }
     } else if (source === 'okx') {
@@ -4179,6 +4994,330 @@ async function startServer() {
       const message = error instanceof Error ? error.message : 'Failed to fetch OKX candles';
       console.error('[GET /api/okx/klines]', rawInstParam, mappedBar, message);
       res.status(502).json({ error: `Unable to fetch historical candle data for ${rawInstParam}.` });
+    }
+  });
+
+  app.get('/api/kraken/pairs', async (_req, res) => {
+    try {
+      const [data, tickers] = await Promise.all([
+        getKrakenPairs(),
+        getKrakenTickerSnapshots(),
+      ]);
+      const enriched = data.pairs.map((p) => {
+        const snap = p.instId ? tickers.get(p.instId) : undefined;
+        if (!snap) return p;
+        return {
+          ...p,
+          priceUsd: snap.price,
+          change24h: snap.change24h,
+          high24h: snap.high24h,
+          low24h: snap.low24h,
+          volume24hUsd: snap.quoteVolume24h ?? snap.volume24h,
+        };
+      });
+      res.setHeader('Cache-Control', 'public, max-age=20');
+      res.json({
+        pairs: enriched,
+        cachedAt: data.cachedAt,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch Kraken pairs';
+      console.error('[GET /api/kraken/pairs]', message);
+      res.status(502).json({ error: 'Unable to load Kraken spot pairs right now.' });
+    }
+  });
+
+  app.get('/api/kraken/tickers', async (req, res) => {
+    const rawList = typeof req.query.symbols === 'string' ? req.query.symbols : '';
+    const requested = rawList
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => KRAKEN_SYMBOL_REGEX.test(s))
+      .slice(0, 60);
+
+    if (requested.length === 0) {
+      res.json({ quotes: {} });
+      return;
+    }
+
+    try {
+      const snapshots = await getKrakenTickerSnapshots();
+      const now = Date.now();
+      const quotes: Record<
+        string,
+        {
+          symbol: string;
+          price: number;
+          changePct: number;
+          high24h?: number;
+          low24h?: number;
+          volume24h?: number;
+          exchange: string;
+          updatedAt: number;
+        }
+      > = {};
+
+      for (const sym of requested) {
+        const match = KRAKEN_SYMBOL_REGEX.exec(sym);
+        if (!match) continue;
+        const snap = snapshots.get(match[1]);
+        if (!snap) continue;
+        quotes[sym] = {
+          symbol: sym,
+          price: snap.price,
+          changePct: snap.change24h,
+          high24h: snap.high24h,
+          low24h: snap.low24h,
+          volume24h: snap.volume24h,
+          exchange: 'Kraken Spot',
+          updatedAt: now,
+        };
+      }
+
+      res.setHeader('Cache-Control', 'public, max-age=5');
+      res.json({ quotes });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch Kraken tickers';
+      console.error('[GET /api/kraken/tickers]', message);
+      res.status(502).json({ error: 'Unable to fetch Kraken quotes right now.' });
+    }
+  });
+
+  app.get('/api/kraken/klines', async (req, res) => {
+    const rawPairParam =
+      typeof req.query.pair === 'string'
+        ? req.query.pair.trim().toUpperCase().replace(/^KRAKEN:/, '')
+        : typeof req.query.symbol === 'string'
+          ? req.query.symbol.trim().toUpperCase().replace(/^KRAKEN:/, '')
+          : '';
+    const rawInterval =
+      typeof req.query.interval === 'string' ? req.query.interval.trim() : '1h';
+
+    if (!KRAKEN_PAIR_ID_REGEX.test(rawPairParam)) {
+      res.status(400).json({ error: 'Invalid Kraken pair parameter.' });
+      return;
+    }
+
+    if (!KRAKEN_INTERVAL_MAP[rawInterval]) {
+      res.status(400).json({
+        error: 'Invalid Kraken interval parameter. Allowed: 1m, 5m, 15m, 1h, 4h, 1d, 1w, 1M.',
+      });
+      return;
+    }
+
+    const canonicalSymbol = `KRAKEN:${rawPairParam}`;
+    const cacheKey = `${canonicalSymbol}:${rawInterval}:latest`;
+    const now = Date.now();
+    const cached = klinesCache.get(cacheKey);
+    if (cached && now - cached.cachedAt < cached.ttl) {
+      res.json({
+        symbol: canonicalSymbol,
+        pair: rawPairParam,
+        interval: rawInterval,
+        pricePrecision: cached.pricePrecision,
+        volumePrecision: cached.volumePrecision,
+        hasMore: false,
+        bars: cached.bars,
+      });
+      return;
+    }
+
+    try {
+      const result = await fetchKrakenKlinesServer(rawPairParam, rawInterval);
+      if (klinesCache.size > 240) {
+        const oldestKey = klinesCache.keys().next().value;
+        if (oldestKey) klinesCache.delete(oldestKey);
+      }
+      klinesCache.set(cacheKey, {
+        bars: result.bars,
+        pricePrecision: result.pricePrecision,
+        volumePrecision: result.volumePrecision,
+        hasMore: false,
+        cachedAt: now,
+        ttl: KRAKEN_LATEST_KLINES_CACHE_TTL_MS,
+      });
+
+      res.json({
+        symbol: canonicalSymbol,
+        pair: rawPairParam,
+        interval: rawInterval,
+        pricePrecision: result.pricePrecision,
+        volumePrecision: result.volumePrecision,
+        hasMore: false,
+        bars: result.bars,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch Kraken candles';
+      console.error('[GET /api/kraken/klines]', rawPairParam, rawInterval, message);
+      res.status(502).json({ error: `Unable to fetch Kraken candle data for ${rawPairParam}.` });
+    }
+  });
+
+  app.get('/api/kucoin/pairs', async (_req, res) => {
+    try {
+      const [data, tickers] = await Promise.all([
+        getKucoinPairs(),
+        getKucoinTickerSnapshots(),
+      ]);
+      const enriched = data.pairs.map((p) => {
+        const snap = p.instId ? tickers.get(p.instId) : undefined;
+        if (!snap) return p;
+        return {
+          ...p,
+          priceUsd: snap.price,
+          change24h: snap.change24h,
+          high24h: snap.high24h,
+          low24h: snap.low24h,
+          volume24hUsd: snap.quoteVolume24h ?? snap.volume24h,
+        };
+      });
+      res.setHeader('Cache-Control', 'public, max-age=20');
+      res.json({
+        pairs: enriched,
+        cachedAt: data.cachedAt,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch KuCoin pairs';
+      console.error('[GET /api/kucoin/pairs]', message);
+      res.status(502).json({ error: 'Unable to load KuCoin spot pairs right now.' });
+    }
+  });
+
+  app.get('/api/kucoin/tickers', async (req, res) => {
+    const rawList = typeof req.query.symbols === 'string' ? req.query.symbols : '';
+    const requested = rawList
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => KUCOIN_SYMBOL_REGEX.test(s))
+      .slice(0, 60);
+
+    if (requested.length === 0) {
+      res.json({ quotes: {} });
+      return;
+    }
+
+    try {
+      const snapshots = await getKucoinTickerSnapshots();
+      const now = Date.now();
+      const quotes: Record<
+        string,
+        {
+          symbol: string;
+          price: number;
+          changePct: number;
+          high24h?: number;
+          low24h?: number;
+          volume24h?: number;
+          exchange: string;
+          updatedAt: number;
+        }
+      > = {};
+
+      for (const sym of requested) {
+        const match = KUCOIN_SYMBOL_REGEX.exec(sym);
+        if (!match) continue;
+        const snap = snapshots.get(match[1]);
+        if (!snap) continue;
+        quotes[sym] = {
+          symbol: sym,
+          price: snap.price,
+          changePct: snap.change24h,
+          high24h: snap.high24h,
+          low24h: snap.low24h,
+          volume24h: snap.volume24h,
+          exchange: 'KuCoin Spot',
+          updatedAt: now,
+        };
+      }
+
+      res.setHeader('Cache-Control', 'public, max-age=5');
+      res.json({ quotes });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch KuCoin tickers';
+      console.error('[GET /api/kucoin/tickers]', message);
+      res.status(502).json({ error: 'Unable to fetch KuCoin quotes right now.' });
+    }
+  });
+
+  app.get('/api/kucoin/klines', async (req, res) => {
+    const rawInstParam =
+      typeof req.query.instId === 'string'
+        ? req.query.instId.trim().toUpperCase().replace(/^KUCOIN:/, '')
+        : typeof req.query.symbol === 'string'
+          ? req.query.symbol.trim().toUpperCase().replace(/^KUCOIN:/, '')
+          : '';
+    const rawInterval =
+      typeof req.query.interval === 'string' ? req.query.interval.trim() : '1h';
+    const rawEndTime = req.query.endTime !== undefined ? Number(req.query.endTime) : undefined;
+
+    if (!KUCOIN_INST_ID_REGEX.test(rawInstParam)) {
+      res.status(400).json({ error: 'Invalid KuCoin symbol parameter.' });
+      return;
+    }
+
+    if (!KUCOIN_INTERVAL_MAP[rawInterval]) {
+      res.status(400).json({
+        error: 'Invalid KuCoin interval parameter. Allowed: 1m, 5m, 15m, 1h, 4h, 1d, 1w, 1M.',
+      });
+      return;
+    }
+
+    if (
+      rawEndTime !== undefined &&
+      (!Number.isFinite(rawEndTime) || rawEndTime <= 0 || rawEndTime > 9_999_999_999_999)
+    ) {
+      res.status(400).json({ error: 'Invalid endTime parameter.' });
+      return;
+    }
+
+    const endTimeInt = rawEndTime !== undefined ? Math.trunc(rawEndTime) : undefined;
+    const canonicalSymbol = `KUCOIN:${rawInstParam}`;
+    const cacheKey = `${canonicalSymbol}:${rawInterval}:${endTimeInt ?? 'latest'}`;
+    const now = Date.now();
+    const cached = klinesCache.get(cacheKey);
+    if (cached && now - cached.cachedAt < cached.ttl) {
+      res.json({
+        symbol: canonicalSymbol,
+        instId: rawInstParam,
+        interval: rawInterval,
+        pricePrecision: cached.pricePrecision,
+        volumePrecision: cached.volumePrecision,
+        hasMore: Boolean(cached.hasMore),
+        bars: cached.bars,
+      });
+      return;
+    }
+
+    try {
+      const result = await fetchKucoinKlinesServer(rawInstParam, rawInterval, endTimeInt);
+      const ttl =
+        endTimeInt !== undefined ? HISTORY_KLINES_CACHE_TTL_MS : KUCOIN_LATEST_KLINES_CACHE_TTL_MS;
+      if (klinesCache.size > 240) {
+        const oldestKey = klinesCache.keys().next().value;
+        if (oldestKey) klinesCache.delete(oldestKey);
+      }
+      klinesCache.set(cacheKey, {
+        bars: result.bars,
+        pricePrecision: result.pricePrecision,
+        volumePrecision: result.volumePrecision,
+        hasMore: result.hasMore,
+        cachedAt: now,
+        ttl,
+      });
+
+      res.json({
+        symbol: canonicalSymbol,
+        instId: rawInstParam,
+        interval: rawInterval,
+        pricePrecision: result.pricePrecision,
+        volumePrecision: result.volumePrecision,
+        hasMore: result.hasMore,
+        bars: result.bars,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch KuCoin candles';
+      console.error('[GET /api/kucoin/klines]', rawInstParam, rawInterval, message);
+      res.status(502).json({ error: `Unable to fetch KuCoin candle data for ${rawInstParam}.` });
     }
   });
 
@@ -6057,6 +7196,16 @@ async function startServer() {
 
   function extractCryptoBaseTicker(symbol: string): string | null {
     const trimmed = symbol.trim().toUpperCase();
+    const krakenMatch = KRAKEN_SYMBOL_REGEX.exec(trimmed);
+    if (krakenMatch) {
+      const base = krakenMatch[1].split('-')[0];
+      return base || null;
+    }
+    const kucoinMatch = KUCOIN_SYMBOL_REGEX.exec(trimmed);
+    if (kucoinMatch) {
+      const base = kucoinMatch[1].split('-')[0];
+      return base || null;
+    }
     const okxMatch = OKX_SYMBOL_REGEX.exec(trimmed);
     if (okxMatch) {
       const base = okxMatch[1].split('-')[0];
@@ -6092,6 +7241,26 @@ async function startServer() {
           fetchDexKlines(network, poolAddress, '1d')
         );
         bars = res.bars;
+      }
+    } else if (source === 'kraken') {
+      const krakenMatch = KRAKEN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+      if (krakenMatch) {
+        try {
+          const res = await fetchKrakenKlinesServer(krakenMatch[1], '1d');
+          bars = res.bars;
+        } catch {
+          bars = [];
+        }
+      }
+    } else if (source === 'kucoin') {
+      const kucoinMatch = KUCOIN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+      if (kucoinMatch) {
+        try {
+          const res = await fetchKucoinKlinesServer(kucoinMatch[1], '1d');
+          bars = res.bars;
+        } catch {
+          bars = [];
+        }
       }
     } else if (source === 'okx') {
       const okxMatch = OKX_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
@@ -6211,7 +7380,12 @@ async function startServer() {
       updatedAt: now,
     };
 
-    if (source === 'binance' || source === 'okx') {
+    if (
+      source === 'binance' ||
+      source === 'kraken' ||
+      source === 'kucoin' ||
+      source === 'okx'
+    ) {
       const baseTicker = extractCryptoBaseTicker(symbol);
       let marketCap: number | null = null;
       let fdv: number | null = null;
@@ -6294,6 +7468,30 @@ async function startServer() {
             // ignore
           }
         }
+      } else if (source === 'kraken') {
+        const krakenMatch = KRAKEN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+        if (krakenMatch) {
+          try {
+            const snapshots = await getKrakenTickerSnapshots();
+            const snap = snapshots.get(krakenMatch[1]);
+            const qv = snap?.quoteVolume24h ?? null;
+            if (qv !== null && Number.isFinite(qv) && qv > 0) exchangeVol = qv;
+          } catch {
+            // ignore
+          }
+        }
+      } else if (source === 'kucoin') {
+        const kucoinMatch = KUCOIN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+        if (kucoinMatch) {
+          try {
+            const snapshots = await getKucoinTickerSnapshots();
+            const snap = snapshots.get(kucoinMatch[1]);
+            const qv = snap?.quoteVolume24h ?? null;
+            if (qv !== null && Number.isFinite(qv) && qv > 0) exchangeVol = qv;
+          } catch {
+            // ignore
+          }
+        }
       } else if (source === 'okx') {
         const okxMatch = OKX_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
         if (okxMatch) {
@@ -6319,10 +7517,19 @@ async function startServer() {
           ? volume24h / marketCap
           : null;
 
+      const exchangeName =
+        source === 'kraken'
+          ? 'Kraken Spot'
+          : source === 'kucoin'
+            ? 'KuCoin Spot'
+            : source === 'okx'
+              ? 'OKX'
+              : 'Binance';
+
       stats = {
         symbol,
         name,
-        exchange: source === 'okx' ? 'OKX' : 'Binance',
+        exchange: exchangeName,
         currency: 'USD',
         volume24h,
         dollarVolume24h: volume24h,

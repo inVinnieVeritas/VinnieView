@@ -25,8 +25,10 @@ function makeAlert(overrides: Partial<PriceAlert> = {}): PriceAlert {
   };
 }
 
-test('resolveAlertSource identifies all 4 market feeds accurately', () => {
+test('resolveAlertSource identifies all market feeds accurately', () => {
   assert.equal(resolveAlertSource('BTCUSDT'), 'binance');
+  assert.equal(resolveAlertSource('KRAKEN:XMR-USD'), 'kraken');
+  assert.equal(resolveAlertSource('KUCOIN:XMR-USDT'), 'kucoin');
   assert.equal(resolveAlertSource('OKX:LIT-USDT'), 'okx');
   assert.equal(
     resolveAlertSource('DEX:solana:GRASS:4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R'),

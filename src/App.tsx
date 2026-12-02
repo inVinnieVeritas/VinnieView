@@ -75,6 +75,8 @@ import {
   formatSymbolDisplay,
   inferPricePrecision,
   isDexSymbol,
+  isKrakenSymbol,
+  isKucoinSymbol,
   isStockSymbol,
 } from './utils/market';
 import { showLocalPriceAlertNotification } from './utils/pwa';
@@ -154,6 +156,8 @@ function VinnieViewApp() {
   const [mobileTab, setMobileTab] = useState<MobileTabId>('chart');
 
   const [pairs, setPairs] = useState<MarketPair[]>([]);
+  const [krakenPairs, setKrakenPairs] = useState<MarketPair[]>([]);
+  const [kucoinPairs, setKucoinPairs] = useState<MarketPair[]>([]);
   const [okxPairs, setOkxPairs] = useState<MarketPair[]>([]);
   const [dexPairs, setDexPairs] = useState<Record<string, MarketPair>>({});
   const [stockMeta, setStockMeta] = useState<Record<string, StockSearchResult>>({});
@@ -240,7 +244,7 @@ function VinnieViewApp() {
     return () => mq.removeEventListener('change', handleChange);
   }, []);
 
-  // Fetch tradable Binance + OKX spot pairs (USDT, USDC, EUR) from backend
+  // Fetch tradable Binance + Kraken + KuCoin + OKX spot pairs from backend
   useEffect(() => {
     let active = true;
     setLoadingPairs(true);
@@ -257,6 +261,32 @@ function VinnieViewApp() {
         })
         .catch((err) => {
           console.error('Failed to load Binance pairs:', err);
+        }),
+      fetch('/api/kraken/pairs')
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json() as Promise<{ pairs?: MarketPair[] }>;
+        })
+        .then((data) => {
+          if (active && Array.isArray(data.pairs)) {
+            setKrakenPairs(data.pairs);
+          }
+        })
+        .catch((err) => {
+          console.error('Failed to load Kraken pairs:', err);
+        }),
+      fetch('/api/kucoin/pairs')
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json() as Promise<{ pairs?: MarketPair[] }>;
+        })
+        .then((data) => {
+          if (active && Array.isArray(data.pairs)) {
+            setKucoinPairs(data.pairs);
+          }
+        })
+        .catch((err) => {
+          console.error('Failed to load KuCoin pairs:', err);
         }),
       fetch('/api/okx/pairs')
         .then((res) => {
@@ -353,6 +383,82 @@ function VinnieViewApp() {
       window.clearInterval(timer);
     };
   }, [dexTickerKey]);
+
+  // Poll live Kraken Spot quotes every 10s for any tracked Kraken symbols
+  const krakenTickerKey = useMemo(
+    () =>
+      allTrackedSymbols
+        .filter((s) => isKrakenSymbol(s))
+        .sort()
+        .join(','),
+    [allTrackedSymbols]
+  );
+
+  useEffect(() => {
+    if (!krakenTickerKey) return;
+    let active = true;
+
+    const fetchKrakenQuotes = async () => {
+      try {
+        const res = await fetch(`/api/kraken/tickers?symbols=${encodeURIComponent(krakenTickerKey)}`);
+        if (!res.ok) return;
+        const payload = (await res.json()) as { quotes?: Record<string, TickerQuote> };
+        if (active && payload.quotes && typeof payload.quotes === 'object') {
+          setQuotes((prev) => ({
+            ...prev,
+            ...payload.quotes,
+          }));
+        }
+      } catch {
+        // Ignore transient Kraken polling failures
+      }
+    };
+
+    void fetchKrakenQuotes();
+    const timer = window.setInterval(fetchKrakenQuotes, 10000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [krakenTickerKey]);
+
+  // Poll live KuCoin Spot quotes every 10s for any tracked KuCoin symbols
+  const kucoinTickerKey = useMemo(
+    () =>
+      allTrackedSymbols
+        .filter((s) => isKucoinSymbol(s))
+        .sort()
+        .join(','),
+    [allTrackedSymbols]
+  );
+
+  useEffect(() => {
+    if (!kucoinTickerKey) return;
+    let active = true;
+
+    const fetchKucoinQuotes = async () => {
+      try {
+        const res = await fetch(`/api/kucoin/tickers?symbols=${encodeURIComponent(kucoinTickerKey)}`);
+        if (!res.ok) return;
+        const payload = (await res.json()) as { quotes?: Record<string, TickerQuote> };
+        if (active && payload.quotes && typeof payload.quotes === 'object') {
+          setQuotes((prev) => ({
+            ...prev,
+            ...payload.quotes,
+          }));
+        }
+      } catch {
+        // Ignore transient KuCoin polling failures
+      }
+    };
+
+    void fetchKucoinQuotes();
+    const timer = window.setInterval(fetchKucoinQuotes, 10000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [kucoinTickerKey]);
 
   // Poll live Yahoo Finance quotes every 30s for any stock/ETF symbols in active chart, watchlist, or portfolio
   const stockTickerKey = useMemo(
@@ -2484,9 +2590,11 @@ function VinnieViewApp() {
   const activePair = useMemo(
     () =>
       pairs.find((p) => p.symbol === workspace.activeSymbol) ??
+      krakenPairs.find((p) => p.symbol === workspace.activeSymbol) ??
+      kucoinPairs.find((p) => p.symbol === workspace.activeSymbol) ??
       okxPairs.find((p) => p.symbol === workspace.activeSymbol) ??
       dexPairs[workspace.activeSymbol],
-    [pairs, okxPairs, dexPairs, workspace.activeSymbol]
+    [pairs, krakenPairs, kucoinPairs, okxPairs, dexPairs, workspace.activeSymbol]
   );
 
   const activePricePrecision = useMemo(() => {
@@ -2759,6 +2867,8 @@ function VinnieViewApp() {
             holdings={portfolio}
             quotes={quotes}
             pairs={pairs}
+            krakenPairs={krakenPairs}
+            kucoinPairs={kucoinPairs}
             okxPairs={okxPairs}
             dexPairs={dexPairs}
             stockMeta={stockMeta}
@@ -2788,6 +2898,8 @@ function VinnieViewApp() {
             activePricePrecision={activePricePrecision}
             activeBarsSummary={activeBarsSummary}
             pairs={pairs}
+            krakenPairs={krakenPairs}
+            kucoinPairs={kucoinPairs}
             okxPairs={okxPairs}
             dexPairs={dexPairs}
             stockMeta={stockMeta}
@@ -2843,6 +2955,8 @@ function VinnieViewApp() {
             activePricePrecision={activePricePrecision}
             activeBarsSummary={activeBarsSummary}
             pairs={pairs}
+            krakenPairs={krakenPairs}
+            kucoinPairs={kucoinPairs}
             okxPairs={okxPairs}
             dexPairs={dexPairs}
             stockMeta={stockMeta}
@@ -2903,6 +3017,8 @@ function VinnieViewApp() {
       <SymbolSearchModal
         isOpen={symbolSearchOpen}
         pairs={pairs}
+        krakenPairs={krakenPairs}
+        kucoinPairs={kucoinPairs}
         okxPairs={okxPairs}
         activeSymbol={workspace.activeSymbol}
         watchlist={workspace.watchlist}

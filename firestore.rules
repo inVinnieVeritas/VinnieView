@@ -45,6 +45,8 @@ service cloud.firestore {
         sym.size() <= 110 &&
         (
           sym.matches('^[A-Z0-9]{1,16}(USDT|USDC|EUR)$') ||
+          sym.matches('^KRAKEN:[A-Z0-9]{1,20}-(USD|USDT|USDC|EUR)$') ||
+          sym.matches('^KUCOIN:[A-Z0-9]{1,20}-(USDT|USDC|EUR)$') ||
           sym.matches('^OKX:[A-Z0-9]{1,20}-(USDT|USDC|EUR)$') ||
           sym.matches('^DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):[A-Z0-9]{1,16}:[a-zA-Z0-9]{20,66}$') ||
           (sym.size() <= 14 && (sym.matches('^[A-Z0-9]{1,10}1!$') || sym.matches('^[A-Z0-9]{1,10}=F$'))) ||
@@ -129,7 +131,7 @@ service cloud.firestore {
       return data is map &&
         (!('ownerId' in data) || (isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId)) &&
         (!('symbol' in data) || isValidSymbolString(data.symbol)) &&
-        (!('source' in data) || (data.source is string && data.source.size() <= 16 && data.source in ['binance', 'okx', 'dex', 'yahoo'])) &&
+        (!('source' in data) || (data.source is string && data.source.size() <= 16 && data.source in ['binance', 'kraken', 'kucoin', 'okx', 'dex', 'yahoo'])) &&
         (!('alertType' in data) || (data.alertType is string && data.alertType in ['price', 'ema'])) &&
         (!('condition' in data) || (data.condition is string && data.condition.size() <= 20 && data.condition in ['above', 'below', 'cross', 'crosses_above', 'crosses_below', 'within_pct'])) &&
         (!('targetPrice' in data) || (data.targetPrice is number && data.targetPrice >= 0 && data.targetPrice <= 1000000000000 && (('alertType' in data && data.alertType == 'ema') || data.targetPrice > 0))) &&

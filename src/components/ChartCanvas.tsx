@@ -83,8 +83,12 @@ import {
   intervalToOkxBar,
   intervalToPeriod,
   isDexSymbol,
+  isKrakenSymbol,
+  isKucoinSymbol,
   isOkxSymbol,
   isStockSymbol,
+  parseKrakenSymbol,
+  parseKucoinSymbol,
   parseOkxSymbol,
   periodToInterval,
   TIMEFRAMES,
@@ -1816,12 +1820,16 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         }
       };
 
-      // klinecharts v10 DataLoader API with Binance, OKX, DEX & Yahoo Finance Stocks/ETFs pagination
+      // klinecharts v10 DataLoader API with Binance, Kraken, KuCoin, OKX, DEX & Yahoo Finance pagination
       chart.setDataLoader({
         getBars: async ({ type, timestamp, symbol: sym, period, callback }) => {
           const reqInterval = periodToInterval(period);
           const isStock = isStockSymbol(sym.ticker);
           const isDex = isDexSymbol(sym.ticker);
+          const isKraken = isKrakenSymbol(sym.ticker);
+          const parsedKraken = isKraken ? parseKrakenSymbol(sym.ticker) : null;
+          const isKucoin = isKucoinSymbol(sym.ticker);
+          const parsedKucoin = isKucoin ? parseKucoinSymbol(sym.ticker) : null;
           const isOkx = isOkxSymbol(sym.ticker);
           const parsedOkx = isOkx ? parseOkxSymbol(sym.ticker) : null;
           const endpointBase = isStock ? '/api/stocks/klines' : '/api/klines';
@@ -1832,9 +1840,13 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
             try {
               const requestUrl =
-                isOkx && parsedOkx
-                  ? `/api/okx/klines?instId=${encodeURIComponent(parsedOkx.instId)}&bar=${encodeURIComponent(intervalToOkxBar(reqInterval))}`
-                  : `${endpointBase}?symbol=${encodeURIComponent(sym.ticker)}&interval=${encodeURIComponent(reqInterval)}`;
+                isKraken && parsedKraken
+                  ? `/api/kraken/klines?pair=${encodeURIComponent(parsedKraken.pairId)}&interval=${encodeURIComponent(reqInterval)}`
+                  : isKucoin && parsedKucoin
+                    ? `/api/kucoin/klines?instId=${encodeURIComponent(parsedKucoin.instId)}&interval=${encodeURIComponent(reqInterval)}`
+                    : isOkx && parsedOkx
+                      ? `/api/okx/klines?instId=${encodeURIComponent(parsedOkx.instId)}&bar=${encodeURIComponent(intervalToOkxBar(reqInterval))}`
+                      : `${endpointBase}?symbol=${encodeURIComponent(sym.ticker)}&interval=${encodeURIComponent(reqInterval)}`;
 
               const response = await fetch(requestUrl);
               const data = (await response.json()) as {
@@ -1863,8 +1875,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               if (last) onLatestBarRef.current?.(last);
               onActiveBarsSummaryRef.current?.(computeRecentBarsSummary(bars));
 
-              const canPaginateLeft =
-                isStock || isOkx
+              const canPaginateLeft = isKraken
+                ? false
+                : isStock || isOkx || isKucoin
                   ? Boolean(data.hasMore)
                   : bars.length >= (isDex ? 50 : BINANCE_PAGE_LIMIT);
 
@@ -1896,6 +1909,10 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           }
 
           if (type === 'forward') {
+            if (isKraken) {
+              callback([], { forward: false, backward: false });
+              return;
+            }
             if (isResizingRef.current) {
               callback([], { forward: true, backward: false });
               return;
@@ -1908,9 +1925,11 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             setLoadingOlderBars(true);
             try {
               const requestUrl =
-                isOkx && parsedOkx
-                  ? `/api/okx/klines?instId=${encodeURIComponent(parsedOkx.instId)}&bar=${encodeURIComponent(intervalToOkxBar(reqInterval))}&after=${Math.trunc(timestamp)}`
-                  : `${endpointBase}?symbol=${encodeURIComponent(sym.ticker)}&interval=${encodeURIComponent(reqInterval)}&endTime=${Math.trunc(timestamp) - 1}`;
+                isKucoin && parsedKucoin
+                  ? `/api/kucoin/klines?instId=${encodeURIComponent(parsedKucoin.instId)}&interval=${encodeURIComponent(reqInterval)}&endTime=${Math.trunc(timestamp) - 1}`
+                  : isOkx && parsedOkx
+                    ? `/api/okx/klines?instId=${encodeURIComponent(parsedOkx.instId)}&bar=${encodeURIComponent(intervalToOkxBar(reqInterval))}&after=${Math.trunc(timestamp)}`
+                    : `${endpointBase}?symbol=${encodeURIComponent(sym.ticker)}&interval=${encodeURIComponent(reqInterval)}&endTime=${Math.trunc(timestamp) - 1}`;
 
               const response = await fetch(requestUrl);
               const data = (await response.json()) as {
@@ -1929,7 +1948,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                 setBarCount((prev) => prev + olderBars.length);
               }
               const hasMoreOlder =
-                isStock || isOkx
+                isStock || isOkx || isKucoin
                   ? Boolean(data.hasMore && olderBars.length > 0)
                   : rawCount >= (isDex ? 50 : BINANCE_PAGE_LIMIT) && olderBars.length > 0;
               callback(olderBars, {
@@ -2022,6 +2041,42 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             return;
           }
 
+          if (isKrakenSymbol(sym.ticker) || isKucoinSymbol(sym.ticker)) {
+            const quoteEndpoint = isKrakenSymbol(sym.ticker)
+              ? `/api/kraken/tickers?symbols=${encodeURIComponent(sym.ticker)}`
+              : `/api/kucoin/tickers?symbols=${encodeURIComponent(sym.ticker)}`;
+            const pollLiveSpotBar = async () => {
+              try {
+                const res = await fetch(quoteEndpoint);
+                if (!res.ok) return;
+                const payload = (await res.json()) as {
+                  quotes?: Record<string, { price?: number }>;
+                };
+                const livePrice = payload.quotes?.[sym.ticker]?.price;
+                if (typeof livePrice !== 'number' || !Number.isFinite(livePrice) || livePrice <= 0) {
+                  return;
+                }
+                const list = chart.getDataList();
+                if (list.length === 0) return;
+                const last = list[list.length - 1];
+                const updated: OhlcBar = {
+                  timestamp: last.timestamp,
+                  open: last.open,
+                  high: Math.max(last.high, livePrice),
+                  low: Math.min(last.low, livePrice),
+                  close: livePrice,
+                  volume: last.volume ?? 0,
+                };
+                callback(updated);
+                onLatestBarRef.current?.(updated);
+              } catch {
+                // Ignore transient spot polling errors
+              }
+            };
+            dexPollTimerRef.current = window.setInterval(pollLiveSpotBar, 8000);
+            return;
+          }
+
           if (isOkxSymbol(sym.ticker)) {
             okxWs.subscribeKline(sym.ticker, reqInterval, (bar) => {
               callback(bar);
@@ -2038,7 +2093,14 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         unsubscribeBar: ({ symbol: sym, period }) => {
           stopDexPoll();
           stopStockPoll();
-          if (isDexSymbol(sym.ticker) || isStockSymbol(sym.ticker)) return;
+          if (
+            isDexSymbol(sym.ticker) ||
+            isStockSymbol(sym.ticker) ||
+            isKrakenSymbol(sym.ticker) ||
+            isKucoinSymbol(sym.ticker)
+          ) {
+            return;
+          }
           const reqInterval = periodToInterval(period);
           if (isOkxSymbol(sym.ticker)) {
             okxWs.unsubscribeKline(sym.ticker, reqInterval);

@@ -237,6 +237,36 @@ describe('Workspace migration, sanitization, and backup validation', () => {
     assert.equal(sanitized.drawingsBySymbol[okxSym]?.length, 1);
   });
 
+  it('preserves canonical Kraken and KuCoin spot symbols and maps them to Firestore-safe doc keys', () => {
+    const krakenSym = 'KRAKEN:XMR-USD';
+    const kucoinSym = 'KUCOIN:XMR-USDT';
+    assert.equal(migrateLegacySymbol(krakenSym), krakenSym);
+    assert.equal(migrateLegacySymbol('kraken:xmr-usd'), krakenSym);
+    assert.equal(migrateLegacySymbol(kucoinSym), kucoinSym);
+    assert.equal(migrateLegacySymbol('kucoin:xmr-usdt'), kucoinSym);
+    assert.equal(symbolToDocKey(krakenSym), 'KRAKEN_XMR_USD');
+    assert.equal(symbolToDocKey(kucoinSym), 'KUCOIN_XMR_USDT');
+
+    const sanitized = sanitizeWorkspace({
+      activeSymbol: krakenSym,
+      watchlist: ['BTCUSDT', krakenSym, kucoinSym],
+      drawingsBySymbol: {
+        [krakenSym]: [
+          {
+            id: 'kraken_line_1',
+            name: 'horizontalStraightLine',
+            points: [{ timestamp: 1700000000000, value: 215 }],
+            styles: { color: '#a78bfa', lineStyle: 'solid', lineWidth: 2 },
+            lock: false,
+          },
+        ],
+      },
+    });
+    assert.equal(sanitized.activeSymbol, krakenSym);
+    assert.deepEqual(sanitized.watchlist, ['BTCUSDT', krakenSym, kucoinSym]);
+    assert.equal(sanitized.drawingsBySymbol[krakenSym]?.length, 1);
+  });
+
   it('sanitizes rayLine, infoLine, crossline, priceChannelLine, brush, and dotted lineStyle cleanly', () => {
     for (const tool of ['rayLine', 'infoLine', 'crossline', 'priceChannelLine'] as const) {
       const clean = sanitizeDrawing({

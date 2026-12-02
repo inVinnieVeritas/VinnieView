@@ -4,8 +4,12 @@ import {
   DEFAULT_WATCHLIST,
   DEX_SYMBOL_REGEX,
   isDexSymbol,
+  isKrakenSymbol,
+  isKucoinSymbol,
   isOkxSymbol,
   isStockSymbol,
+  KRAKEN_SYMBOL_REGEX,
+  KUCOIN_SYMBOL_REGEX,
   normalizeBinanceSymbol,
   OKX_SYMBOL_REGEX,
   STOCK_SYMBOL_REGEX,
@@ -431,6 +435,12 @@ export function isValidSymbol(symbol: unknown): symbol is string {
   if (typeof symbol !== 'string') return false;
   if (symbol.startsWith('DEX:')) {
     return symbol.length <= 110 && DEX_SYMBOL_REGEX.test(symbol);
+  }
+  if (symbol.startsWith('KRAKEN:')) {
+    return symbol.length <= 44 && isKrakenSymbol(symbol) && KRAKEN_SYMBOL_REGEX.test(symbol);
+  }
+  if (symbol.startsWith('KUCOIN:')) {
+    return symbol.length <= 44 && isKucoinSymbol(symbol) && KUCOIN_SYMBOL_REGEX.test(symbol);
   }
   if (symbol.startsWith('OKX:')) {
     return symbol.length <= 40 && isOkxSymbol(symbol) && OKX_SYMBOL_REGEX.test(symbol);

@@ -15,7 +15,7 @@ import {
   isCronEmaCondition,
   isCronStaticCondition,
 } from './cronAlerts';
-import { isDexSymbol, isOkxSymbol, isStockSymbol } from './market';
+import { isDexSymbol, isKrakenSymbol, isKucoinSymbol, isOkxSymbol, isStockSymbol } from './market';
 
 export const ALERTS_STORAGE_KEY = 'vinnieview_alerts_v1';
 export const MAX_ALERTS = 100;
@@ -32,7 +32,14 @@ export const SECONDARY_EMA_ALERT_TIMEFRAMES: readonly TimeframeInterval[] = [
   '1M',
 ] as const;
 
-const VALID_SOURCES = new Set<PriceAlertSource>(['binance', 'okx', 'dex', 'yahoo']);
+const VALID_SOURCES = new Set<PriceAlertSource>([
+  'binance',
+  'kraken',
+  'kucoin',
+  'okx',
+  'dex',
+  'yahoo',
+]);
 const VALID_ALERT_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
 export function isEmaAlert(alert: Pick<PriceAlert, 'alertType' | 'emaPeriod' | 'condition'>): boolean {
@@ -54,6 +61,8 @@ export function generateAlertId(): string {
 
 export function resolveAlertSource(symbol: string): PriceAlertSource {
   if (isDexSymbol(symbol)) return 'dex';
+  if (isKrakenSymbol(symbol)) return 'kraken';
+  if (isKucoinSymbol(symbol)) return 'kucoin';
   if (isOkxSymbol(symbol)) return 'okx';
   if (isStockSymbol(symbol)) return 'yahoo';
   return 'binance';
