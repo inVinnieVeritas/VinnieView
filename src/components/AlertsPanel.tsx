@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   Bell,
   BellOff,
   BellRing,
@@ -15,15 +16,28 @@ import {
 } from 'lucide-react';
 import type {
   AlertDraft,
+  AlertType,
+  EmaAlertCondition,
+  EmaAlertSnapshot,
+  EmaAlertTriggerOn,
   PriceAlert,
   PriceAlertCondition,
   PushSubscriptionRecord,
+  StaticPriceAlertCondition,
   TickerQuote,
+  TimeframeInterval,
 } from '../types/trading';
 import {
+  DEFAULT_EMA_ALERT_PERIOD,
+  DEFAULT_EMA_WITHIN_PCT,
   formatAlertConditionLabel,
   inferDefaultAlertCondition,
+  isEmaAlert,
+  PRIMARY_EMA_ALERT_TIMEFRAMES,
+  resolveDefaultEmaTimeframe,
+  SECONDARY_EMA_ALERT_TIMEFRAMES,
 } from '../utils/alerts';
+import { formatTimeframeBadge, isCronEmaCondition } from '../utils/cronAlerts';
 import {
   formatPrice,
   formatSymbolDisplay,
@@ -38,26 +52,38 @@ import {
 } from '../utils/pwa';
 import { AssetIcon } from './AssetIcon';
 
+export interface CreateAlertInput {
+  symbol: string;
+  alertType?: AlertType;
+  condition: PriceAlertCondition;
+  targetPrice: number;
+  emaPeriod?: number;
+  emaTimeframe?: TimeframeInterval;
+  emaTriggerOn?: EmaAlertTriggerOn;
+  withinPct?: number;
+  lastEmaValue?: number | null;
+  note?: string;
+}
+
 interface AlertsPanelProps {
   mode: 'drawer' | 'mobile-tab';
   open?: boolean;
   onClose?: () => void;
   alerts: PriceAlert[];
   activeSymbol: string;
+  activeInterval: TimeframeInterval;
+  emaPeriods?: number[];
+  emaSnapshots?: Record<string, EmaAlertSnapshot>;
   watchlist: string[];
   quotes: Record<string, TickerQuote>;
   draft?: AlertDraft | null;
   onClearDraft?: () => void;
-  onCreateAlert: (input: {
-    symbol: string;
-    condition: PriceAlertCondition;
-    targetPrice: number;
-    note?: string;
-  }) => Promise<void> | void;
+  onCreateAlert: (input: CreateAlertInput) => Promise<void> | void;
   onToggleAlert: (alertId: string) => void;
   onRearmAlert: (alertId: string) => void;
   onDeleteAlert: (alertId: string) => void;
   onSelectSymbol: (symbol: string) => void;
+  onSelectSymbolAndInterval?: (symbol: string, interval?: TimeframeInterval) => void;
   isSignedIn: boolean;
   pushSubscription: PushSubscriptionRecord | null;
   onUpdatePushSubscription: (sub: PushSubscriptionRecord | null) => Promise<void>;
@@ -73,6 +99,9 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   onClose,
   alerts,
   activeSymbol,
+  activeInterval,
+  emaPeriods = [20, 50, 200],
+  emaSnapshots = {},
   watchlist,
   quotes,
   draft,
@@ -82,19 +111,47 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   onRearmAlert,
   onDeleteAlert,
   onSelectSymbol,
+  onSelectSymbolAndInterval,
   isSignedIn,
   pushSubscription,
   onUpdatePushSubscription,
   onSendTestTelegram,
   onOpenSignIn,
 }) => {
+  const [alertMode, setAlertMode] = useState<AlertType>(
+    draft?.alertType === 'ema' ? 'ema' : 'price'
+  );
   const [symbol, setSymbol] = useState<string>(draft?.symbol || activeSymbol);
-  const [condition, setCondition] = useState<PriceAlertCondition>(
-    draft?.condition ?? 'above'
+  const [staticCondition, setStaticCondition] = useState<StaticPriceAlertCondition>(
+    draft?.condition === 'above' || draft?.condition === 'below' || draft?.condition === 'cross'
+      ? draft.condition
+      : 'above'
   );
   const [targetPriceInput, setTargetPriceInput] = useState<string>(
     draft?.targetPrice ? String(draft.targetPrice) : ''
   );
+
+  const [emaPeriodInput, setEmaPeriodInput] = useState<string>(
+    String(draft?.emaPeriod ?? emaPeriods[0] ?? DEFAULT_EMA_ALERT_PERIOD)
+  );
+  const [emaTimeframe, setEmaTimeframe] = useState<TimeframeInterval>(
+    draft?.emaTimeframe ?? resolveDefaultEmaTimeframe(activeInterval)
+  );
+  const [emaCondition, setEmaCondition] = useState<EmaAlertCondition>(
+    draft?.condition && isCronEmaCondition(draft.condition) ? draft.condition : 'crosses_above'
+  );
+  const [emaTriggerOn, setEmaTriggerOn] = useState<EmaAlertTriggerOn>(
+    draft?.emaTriggerOn ?? 'candle_close'
+  );
+  const [withinPctInput, setWithinPctInput] = useState<string>(
+    String(draft?.withinPct ?? DEFAULT_EMA_WITHIN_PCT)
+  );
+  const [emaPreview, setEmaPreview] = useState<{
+    loading: boolean;
+    value: number | null;
+    distancePct: number | null;
+  }>({ loading: false, value: null, distancePct: null });
+
   const [note, setNote] = useState<string>(draft?.note ?? '');
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -112,19 +169,34 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   } | null>(null);
   const vapidConfigured = Boolean(getVapidPublicKey());
 
-  // Sync draft (e.g. from horizontal line click) into form fields
+  // Sync draft (from horizontal line click OR EMA legend click) into form fields
   useEffect(() => {
-    if (draft) {
-      setSymbol(draft.symbol);
-      const currentPrice = quotes[draft.symbol]?.price;
-      setCondition(
-        draft.condition ?? inferDefaultAlertCondition(draft.targetPrice, currentPrice)
+    if (!draft) return;
+    setSymbol(draft.symbol);
+    setNote(draft.note ?? '');
+    setFormError(null);
+
+    if (draft.alertType === 'ema') {
+      setAlertMode('ema');
+      setEmaPeriodInput(String(draft.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD));
+      setEmaTimeframe(draft.emaTimeframe ?? resolveDefaultEmaTimeframe(activeInterval));
+      setEmaCondition(
+        draft.condition && isCronEmaCondition(draft.condition) ? draft.condition : 'crosses_above'
       );
-      setTargetPriceInput(formatDraftPriceInput(draft.targetPrice));
-      setNote(draft.note ?? '');
-      setFormError(null);
+      setEmaTriggerOn(draft.emaTriggerOn ?? 'candle_close');
+      setWithinPctInput(String(draft.withinPct ?? DEFAULT_EMA_WITHIN_PCT));
+    } else {
+      setAlertMode('price');
+      const currentPrice = quotes[draft.symbol]?.price;
+      const targetVal = draft.targetPrice ?? currentPrice ?? 0;
+      setStaticCondition(
+        draft.condition === 'above' || draft.condition === 'below' || draft.condition === 'cross'
+          ? draft.condition
+          : inferDefaultAlertCondition(targetVal, currentPrice)
+      );
+      setTargetPriceInput(targetVal > 0 ? formatDraftPriceInput(targetVal) : '');
     }
-  }, [draft, quotes]);
+  }, [draft, quotes, activeInterval]);
 
   // Keep default symbol aligned when opening without a draft
   useEffect(() => {
@@ -138,6 +210,85 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
     }
   }, [open, activeSymbol, draft, quotes]);
 
+  // Fetch live EMA preview when Dynamic EMA mode is visible
+  const parsedPreviewPeriod = Math.trunc(Number(emaPeriodInput.trim()));
+  const activeQuote = quotes[symbol];
+  const livePrice = activeQuote?.price;
+
+  useEffect(() => {
+    const isVisible = mode === 'mobile-tab' || open;
+    if (!isVisible || alertMode !== 'ema') return;
+    if (!symbol.trim() || !Number.isFinite(parsedPreviewPeriod) || parsedPreviewPeriod < 2 || parsedPreviewPeriod > 500) {
+      setEmaPreview({ loading: false, value: null, distancePct: null });
+      return;
+    }
+
+    let cancelled = false;
+    setEmaPreview((prev) => ({ ...prev, loading: true }));
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await fetch('/api/alerts/ema-evaluate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              items: [
+                {
+                  key: 'preview',
+                  symbol: symbol.trim(),
+                  emaPeriod: parsedPreviewPeriod,
+                  emaTimeframe,
+                  condition: emaCondition,
+                  emaTriggerOn,
+                  livePrice: typeof livePrice === 'number' && Number.isFinite(livePrice) ? livePrice : undefined,
+                  active: false,
+                },
+              ],
+            }),
+          });
+          if (!res.ok || cancelled) {
+            if (!cancelled) setEmaPreview({ loading: false, value: null, distancePct: null });
+            return;
+          }
+          const payload = (await res.json()) as {
+            snapshots?: Record<
+              string,
+              { emaValue?: number | null; distancePct?: number | null }
+            >;
+          };
+          if (cancelled) return;
+          const snap = payload.snapshots?.preview;
+          setEmaPreview({
+            loading: false,
+            value: typeof snap?.emaValue === 'number' && Number.isFinite(snap.emaValue) ? snap.emaValue : null,
+            distancePct:
+              typeof snap?.distancePct === 'number' && Number.isFinite(snap.distancePct)
+                ? snap.distancePct
+                : null,
+          });
+        } catch {
+          if (!cancelled) setEmaPreview({ loading: false, value: null, distancePct: null });
+        }
+      })();
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    mode,
+    open,
+    alertMode,
+    symbol,
+    parsedPreviewPeriod,
+    emaTimeframe,
+    emaCondition,
+    emaTriggerOn,
+    livePrice,
+  ]);
+
   const symbolChoices = useMemo(() => {
     const set = new Set<string>();
     if (draft?.symbol) set.add(draft.symbol);
@@ -147,8 +298,15 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
     return Array.from(set);
   }, [activeSymbol, watchlist, alerts, draft]);
 
-  const activeQuote = quotes[symbol];
-  const livePrice = activeQuote?.price;
+  const emaPeriodPresets = useMemo(() => {
+    const set = new Set<number>([20, 50, 100, 200]);
+    for (const p of emaPeriods) {
+      if (Number.isInteger(p) && p >= 2 && p <= 500) set.add(p);
+    }
+    return Array.from(set)
+      .sort((a, b) => a - b)
+      .slice(0, 6);
+  }, [emaPeriods]);
 
   const activeCount = useMemo(
     () => alerts.filter((a) => a.active).length,
@@ -180,19 +338,66 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
     if (!livePrice || !Number.isFinite(livePrice)) return;
     const computed = livePrice * (1 + pctOffset);
     setTargetPriceInput(formatDraftPriceInput(computed));
-    if (pctOffset > 0) setCondition('above');
-    else if (pctOffset < 0) setCondition('below');
+    if (pctOffset > 0) setStaticCondition('above');
+    else if (pctOffset < 0) setStaticCondition('below');
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
-    const parsedPrice = Number(targetPriceInput.replace(/,/g, '').trim());
     if (!symbol.trim()) {
       setFormError('Select a symbol first.');
       return;
     }
+
+    if (alertMode === 'ema') {
+      const parsedPeriod = Math.trunc(Number(emaPeriodInput.trim()));
+      if (!Number.isFinite(parsedPeriod) || parsedPeriod < 2 || parsedPeriod > 500) {
+        setFormError('Enter an EMA period between 2 and 500.');
+        return;
+      }
+
+      let parsedWithinPct: number | undefined;
+      if (emaCondition === 'within_pct') {
+        const pct = Number(withinPctInput.trim());
+        if (!Number.isFinite(pct) || pct < 0.05 || pct > 25) {
+          setFormError('Enter a proximity percentage between 0.05% and 25%.');
+          return;
+        }
+        parsedWithinPct = Number(pct.toFixed(2));
+      }
+
+      const initialEmaVal =
+        typeof emaPreview.value === 'number' && Number.isFinite(emaPreview.value) && emaPreview.value > 0
+          ? emaPreview.value
+          : 0;
+
+      setSubmitting(true);
+      try {
+        await onCreateAlert({
+          symbol: symbol.trim(),
+          alertType: 'ema',
+          condition: emaCondition,
+          targetPrice: initialEmaVal,
+          emaPeriod: parsedPeriod,
+          emaTimeframe,
+          emaTriggerOn,
+          withinPct: parsedWithinPct,
+          lastEmaValue: initialEmaVal > 0 ? initialEmaVal : null,
+          note: note.trim() || undefined,
+        });
+        setNote('');
+        onClearDraft?.();
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : 'Unable to save EMA alert.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    const parsedPrice = Number(targetPriceInput.replace(/,/g, '').trim());
     if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
       setFormError('Enter a valid positive target price.');
       return;
@@ -202,7 +407,8 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
     try {
       await onCreateAlert({
         symbol: symbol.trim(),
-        condition,
+        alertType: 'price',
+        condition: staticCondition,
         targetPrice: parsedPrice,
         note: note.trim() || undefined,
       });
@@ -311,7 +517,13 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
         >
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8]">
-              {draft ? 'Alert from Chart Level' : 'New Price Alert'}
+              {draft?.alertType === 'ema'
+                ? 'Dynamic EMA Alert'
+                : draft
+                  ? 'Alert from Chart Level'
+                  : alertMode === 'ema'
+                    ? 'New EMA Alert'
+                    : 'New Price Alert'}
             </span>
             {draft && onClearDraft && (
               <button
@@ -322,6 +534,50 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
                 Reset
               </button>
             )}
+          </div>
+
+          {/* Alert Mode Switch: Price Level vs Dynamic EMA */}
+          <div
+            role="tablist"
+            aria-label="Alert type"
+            className="grid grid-cols-2 gap-1 rounded bg-[#131722] p-0.5 border border-[#2a2e39]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={alertMode === 'price'}
+              data-testid="alert-mode-price-tab"
+              onClick={() => {
+                setAlertMode('price');
+                setFormError(null);
+              }}
+              className={`flex h-7 items-center justify-center gap-1.5 rounded text-[11px] font-semibold transition-colors ${
+                alertMode === 'price'
+                  ? 'bg-[#2962ff]/25 text-white'
+                  : 'text-[#868993] hover:text-white'
+              }`}
+            >
+              <Bell className="h-3 w-3" />
+              Price Level
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={alertMode === 'ema'}
+              data-testid="alert-mode-ema-tab"
+              onClick={() => {
+                setAlertMode('ema');
+                setFormError(null);
+              }}
+              className={`flex h-7 items-center justify-center gap-1.5 rounded text-[11px] font-semibold transition-colors ${
+                alertMode === 'ema'
+                  ? 'bg-[#38bdf8]/22 text-[#bae6fd]'
+                  : 'text-[#868993] hover:text-white'
+              }`}
+            >
+              <Activity className="h-3 w-3" />
+              Dynamic EMA
+            </button>
           </div>
 
           {/* Symbol + Live Price */}
@@ -351,75 +607,267 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
             </div>
           </div>
 
-          {/* Condition */}
-          <div className="space-y-1">
-            <span className="block text-[11px] text-[#787b86]">Condition</span>
-            <div className="grid grid-cols-3 gap-1.5">
-              {(
-                [
-                  { id: 'above', label: 'Above' },
-                  { id: 'below', label: 'Below' },
-                  { id: 'cross', label: 'Crosses' },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setCondition(opt.id)}
-                  className={`h-8 rounded border text-xs font-medium transition-colors ${
-                    condition === opt.id
-                      ? 'border-[#2962ff] bg-[#2962ff]/20 text-white'
-                      : 'border-[#2a2e39] bg-[#131722] text-[#94a3b8] hover:border-[#3c4354] hover:text-white'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Target Price */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] text-[#787b86]">
-              <label htmlFor="alert-price-input">Target Price</label>
-              {livePrice && Number(targetPriceInput) > 0 && (
-                <span className="tabular-nums text-[11px] text-[#94a3b8]">
-                  {formatDistancePct(livePrice, Number(targetPriceInput))} from last
-                </span>
-              )}
-            </div>
-            <input
-              id="alert-price-input"
-              type="number"
-              step="any"
-              min="0"
-              inputMode="decimal"
-              value={targetPriceInput}
-              onChange={(e) => setTargetPriceInput(e.target.value)}
-              placeholder={livePrice ? formatDraftPriceInput(livePrice) : '0.00'}
-              className="h-9 w-full rounded border border-[#2a2e39] bg-[#131722] px-2.5 text-sm font-medium tabular-nums text-[#f8fafc] placeholder-[#525866] focus:border-[#2962ff] focus:outline-none"
-            />
-            {livePrice !== undefined && (
-              <div className="flex items-center gap-1">
-                {[
-                  { label: '-5%', delta: -0.05 },
-                  { label: '-2%', delta: -0.02 },
-                  { label: 'Last', delta: 0 },
-                  { label: '+2%', delta: 0.02 },
-                  { label: '+5%', delta: 0.05 },
-                ].map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() => applyQuickOffset(preset.delta)}
-                    className="flex-1 rounded border border-[#2a2e39] bg-[#131722] py-1 text-[10px] font-medium tabular-nums text-[#94a3b8] transition-colors hover:border-[#3c4354] hover:text-white"
-                  >
-                    {preset.label}
-                  </button>
-                ))}
+          {alertMode === 'ema' ? (
+            <>
+              {/* EMA Timeframe Selector (1D & 1W primary + lower/monthly timeframes) */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-[#787b86]">
+                  <span>EMA Timeframe</span>
+                  <span className="text-[10px] text-[#7dd3fc]">
+                    1D &amp; 1W recommended
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {PRIMARY_EMA_ALERT_TIMEFRAMES.map((tf) => (
+                    <button
+                      key={tf}
+                      type="button"
+                      data-testid={`ema-tf-${tf}`}
+                      onClick={() => setEmaTimeframe(tf)}
+                      className={`h-8 rounded border font-mono text-xs font-semibold transition-colors ${
+                        emaTimeframe === tf
+                          ? 'border-[#38bdf8] bg-[#38bdf8]/20 text-[#e0f2fe]'
+                          : 'border-[#2a2e39] bg-[#131722] text-[#94a3b8] hover:border-[#3c4354] hover:text-white'
+                      }`}
+                    >
+                      {formatTimeframeBadge(tf)} {tf === '1d' ? '(Daily)' : '(Weekly)'}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-6 gap-1">
+                  {SECONDARY_EMA_ALERT_TIMEFRAMES.map((tf) => (
+                    <button
+                      key={tf}
+                      type="button"
+                      data-testid={`ema-tf-${tf}`}
+                      onClick={() => setEmaTimeframe(tf)}
+                      className={`h-6 rounded border font-mono text-[10px] font-medium transition-colors ${
+                        emaTimeframe === tf
+                          ? 'border-[#38bdf8] bg-[#38bdf8]/20 text-[#e0f2fe]'
+                          : 'border-[#2a2e39] bg-[#131722] text-[#868993] hover:border-[#3c4354] hover:text-white'
+                      }`}
+                    >
+                      {formatTimeframeBadge(tf)}
+                    </button>
+                  ))}
+                </div>
               </div>
-            )}
-          </div>
+
+              {/* EMA Period + Quick Presets */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-[#787b86]">
+                  <label htmlFor="alert-ema-period-input">EMA Period</label>
+                  <span className="tabular-nums text-[11px] text-[#7dd3fc]">
+                    {emaPreview.loading
+                      ? 'Computing EMA...'
+                      : emaPreview.value !== null
+                        ? `${formatTimeframeBadge(emaTimeframe)} EMA ${parsedPreviewPeriod}: $${formatPrice(emaPreview.value)}${
+                            emaPreview.distancePct !== null
+                              ? ` (${emaPreview.distancePct >= 0 ? '+' : ''}${emaPreview.distancePct.toFixed(2)}%)`
+                              : ''
+                          }`
+                        : 'Computed dynamically'}
+                  </span>
+                </div>
+                <input
+                  id="alert-ema-period-input"
+                  data-testid="alert-ema-period-input"
+                  type="number"
+                  min={2}
+                  max={500}
+                  step={1}
+                  inputMode="numeric"
+                  value={emaPeriodInput}
+                  onChange={(e) => setEmaPeriodInput(e.target.value)}
+                  className="h-8 w-full rounded border border-[#2a2e39] bg-[#131722] px-2.5 font-mono text-xs font-medium tabular-nums text-[#f8fafc] focus:border-[#38bdf8] focus:outline-none"
+                />
+                <div className="flex items-center gap-1">
+                  {emaPeriodPresets.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setEmaPeriodInput(String(preset))}
+                      className={`flex-1 rounded border py-1 font-mono text-[10px] font-medium tabular-nums transition-colors ${
+                        String(preset) === emaPeriodInput.trim()
+                          ? 'border-[#38bdf8]/70 bg-[#38bdf8]/18 text-[#bae6fd]'
+                          : 'border-[#2a2e39] bg-[#131722] text-[#94a3b8] hover:border-[#3c4354] hover:text-white'
+                      }`}
+                    >
+                      EMA {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* EMA Condition */}
+              <div className="space-y-1.5">
+                <span className="block text-[11px] text-[#787b86]">Condition</span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'crosses_above', label: 'Crosses Above' },
+                      { id: 'crosses_below', label: 'Crosses Below' },
+                      { id: 'within_pct', label: 'Within %' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setEmaCondition(opt.id)}
+                      className={`h-8 rounded border px-1 text-[11px] font-medium transition-colors ${
+                        emaCondition === opt.id
+                          ? 'border-[#38bdf8] bg-[#38bdf8]/20 text-white'
+                          : 'border-[#2a2e39] bg-[#131722] text-[#94a3b8] hover:border-[#3c4354] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {emaCondition === 'within_pct' && (
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <div className="relative flex-1">
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0.05"
+                        max="25"
+                        aria-label="Within percentage threshold"
+                        value={withinPctInput}
+                        onChange={(e) => setWithinPctInput(e.target.value)}
+                        className="h-7 w-full rounded border border-[#2a2e39] bg-[#131722] px-2 pr-6 font-mono text-xs tabular-nums text-white focus:border-[#38bdf8] focus:outline-none"
+                      />
+                      <span className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 font-mono text-[10px] text-[#868993]">
+                        %
+                      </span>
+                    </div>
+                    {[0.5, 1, 2].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() => setWithinPctInput(String(pct))}
+                        className={`h-7 rounded border px-2 font-mono text-[10px] font-medium transition-colors ${
+                          Number(withinPctInput) === pct
+                            ? 'border-[#38bdf8]/70 bg-[#38bdf8]/18 text-[#bae6fd]'
+                            : 'border-[#2a2e39] bg-[#131722] text-[#94a3b8] hover:text-white'
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Trigger On: Candle Close vs Live Price */}
+              <div className="space-y-1">
+                <span className="block text-[11px] text-[#787b86]">Trigger Evaluation</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      {
+                        id: 'candle_close',
+                        label: 'Candle Close',
+                        hint: 'Confirmed close',
+                      },
+                      {
+                        id: 'live_price',
+                        label: 'Live Price',
+                        hint: 'Real-time touch',
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setEmaTriggerOn(opt.id)}
+                      className={`flex flex-col items-start rounded border px-2.5 py-1.5 text-left transition-colors ${
+                        emaTriggerOn === opt.id
+                          ? 'border-[#38bdf8] bg-[#38bdf8]/18 text-white'
+                          : 'border-[#2a2e39] bg-[#131722] text-[#94a3b8] hover:border-[#3c4354] hover:text-white'
+                      }`}
+                    >
+                      <span className="text-[11px] font-semibold">{opt.label}</span>
+                      <span className="text-[10px] text-[#787b86]">{opt.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              {/* Static Condition */}
+              <div className="space-y-1">
+                <span className="block text-[11px] text-[#787b86]">Condition</span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'above', label: 'Above' },
+                      { id: 'below', label: 'Below' },
+                      { id: 'cross', label: 'Crosses' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setStaticCondition(opt.id)}
+                      className={`h-8 rounded border text-xs font-medium transition-colors ${
+                        staticCondition === opt.id
+                          ? 'border-[#2962ff] bg-[#2962ff]/20 text-white'
+                          : 'border-[#2a2e39] bg-[#131722] text-[#94a3b8] hover:border-[#3c4354] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Target Price */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-[#787b86]">
+                  <label htmlFor="alert-price-input">Target Price</label>
+                  {livePrice && Number(targetPriceInput) > 0 && (
+                    <span className="tabular-nums text-[11px] text-[#94a3b8]">
+                      {formatDistancePct(livePrice, Number(targetPriceInput))} from last
+                    </span>
+                  )}
+                </div>
+                <input
+                  id="alert-price-input"
+                  type="number"
+                  step="any"
+                  min="0"
+                  inputMode="decimal"
+                  value={targetPriceInput}
+                  onChange={(e) => setTargetPriceInput(e.target.value)}
+                  placeholder={livePrice ? formatDraftPriceInput(livePrice) : '0.00'}
+                  className="h-9 w-full rounded border border-[#2a2e39] bg-[#131722] px-2.5 text-sm font-medium tabular-nums text-[#f8fafc] placeholder-[#525866] focus:border-[#2962ff] focus:outline-none"
+                />
+                {livePrice !== undefined && (
+                  <div className="flex items-center gap-1">
+                    {[
+                      { label: '-5%', delta: -0.05 },
+                      { label: '-2%', delta: -0.02 },
+                      { label: 'Last', delta: 0 },
+                      { label: '+2%', delta: 0.02 },
+                      { label: '+5%', delta: 0.05 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => applyQuickOffset(preset.delta)}
+                        className="flex-1 rounded border border-[#2a2e39] bg-[#131722] py-1 text-[10px] font-medium tabular-nums text-[#94a3b8] transition-colors hover:border-[#3c4354] hover:text-white"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
 
           {/* Optional Note */}
           <div className="space-y-1">
@@ -432,7 +880,11 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
               maxLength={200}
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="e.g. Breakout level or support retest"
+              placeholder={
+                alertMode === 'ema'
+                  ? 'e.g. Daily 200 EMA trend reclaim'
+                  : 'e.g. Breakout level or support retest'
+              }
               className="h-8 w-full rounded border border-[#2a2e39] bg-[#131722] px-2.5 text-xs text-[#f8fafc] placeholder-[#525866] focus:border-[#2962ff] focus:outline-none"
             />
           </div>
@@ -446,10 +898,19 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
           <button
             type="submit"
             disabled={submitting}
-            className="flex h-9 w-full items-center justify-center gap-1.5 rounded bg-[#2962ff] text-xs font-semibold text-white transition-colors hover:bg-[#1e53e5] disabled:opacity-50"
+            data-testid="create-alert-submit-btn"
+            className={`flex h-9 w-full items-center justify-center gap-1.5 rounded text-xs font-semibold transition-colors disabled:opacity-50 ${
+              alertMode === 'ema'
+                ? 'bg-[#0ea5e9] text-[#082f49] hover:bg-[#38bdf8]'
+                : 'bg-[#2962ff] text-white hover:bg-[#1e53e5]'
+            }`}
           >
             <Plus className="h-3.5 w-3.5" />
-            {submitting ? 'Saving Alert...' : 'Create Alert'}
+            {submitting
+              ? 'Saving Alert...'
+              : alertMode === 'ema'
+                ? `Create ${formatTimeframeBadge(emaTimeframe)} EMA ${emaPeriodInput.trim() || DEFAULT_EMA_ALERT_PERIOD} Alert`
+                : 'Create Price Alert'}
           </button>
         </form>
 
@@ -476,7 +937,7 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
                         ? 'Live browser alerts are enabled while VinnieView is open. Configure VITE_VAPID_PUBLIC_KEY for server-triggered background push.'
                         : permission === 'granted'
                           ? 'Browser notifications allowed. Click below to register Web Push for this device.'
-                          : 'Enable browser notifications to receive instant pop-up alerts when price levels hit.'}
+                          : 'Enable browser notifications to receive instant pop-up alerts when price levels or EMAs hit.'}
               </p>
             </div>
           </div>
@@ -530,7 +991,7 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
                   <span>Telegram Alerts</span>
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-[#787b86]">
-                  Triggered alerts forward to your configured Telegram bot chat (server env{' '}
+                  Triggered price and dynamic EMA alerts forward to your Telegram chat (
                   <code className="text-[#94a3b8]">TELEGRAM_BOT_TOKEN</code> &amp;{' '}
                   <code className="text-[#94a3b8]">TELEGRAM_CHAT_ID</code>) and run on{' '}
                   <code className="text-[#94a3b8]">/api/cron/check-alerts</code>.
@@ -607,10 +1068,10 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
                   ? 'No triggered alerts yet'
                   : filterTab === 'active'
                     ? 'No active alerts armed'
-                    : 'No price alerts created yet'}
+                    : 'No price or EMA alerts created yet'}
               </p>
               <p className="mt-1 text-[11px] text-[#787b86]">
-                Create one above or select any horizontal line on the chart and click its bell icon.
+                Create one above, click any EMA period in the chart legend, or select a horizontal line and click its bell icon.
               </p>
             </div>
           ) : (
@@ -618,9 +1079,16 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
               {filteredAlerts.map((alert) => {
                 const quote = quotes[alert.symbol];
                 const isTriggered = !alert.active && alert.triggeredAt !== null;
+                const emaModeCard = isEmaAlert(alert);
+                const snap = emaSnapshots[alert.id];
+                const effectivePrice = emaModeCard
+                  ? snap?.emaValue ??
+                    alert.lastEmaValue ??
+                    (alert.targetPrice > 0 ? alert.targetPrice : null)
+                  : alert.targetPrice;
                 const dist =
-                  quote?.price !== undefined
-                    ? formatDistancePct(quote.price, alert.targetPrice)
+                  quote?.price !== undefined && effectivePrice && effectivePrice > 0
+                    ? formatDistancePct(quote.price, effectivePrice)
                     : null;
 
                 return (
@@ -630,7 +1098,9 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
                       isTriggered
                         ? 'border-amber-500/40 bg-amber-500/8'
                         : alert.active
-                          ? 'border-[#2a2e39] bg-[#181c27]'
+                          ? emaModeCard
+                            ? 'border-[#38bdf8]/30 bg-[#181c27]'
+                            : 'border-[#2a2e39] bg-[#181c27]'
                           : 'border-[#2a2e39]/60 bg-[#151923] opacity-75'
                     }`}
                   >
@@ -638,28 +1108,47 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          onSelectSymbol(alert.symbol);
+                          if (emaModeCard && alert.emaTimeframe && onSelectSymbolAndInterval) {
+                            onSelectSymbolAndInterval(alert.symbol, alert.emaTimeframe);
+                          } else {
+                            onSelectSymbol(alert.symbol);
+                          }
                           if (mode === 'drawer') onClose?.();
                         }}
                         className="flex min-w-0 items-center gap-2 text-left group"
                       >
                         <AssetIcon symbol={alert.symbol} size={22} />
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="truncate text-xs font-semibold text-[#f8fafc] group-hover:text-[#7aa7ff]">
                               {formatSymbolDisplay(alert.symbol)}
                             </span>
                             <span className="rounded bg-[#2a2e39] px-1 py-0.5 text-[9px] font-medium uppercase text-[#94a3b8]">
                               {getSymbolVenueLabel(alert.symbol)}
                             </span>
+                            {emaModeCard && (
+                              <span className="rounded border border-[#38bdf8]/40 bg-[#38bdf8]/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-[#7dd3fc]">
+                                {formatTimeframeBadge(alert.emaTimeframe ?? '1d')} EMA{' '}
+                                {alert.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD}
+                              </span>
+                            )}
                           </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px]">
                             <span className="text-[#94a3b8]">
-                              {formatAlertConditionLabel(alert.condition)}
+                              {formatAlertConditionLabel(alert.condition, alert.withinPct)}
                             </span>
-                            <span className="font-semibold tabular-nums text-[#f8fafc]">
-                              ${formatPrice(alert.targetPrice)}
-                            </span>
+                            {effectivePrice !== null && effectivePrice > 0 ? (
+                              <span className="font-semibold tabular-nums text-[#f8fafc]">
+                                {emaModeCard ? '~' : ''}${formatPrice(effectivePrice)}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-[#7dd3fc]">Dynamic EMA</span>
+                            )}
+                            {emaModeCard && (
+                              <span className="rounded bg-[#131722] px-1 py-0.5 text-[9px] font-medium text-[#94a3b8]">
+                                {alert.emaTriggerOn === 'live_price' ? 'Live' : 'Close'}
+                              </span>
+                            )}
                             {dist && (
                               <span className="tabular-nums text-[10px] text-[#787b86]">
                                 ({dist})
@@ -673,7 +1162,9 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
                       <span
                         className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
                           alert.active
-                            ? 'bg-[#26a69a]/15 text-[#26a69a]'
+                            ? emaModeCard
+                              ? 'bg-[#38bdf8]/18 text-[#7dd3fc]'
+                              : 'bg-[#26a69a]/15 text-[#26a69a]'
                             : isTriggered
                               ? 'bg-amber-500/20 text-amber-300'
                               : 'bg-[#2a2e39] text-[#94a3b8]'

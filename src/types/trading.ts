@@ -311,6 +311,7 @@ export interface WorkspaceState {
   indicators: IndicatorSettings;
   display: ChartDisplaySettings;
   drawingsBySymbol: Record<string, SerializedDrawing[]>;
+  marketBrief?: MarketBriefSettings;
   updatedAt: number;
 }
 
@@ -324,7 +325,15 @@ export interface WorkspaceBackupPayload {
 
 export type SaveStatus = 'local' | 'saving' | 'synced' | 'error';
 
-export type PriceAlertCondition = 'above' | 'below' | 'cross';
+export type AlertType = 'price' | 'ema';
+
+export type StaticPriceAlertCondition = 'above' | 'below' | 'cross';
+
+export type EmaAlertCondition = 'crosses_above' | 'crosses_below' | 'within_pct';
+
+export type PriceAlertCondition = StaticPriceAlertCondition | EmaAlertCondition;
+
+export type EmaAlertTriggerOn = 'candle_close' | 'live_price';
 
 export type PriceAlertSource = 'binance' | 'okx' | 'dex' | 'yahoo';
 
@@ -332,8 +341,14 @@ export interface PriceAlert {
   id: string;
   symbol: string;
   source: PriceAlertSource;
+  alertType?: AlertType;
   condition: PriceAlertCondition;
   targetPrice: number;
+  emaPeriod?: number;
+  emaTimeframe?: TimeframeInterval;
+  emaTriggerOn?: EmaAlertTriggerOn;
+  withinPct?: number;
+  lastEmaValue?: number | null;
   note?: string;
   active: boolean;
   triggeredAt: number | null;
@@ -343,9 +358,21 @@ export interface PriceAlert {
 
 export interface AlertDraft {
   symbol: string;
-  targetPrice: number;
+  alertType?: AlertType;
+  targetPrice?: number;
   condition?: PriceAlertCondition;
+  emaPeriod?: number;
+  emaTimeframe?: TimeframeInterval;
+  emaTriggerOn?: EmaAlertTriggerOn;
+  withinPct?: number;
   note?: string;
+}
+
+export interface EmaAlertSnapshot {
+  emaValue: number | null;
+  evaluatedPrice: number | null;
+  distancePct: number | null;
+  updatedAt: number;
 }
 
 export interface PushSubscriptionRecord {
@@ -356,4 +383,29 @@ export interface PushSubscriptionRecord {
 }
 
 export type MobileTabId = 'chart' | 'watchlist' | 'portfolio' | 'alerts';
+
+export type MarketBriefCadence = 'off' | 'daily' | 'weekly';
+
+export type MarketBriefDayOfWeek =
+  | 'monday'
+  | 'tuesday'
+  | 'wednesday'
+  | 'thursday'
+  | 'friday'
+  | 'saturday'
+  | 'sunday';
+
+export type MarketBriefProximityPct = 2 | 3 | 5;
+
+export interface MarketBriefSettings {
+  cadence: MarketBriefCadence;
+  dayOfWeek: MarketBriefDayOfWeek;
+  includePortfolioPnl: boolean;
+  includeWatchlistMovers: boolean;
+  includeApproachingAlerts: boolean;
+  approachingThresholdPct: MarketBriefProximityPct;
+  includeAiRecap: boolean;
+}
+
+
 

@@ -1,6 +1,7 @@
 import React from 'react';
-import { Eye, EyeOff, Settings, X } from 'lucide-react';
-import type { IndicatorKey, IndicatorSettings } from '../types/trading';
+import { BellPlus, Eye, EyeOff, Settings, X } from 'lucide-react';
+import type { IndicatorKey, IndicatorSettings, TimeframeInterval } from '../types/trading';
+import { formatTimeframeBadge } from '../utils/cronAlerts';
 import {
   DEFAULT_EMA_COLORS,
   DEFAULT_SMA_COLORS,
@@ -17,9 +18,11 @@ import {
 interface ChartIndicatorLegendProps {
   indicators: IndicatorSettings;
   hiddenIndicators: Partial<Record<IndicatorKey, boolean>>;
+  activeInterval?: TimeframeInterval;
   onToggleVisible: (key: IndicatorKey) => void;
   onRemove: (key: IndicatorKey) => void;
   onOpenSettings?: (key: IndicatorKey) => void;
+  onCreateEmaAlert?: (period: number) => void;
 }
 
 interface LegendRow {
@@ -33,9 +36,11 @@ interface LegendRow {
 export function ChartIndicatorLegend({
   indicators,
   hiddenIndicators,
+  activeInterval,
   onToggleVisible,
   onRemove,
   onOpenSettings,
+  onCreateEmaAlert,
 }: ChartIndicatorLegendProps) {
   const rows: LegendRow[] = [];
 
@@ -119,6 +124,7 @@ export function ChartIndicatorLegend({
   const fontFamilyCss = getIndicatorFontFamilyCss(typography.fontFamily);
   const fontWeightVal = typography.fontWeight === 'bold' ? 700 : 400;
   const badgeFontSize = Math.max(9, typography.fontSize - 1);
+  const tfLabel = activeInterval ? formatTimeframeBadge(activeInterval) : '1D';
 
   return (
     <div
@@ -134,6 +140,12 @@ export function ChartIndicatorLegend({
       {rows.map((row) => {
         const isHidden = Boolean(hiddenIndicators[row.key]);
         const canConfigure = Boolean(onOpenSettings);
+        const firstEnabledEmaPeriod =
+          row.key === 'ema'
+            ? row.periodBadges?.find((b) => b.enabled)?.period ??
+              row.periodBadges?.[0]?.period ??
+              200
+            : null;
 
         return (
           <div
@@ -152,6 +164,33 @@ export function ChartIndicatorLegend({
                 >
                   {row.periodBadges.map((badge) => {
                     const dimmed = isHidden || !badge.enabled;
+                    const canAlertBadge = row.key === 'ema' && Boolean(onCreateEmaAlert) && badge.enabled;
+                    if (canAlertBadge) {
+                      return (
+                        <button
+                          key={badge.period}
+                          type="button"
+                          data-testid={`indicator-legend-${row.key}-${badge.period}`}
+                          title={`Create ${tfLabel} EMA ${badge.period} alert`}
+                          aria-label={`Create ${tfLabel} EMA ${badge.period} alert`}
+                          onClick={() => onCreateEmaAlert?.(badge.period)}
+                          className="inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[#38bdf8]/18 hover:text-[#bae6fd]"
+                        >
+                          <span
+                            aria-hidden="true"
+                            style={{ backgroundColor: dimmed ? '#5d606b' : badge.color }}
+                            className="h-2 w-2 shrink-0 rounded-full"
+                          />
+                          <span
+                            className={
+                              dimmed ? 'text-[#5d606b] line-through opacity-70' : 'text-[#9598a1]'
+                            }
+                          >
+                            {badge.period}
+                          </span>
+                        </button>
+                      );
+                    }
                     return (
                       <span
                         key={badge.period}
@@ -201,6 +240,18 @@ export function ChartIndicatorLegend({
                   : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
               }`}
             >
+              {row.key === 'ema' && onCreateEmaAlert && firstEnabledEmaPeriod !== null && (
+                <button
+                  type="button"
+                  data-testid="indicator-ema-alert-btn"
+                  title={`Create dynamic EMA ${firstEnabledEmaPeriod} alert (${tfLabel})`}
+                  aria-label={`Create dynamic EMA ${firstEnabledEmaPeriod} alert`}
+                  onClick={() => onCreateEmaAlert(firstEnabledEmaPeriod)}
+                  className="rounded p-0.5 text-[#38bdf8] hover:bg-[#38bdf8]/20 hover:text-[#bae6fd]"
+                >
+                  <BellPlus className="h-3 w-3" />
+                </button>
+              )}
               {canConfigure && (
                 <button
                   type="button"

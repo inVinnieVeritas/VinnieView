@@ -71,6 +71,23 @@ service cloud.firestore {
         data.updatedAt <= 9999999999999;
     }
 
+    function isValidBriefMirrorWrite(data) {
+      return data is map &&
+        data.keys().size() <= 4 &&
+        'settings' in data &&
+        data.settings is map &&
+        'watchlist' in data &&
+        data.watchlist is list &&
+        data.watchlist.size() <= 200 &&
+        'portfolio' in data &&
+        data.portfolio is list &&
+        data.portfolio.size() <= 200 &&
+        'updatedAt' in data &&
+        data.updatedAt is number &&
+        data.updatedAt >= 0 &&
+        data.updatedAt <= 9999999999999;
+    }
+
     // Flexible, non-blocking workspace validation for /users/{userId}.
     // Intentionally avoids rigid key allowlists (hasOnly) so Display & Typography,
     // Candle Style, Indicator styles, and future workspace preferences never trigger
@@ -85,6 +102,7 @@ service cloud.firestore {
         (!('collapsedWatchlistSections' in data) || data.collapsedWatchlistSections is map) &&
         (!('indicators' in data) || data.indicators is map) &&
         (!('display' in data) || data.display is map) &&
+        (!('marketBrief' in data) || data.marketBrief is map) &&
         (!('pushSubscription' in data) || data.pushSubscription == null || data.pushSubscription is map) &&
         (!('createdAt' in data) || data.createdAt is timestamp) &&
         (!('updatedAt' in data) || data.updatedAt is timestamp);
@@ -112,8 +130,14 @@ service cloud.firestore {
         (!('ownerId' in data) || (isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId)) &&
         (!('symbol' in data) || isValidSymbolString(data.symbol)) &&
         (!('source' in data) || (data.source is string && data.source.size() <= 16 && data.source in ['binance', 'okx', 'dex', 'yahoo'])) &&
-        (!('condition' in data) || (data.condition is string && data.condition.size() <= 16 && data.condition in ['above', 'below', 'cross'])) &&
-        (!('targetPrice' in data) || (data.targetPrice is number && data.targetPrice > 0 && data.targetPrice <= 1000000000000)) &&
+        (!('alertType' in data) || (data.alertType is string && data.alertType in ['price', 'ema'])) &&
+        (!('condition' in data) || (data.condition is string && data.condition.size() <= 20 && data.condition in ['above', 'below', 'cross', 'crosses_above', 'crosses_below', 'within_pct'])) &&
+        (!('targetPrice' in data) || (data.targetPrice is number && data.targetPrice >= 0 && data.targetPrice <= 1000000000000 && (('alertType' in data && data.alertType == 'ema') || data.targetPrice > 0))) &&
+        (!('emaPeriod' in data) || (data.emaPeriod is int && data.emaPeriod >= 2 && data.emaPeriod <= 500)) &&
+        (!('emaTimeframe' in data) || (data.emaTimeframe is string && data.emaTimeframe in ['1m', '5m', '15m', '1h', '4h', '1d', '1w', '1M'])) &&
+        (!('emaTriggerOn' in data) || (data.emaTriggerOn is string && data.emaTriggerOn in ['candle_close', 'live_price'])) &&
+        (!('withinPct' in data) || (data.withinPct is number && data.withinPct > 0 && data.withinPct <= 25)) &&
+        (!('lastEmaValue' in data) || data.lastEmaValue == null || (data.lastEmaValue is number && data.lastEmaValue >= 0 && data.lastEmaValue <= 1000000000000)) &&
         (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
         (!('active' in data) || data.active is bool) &&
         (!('triggered' in data) || data.triggered is bool) &&
@@ -124,12 +148,22 @@ service cloud.firestore {
 
     // Minimal, non-sensitive active-alerts mirror keyed by a server-only 256-bit SHA-256 capability ID
     // derived from CRON_SECRET for Starter-Tier cold-start background cron recovery.
-    // Contains only { id, symbol, source, condition, targetPrice, createdAt } — zero PII or user workspace data.
+    // Contains only active alert thresholds (static price or dynamic EMA config) — zero PII or user workspace data.
     match /alertMirrors/{mirrorKey} {
       allow list: if false;
       allow delete: if false;
       allow get: if isValidMirrorKey(mirrorKey);
       allow create, update: if isValidMirrorKey(mirrorKey) && isValidAlertMirrorWrite(incoming());
+    }
+
+    // Minimal, non-sensitive scheduled market brief mirror keyed by a server-only 256-bit SHA-256
+    // capability ID derived from CRON_SECRET for Starter-Tier cold-start cron runs.
+    // Contains only brief settings, watchlist symbols, and minimal holding quantities — zero PII.
+    match /briefMirrors/{mirrorKey} {
+      allow list: if false;
+      allow delete: if false;
+      allow get: if isValidMirrorKey(mirrorKey);
+      allow create, update: if isValidMirrorKey(mirrorKey) && isValidBriefMirrorWrite(incoming());
     }
 
     // Collection: /users/{userId}

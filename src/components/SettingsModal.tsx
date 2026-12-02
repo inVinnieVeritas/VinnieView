@@ -1,13 +1,34 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Cloud, Download, LogOut, Merge, RotateCcw, Upload, X } from 'lucide-react';
+import {
+  Bell,
+  Cloud,
+  Download,
+  Loader2,
+  LogOut,
+  Merge,
+  RotateCcw,
+  Send,
+  Sparkles,
+  Upload,
+  X,
+} from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
   CandleStyleType,
   ChartDisplaySettings,
   DisplayRowDensity,
+  MarketBriefCadence,
+  MarketBriefDayOfWeek,
+  MarketBriefProximityPct,
+  MarketBriefSettings,
   PortfolioHolding,
   WorkspaceState,
 } from '../types/trading';
+import {
+  MARKET_BRIEF_DAYS,
+  MARKET_BRIEF_PROXIMITY_OPTIONS,
+  sanitizeMarketBriefSettings,
+} from '../utils/marketBrief';
 import {
   buildWorkspaceBackup,
   DEFAULT_ROW_DENSITY,
@@ -34,6 +55,10 @@ interface SettingsModalProps {
   onDismissLocalMerge: () => void;
   onImportWorkspace: (imported: WorkspaceState, importedPortfolio?: PortfolioHolding[]) => void;
   onUpdateDisplay: (next: ChartDisplaySettings) => void;
+  onUpdateMarketBrief: (next: MarketBriefSettings) => void;
+  onSendBriefNow: (
+    settingsOverride?: MarketBriefSettings
+  ) => Promise<{ ok: boolean; message: string }>;
   onClose: () => void;
 }
 
@@ -50,6 +75,8 @@ export function SettingsModal({
   onDismissLocalMerge,
   onImportWorkspace,
   onUpdateDisplay,
+  onUpdateMarketBrief,
+  onSendBriefNow,
   onClose,
 }: SettingsModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -57,10 +84,16 @@ export function SettingsModal({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [sendingBrief, setSendingBrief] = useState(false);
+  const [briefStatus, setBriefStatus] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setBackupMessage(null);
+    setBriefStatus(null);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
@@ -128,6 +161,32 @@ export function SettingsModal({
   const rowDensity = resolveRowDensity(workspace.display);
   const isTypographyModified =
     tickerFontSize !== DEFAULT_TICKER_FONT_SIZE || rowDensity !== DEFAULT_ROW_DENSITY;
+  const marketBrief = sanitizeMarketBriefSettings(workspace.marketBrief);
+
+  const handleBriefFieldUpdate = (patch: Partial<MarketBriefSettings>) => {
+    setBriefStatus(null);
+    onUpdateMarketBrief(sanitizeMarketBriefSettings({ ...marketBrief, ...patch }));
+  };
+
+  const handleSendBriefClick = async () => {
+    if (sendingBrief) return;
+    setSendingBrief(true);
+    setBriefStatus(null);
+    try {
+      const result = await onSendBriefNow(marketBrief);
+      setBriefStatus({
+        type: result.ok ? 'success' : 'error',
+        text: result.message,
+      });
+    } catch {
+      setBriefStatus({
+        type: 'error',
+        text: 'Unable to send market brief preview right now.',
+      });
+    } finally {
+      setSendingBrief(false);
+    }
+  };
 
   return (
     <div
@@ -499,6 +558,295 @@ export function SettingsModal({
                     </div>
                   </div>
                 </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Alerts & Notifications — Scheduled Market Brief */}
+          <section className="py-3" data-testid="scheduled-market-brief-section">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Bell className="h-3.5 w-3.5 text-[#5b8cff]" />
+                <h3 className="text-xs font-semibold text-white">Alerts &amp; Notifications</h3>
+              </div>
+              <span className="font-mono text-[10px] text-[#787b86]">Telegram Digest</span>
+            </div>
+
+            <div className="mt-2.5 rounded border border-[#2a2e39] bg-[#0b0e11] p-3 space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-white">Scheduled Market Brief</div>
+                  <p className="mt-0.5 text-[11px] text-[#868993]">
+                    Receive a scheduled Telegram digest of your portfolio, watchlist movers, and
+                    approaching alerts.
+                  </p>
+                </div>
+              </div>
+
+              {/* Cadence selector */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-[#868993]">Cadence</span>
+                <div
+                  role="group"
+                  aria-label="Market brief cadence"
+                  className="flex items-center gap-1 rounded border border-[#2a2e39] bg-[#131722] p-0.5"
+                >
+                  {(
+                    [
+                      { id: 'off', label: 'Off' },
+                      { id: 'daily', label: 'Daily' },
+                      { id: 'weekly', label: 'Weekly' },
+                    ] as Array<{ id: MarketBriefCadence; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`brief-cadence-${opt.id}`}
+                      aria-pressed={marketBrief.cadence === opt.id}
+                      onClick={() => handleBriefFieldUpdate({ cadence: opt.id })}
+                      className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                        marketBrief.cadence === opt.id
+                          ? 'bg-[#2962ff]/25 text-[#5b8cff]'
+                          : 'text-[#868993] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Day-of-Week selector when Weekly */}
+              {marketBrief.cadence === 'weekly' && (
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <label htmlFor="market-brief-day" className="text-xs text-[#868993]">
+                      Day of Week
+                    </label>
+                    <div className="text-[10px] text-[#5d606b]">Europe/Brussels time</div>
+                  </div>
+                  <select
+                    id="market-brief-day"
+                    data-testid="brief-day-select"
+                    value={marketBrief.dayOfWeek}
+                    onChange={(e) =>
+                      handleBriefFieldUpdate({
+                        dayOfWeek: e.target.value as MarketBriefDayOfWeek,
+                      })
+                    }
+                    className="rounded border border-[#2a2e39] bg-[#131722] px-2.5 py-1 text-xs text-white focus:border-[#2962ff] focus:outline-none"
+                  >
+                    {MARKET_BRIEF_DAYS.map((day) => (
+                      <option key={day.value} value={day.value}>
+                        {day.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {/* Digest section toggles */}
+              <div className="space-y-2.5 border-t border-[#1e222d] pt-2.5">
+                {/* Portfolio P&L */}
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs text-[#d1d4dc]">Portfolio P&amp;L</div>
+                    <div className="text-[10px] text-[#5d606b]">
+                      Total value, unrealized gain/loss, top winner &amp; loser
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    data-testid="brief-toggle-portfolio"
+                    aria-label="Include Portfolio P&L"
+                    aria-checked={marketBrief.includePortfolioPnl}
+                    onClick={() =>
+                      handleBriefFieldUpdate({
+                        includePortfolioPnl: !marketBrief.includePortfolioPnl,
+                      })
+                    }
+                    className={`h-5 w-9 shrink-0 rounded-full transition-colors ${
+                      marketBrief.includePortfolioPnl ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
+                    }`}
+                  >
+                    <span
+                      className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                        marketBrief.includePortfolioPnl ? 'translate-x-4' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* Watchlist Movers */}
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs text-[#d1d4dc]">Watchlist Movers</div>
+                    <div className="text-[10px] text-[#5d606b]">
+                      Top gainers &amp; losers (
+                      {marketBrief.cadence === 'daily' ? '24h change' : '7d / 1W change'})
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    data-testid="brief-toggle-movers"
+                    aria-label="Include Watchlist Movers"
+                    aria-checked={marketBrief.includeWatchlistMovers}
+                    onClick={() =>
+                      handleBriefFieldUpdate({
+                        includeWatchlistMovers: !marketBrief.includeWatchlistMovers,
+                      })
+                    }
+                    className={`h-5 w-9 shrink-0 rounded-full transition-colors ${
+                      marketBrief.includeWatchlistMovers ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
+                    }`}
+                  >
+                    <span
+                      className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                        marketBrief.includeWatchlistMovers ? 'translate-x-4' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* Approaching Alerts + Proximity Threshold */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs text-[#d1d4dc]">Approaching Alerts</div>
+                      <div className="text-[10px] text-[#5d606b]">
+                        Active price &amp; EMA alerts close to triggering
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      data-testid="brief-toggle-approaching"
+                      aria-label="Include Approaching Alerts"
+                      aria-checked={marketBrief.includeApproachingAlerts}
+                      onClick={() =>
+                        handleBriefFieldUpdate({
+                          includeApproachingAlerts: !marketBrief.includeApproachingAlerts,
+                        })
+                      }
+                      className={`h-5 w-9 shrink-0 rounded-full transition-colors ${
+                        marketBrief.includeApproachingAlerts ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
+                      }`}
+                    >
+                      <span
+                        className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                          marketBrief.includeApproachingAlerts
+                            ? 'translate-x-4'
+                            : 'translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {marketBrief.includeApproachingAlerts && (
+                    <div className="flex items-center justify-between gap-2 pl-2">
+                      <span className="text-[11px] text-[#868993]">Proximity Threshold</span>
+                      <div
+                        role="group"
+                        aria-label="Approaching alert proximity threshold"
+                        className="flex items-center gap-1 rounded border border-[#2a2e39] bg-[#131722] p-0.5"
+                      >
+                        {MARKET_BRIEF_PROXIMITY_OPTIONS.map((pct: MarketBriefProximityPct) => (
+                          <button
+                            key={pct}
+                            type="button"
+                            data-testid={`brief-threshold-${pct}`}
+                            aria-pressed={marketBrief.approachingThresholdPct === pct}
+                            onClick={() =>
+                              handleBriefFieldUpdate({ approachingThresholdPct: pct })
+                            }
+                            className={`rounded px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums transition-colors ${
+                              marketBrief.approachingThresholdPct === pct
+                                ? 'bg-[#2962ff]/25 text-[#5b8cff]'
+                                : 'text-[#868993] hover:text-white'
+                            }`}
+                          >
+                            {pct}%
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* AI Market Recap */}
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1 text-xs text-[#d1d4dc]">
+                      <Sparkles className="h-3 w-3 text-[#f59e0b]" />
+                      <span>AI Market Recap</span>
+                    </div>
+                    <div className="text-[10px] text-[#5d606b]">
+                      3 concise cross-asset theme bullets from live run data
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    data-testid="brief-toggle-ai"
+                    aria-label="Include AI Market Recap"
+                    aria-checked={marketBrief.includeAiRecap}
+                    onClick={() =>
+                      handleBriefFieldUpdate({
+                        includeAiRecap: !marketBrief.includeAiRecap,
+                      })
+                    }
+                    className={`h-5 w-9 shrink-0 rounded-full transition-colors ${
+                      marketBrief.includeAiRecap ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
+                    }`}
+                  >
+                    <span
+                      className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                        marketBrief.includeAiRecap ? 'translate-x-4' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {/* Send Brief Now test button */}
+              <div className="border-t border-[#1e222d] pt-2.5">
+                <button
+                  type="button"
+                  data-testid="send-brief-now-btn"
+                  disabled={sendingBrief || !user}
+                  onClick={handleSendBriefClick}
+                  className="flex w-full items-center justify-center gap-1.5 rounded bg-[#2962ff] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1e53e5] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {sendingBrief ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Generating &amp; Sending Brief…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Send className="h-3.5 w-3.5" />
+                      <span>Send Brief Now</span>
+                    </>
+                  )}
+                </button>
+                {!user && (
+                  <p className="mt-1.5 text-[11px] text-[#787b86]">
+                    Sign in with Google above to sync your brief settings and send a Telegram
+                    preview.
+                  </p>
+                )}
+                {briefStatus && (
+                  <p
+                    role="status"
+                    className={`mt-2 text-xs ${
+                      briefStatus.type === 'error' ? 'text-[#f23645]' : 'text-[#089981]'
+                    }`}
+                  >
+                    {briefStatus.text}
+                  </p>
+                )}
               </div>
             </div>
           </section>

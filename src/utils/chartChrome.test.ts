@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   computeCandleCloseCountdown,
   computeQuickRangeBarSpace,
+  computeResizeViewportPlan,
   formatLiveClock,
   formatMajorYAxisTickText,
   getCandleCloseTimestamp,
@@ -101,3 +102,66 @@ test('horizontal line overlay helpers compute readable contrast and trimmed labe
   assert.equal(resolveHorizontalLineLabel(undefined), '');
   assert.equal(resolveHorizontalLineLabel({ symbol: '🚀' }), '');
 });
+
+test('computeResizeViewportPlan preserves exact visible bar count and live offset from half-screen to 34-inch ultrawide and back', () => {
+  const halfScreenSnapshot = {
+    mainWidth: 1328,
+    containerWidth: 1400,
+    barSpace: 10,
+    offsetRightDistance: 60,
+    visibleRange: { from: 873, to: 1000, realFrom: 873, realTo: 1006 },
+    totalBars: 1000,
+  };
+
+  // Expand to 34-inch ultrawide full-screen (3100px chart container)
+  const expandPlan = computeResizeViewportPlan(halfScreenSnapshot, 3100);
+  assert.ok(expandPlan);
+  assert.equal(expandPlan.isGrowing, true);
+  assert.equal(expandPlan.anchorMode, 'live');
+  assert.equal(expandPlan.nextMainWidth, 3028);
+
+  const beforeVisibleBars = halfScreenSnapshot.mainWidth / halfScreenSnapshot.barSpace;
+  const afterVisibleBars = expandPlan.nextMainWidth / expandPlan.nextBarSpace;
+  assert.ok(Math.abs(beforeVisibleBars - afterVisibleBars) < 0.05);
+
+  // Round-trip back to half-screen (1400px chart container)
+  const shrinkPlan = computeResizeViewportPlan(
+    {
+      mainWidth: expandPlan.nextMainWidth,
+      containerWidth: 3100,
+      barSpace: expandPlan.nextBarSpace,
+      offsetRightDistance: expandPlan.offsetRightDistance,
+      visibleRange: halfScreenSnapshot.visibleRange,
+      totalBars: 1000,
+    },
+    1400
+  );
+  assert.ok(shrinkPlan);
+  assert.equal(shrinkPlan.isGrowing, false);
+  assert.ok(Math.abs(shrinkPlan.nextBarSpace - 10) < 0.01);
+  assert.ok(Math.abs(shrinkPlan.offsetRightDistance - 60) < 0.1);
+});
+
+test('computeResizeViewportPlan preserves historical right-edge candle anchor and ignores height-only or zero-width resizes', () => {
+  const historicalSnapshot = {
+    mainWidth: 1200,
+    containerWidth: 1272,
+    barSpace: 8,
+    offsetRightDistance: 0,
+    visibleRange: { from: 350, to: 500, realFrom: 350, realTo: 500 },
+    totalBars: 1000,
+  };
+
+  const plan = computeResizeViewportPlan(historicalSnapshot, 2472);
+  assert.ok(plan);
+  assert.equal(plan.anchorMode, 'historical');
+  assert.equal(plan.rightEdgeBarIndex, 499);
+  assert.equal(plan.offsetRightDistance, 0);
+  assert.equal(plan.nextBarSpace, 16);
+
+  // Height-only resize (same container width) returns null
+  assert.equal(computeResizeViewportPlan(historicalSnapshot, 1272), null);
+  // Hidden / collapsed container returns null
+  assert.equal(computeResizeViewportPlan(historicalSnapshot, 0), null);
+});
+

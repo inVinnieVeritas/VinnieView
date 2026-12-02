@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { Activity, AlertTriangle, Plus } from 'lucide-react';
 import {
   dispose,
   init,
@@ -17,6 +17,7 @@ import { okxWs } from '../services/okxWs';
 import type {
   ChartDisplaySettings,
   DrawingToolId,
+  EmaAlertSnapshot,
   EmojiMarkerExtendData,
   IndicatorKey,
   IndicatorLegendTypography,
@@ -26,12 +27,25 @@ import type {
   MagnetMode,
   OhlcBar,
   PriceAlert,
-  PriceAlertCondition,
   SerializedDrawing,
   SerializedDrawingStyles,
   SerializedPoint,
   TimeframeInterval,
 } from '../types/trading';
+import {
+  DEFAULT_EMA_ALERT_PERIOD,
+  DEFAULT_EMA_ALERT_TIMEFRAME,
+  formatAlertConditionShort,
+  isEmaAlert,
+} from '../utils/alerts';
+import { computeEmaSeries, formatTimeframeBadge, getLatestEmaValue } from '../utils/cronAlerts';
+import {
+  findNearestEmaHit,
+  updateEmaLineConfig,
+  type EmaHitCandidate,
+  type EmaLinePatch,
+  type EmaPolylineSample,
+} from '../utils/emaHitTest';
 import { registerCustomIndicators } from '../utils/customIndicators';
 import { registerCustomOverlays, type PriceAlertOverlayData } from '../utils/customOverlays';
 import {
@@ -51,11 +65,13 @@ import {
 import {
   computeCandleCloseCountdown,
   computeQuickRangeBarSpace,
+  computeResizeViewportPlan,
   formatLiveClock,
   formatMajorYAxisTickText,
   QUICK_RANGE_OPTIONS,
   type QuickRangeId,
   type QuickRangeOption,
+  type ResizeViewportSnapshot,
 } from '../utils/chartChrome';
 import {
   computeAutoFitBarSpace,
@@ -92,8 +108,9 @@ import {
   sanitizeDrawing,
   sanitizeEmojiExtendData,
 } from '../utils/storage';
-import { ChartAlertPopover } from './ChartAlertPopover';
+import { ChartAlertPopover, type ChartAlertEditPatch } from './ChartAlertPopover';
 import { ChartIndicatorLegend } from './ChartIndicatorLegend';
+import { EmaLinePopover } from './EmaLinePopover';
 import { FloatingDrawingToolbar } from './FloatingDrawingToolbar';
 import type { ActiveBarsSummary } from './SymbolDetailsCard';
 import { TextNotePopover } from './TextNotePopover';
@@ -165,17 +182,17 @@ interface ChartCanvasProps {
   onToggleIndicatorVisible: (key: IndicatorKey) => void;
   onRemoveIndicator: (key: IndicatorKey) => void;
   onOpenIndicatorSettings?: (key: IndicatorKey) => void;
+  onIndicatorsChange?: (next: IndicatorSettings) => void;
   onTogglePriceScale: () => void;
   onSelectInterval: (interval: TimeframeInterval) => void;
   onLatestBar?: (bar: OhlcBar) => void;
   onActiveBarsSummary?: (summary: ActiveBarsSummary | null) => void;
   onResolvedPrecision?: (symbol: string, pricePrecision: number, volumePrecision: number) => void;
   onCreateAlertAtPrice?: (symbol: string, price: number, note?: string) => void;
+  onCreateEmaAlert?: (symbol: string, period: number, timeframe: TimeframeInterval) => void;
   symbolAlerts?: PriceAlert[];
-  onUpdateAlert?: (
-    alertId: string,
-    patch: { condition?: PriceAlertCondition; targetPrice?: number; note?: string }
-  ) => void;
+  emaSnapshots?: Record<string, EmaAlertSnapshot>;
+  onUpdateAlert?: (alertId: string, patch: ChartAlertEditPatch) => void;
   onToggleAlert?: (alertId: string) => void;
   onRearmAlert?: (alertId: string) => void;
   onDeleteAlert?: (alertId: string) => void;
@@ -200,6 +217,14 @@ interface PriceAxisHoverState {
   y: number;
   left: number;
   price: number;
+}
+
+interface SelectedEmaLineState {
+  lineIndex: number;
+  period: number;
+  x: number;
+  y: number;
+  value: number;
 }
 
 function toKLineOverlayStyles(s: SerializedDrawingStyles): DeepPartial<OverlayStyle> {
@@ -638,13 +663,16 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       onToggleIndicatorVisible,
       onRemoveIndicator,
       onOpenIndicatorSettings,
+      onIndicatorsChange,
       onTogglePriceScale,
       onSelectInterval,
       onLatestBar,
       onActiveBarsSummary,
       onResolvedPrecision,
       onCreateAlertAtPrice,
+      onCreateEmaAlert,
       symbolAlerts = [],
+      emaSnapshots = {},
       onUpdateAlert,
       onToggleAlert,
       onRearmAlert,
@@ -660,6 +688,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const [loadError, setLoadError] = useState<string | null>(null);
     const [selectedDrawing, setSelectedDrawing] = useState<SerializedDrawing | null>(null);
     const [selectedAlertId, setSelectedAlertId] = useState<string | null>(null);
+    const [selectedEmaLine, setSelectedEmaLine] = useState<SelectedEmaLineState | null>(null);
     const [textNoteEditor, setTextNoteEditor] = useState<TextNoteEditorState | null>(null);
     const [barCount, setBarCount] = useState(0);
     const [measureActive, setMeasureActive] = useState(false);
@@ -674,6 +703,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const pricePrecisionRef = useRef(pricePrecision);
     pricePrecisionRef.current = pricePrecision;
     const draggingAlertIdRef = useRef<string | null>(null);
+    const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
+    const lastOverlayInteractionAtRef = useRef<number>(0);
+    const isResizingRef = useRef(false);
 
     // Refs to prevent stale closures inside klinecharts callbacks
     const symbolRef = useRef(symbol);
@@ -854,6 +886,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       };
       textNoteEditorRef.current = nextEditor;
       setSelectedDrawing(null);
+      setSelectedEmaLine(null);
       setTextNoteEditor(nextEditor);
     }, []);
 
@@ -1032,18 +1065,22 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         onSelected: (event: OverlayEvent<unknown>) => {
           if (event.overlay.id === pendingOverlayIdRef.current) return;
           if (textNoteEditorRef.current?.overlayId === event.overlay.id) return;
+          lastOverlayInteractionAtRef.current = Date.now();
           const serialized = serializeOverlay(event.overlay);
           if (serialized) {
             setSelectedAlertId(null);
+            setSelectedEmaLine(null);
             setSelectedDrawing(serialized);
           }
         },
         onClick: (event: OverlayEvent<unknown>) => {
           if (event.overlay.id === pendingOverlayIdRef.current) return;
           if (textNoteEditorRef.current?.overlayId === event.overlay.id) return;
+          lastOverlayInteractionAtRef.current = Date.now();
           const serialized = serializeOverlay(event.overlay);
           if (serialized) {
             setSelectedAlertId(null);
+            setSelectedEmaLine(null);
             setSelectedDrawing(serialized);
           }
         },
@@ -1476,6 +1513,216 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       [priceAxisHover, buildOverlayCallbacks, cancelPendingOverlay, commitCurrentOverlays]
     );
 
+    const handleCanvasMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+      pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
+    }, []);
+
+    const handleCanvasClick = useCallback(
+      (e: React.MouseEvent<HTMLDivElement>) => {
+        const down = pointerDownPosRef.current;
+        pointerDownPosRef.current = null;
+        if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5) {
+          return;
+        }
+
+        // Preserve drawing and alert line click priority
+        if (Date.now() - lastOverlayInteractionAtRef.current < 120) {
+          return;
+        }
+
+        if (activeToolRef.current !== 'cursor' || textNoteEditorRef.current || loadingBars) {
+          setSelectedEmaLine(null);
+          return;
+        }
+
+        const chart = chartRef.current;
+        const el = containerRef.current;
+        if (!chart || !el) {
+          setSelectedEmaLine(null);
+          return;
+        }
+
+        if (!indicators.ema.enabled || hiddenIndicatorsRef.current.ema) {
+          setSelectedEmaLine(null);
+          return;
+        }
+
+        const rect = el.getBoundingClientRect();
+        const localX = e.clientX - rect.left;
+        const localY = e.clientY - rect.top;
+        const mainSize = chart.getSize('candle_pane', 'main');
+        const paneLeft = mainSize ? mainSize.left : 0;
+        const rightAxisStartX =
+          mainSize && mainSize.width > 0
+            ? mainSize.left + mainSize.width
+            : Math.max(0, rect.width - 72);
+        const paneTop = mainSize ? mainSize.top : 0;
+        const paneBottom =
+          mainSize && mainSize.height > 0 ? mainSize.top + mainSize.height : rect.height;
+
+        if (
+          localX < paneLeft ||
+          localX >= rightAxisStartX ||
+          localY < paneTop ||
+          localY > paneBottom
+        ) {
+          setSelectedEmaLine(null);
+          return;
+        }
+
+        const bars = chart.getDataList();
+        if (bars.length === 0) {
+          setSelectedEmaLine(null);
+          return;
+        }
+
+        const converted = chart.convertFromPixel([{ x: localX, y: localY }], {
+          paneId: 'candle_pane',
+          absolute: true,
+        });
+        const pt = Array.isArray(converted) ? converted[0] : converted;
+        const rawIndex = pt?.dataIndex;
+        if (typeof rawIndex !== 'number' || !Number.isFinite(rawIndex)) {
+          setSelectedEmaLine(null);
+          return;
+        }
+
+        const centerIdx = Math.max(0, Math.min(bars.length - 1, Math.round(rawIndex)));
+        const sampleIndices: number[] = [];
+        for (let idx = centerIdx - 2; idx <= centerIdx + 2; idx++) {
+          if (idx >= 0 && idx < bars.length) {
+            sampleIndices.push(idx);
+          }
+        }
+        if (sampleIndices.length === 0) {
+          setSelectedEmaLine(null);
+          return;
+        }
+
+        const allEmaLines = resolveMovingAverageLines(indicators.ema, DEFAULT_EMA_COLORS);
+        const activeEmaEntries = allEmaLines
+          .map((line, lineIndex) => ({ line, lineIndex }))
+          .filter(({ line }) => line.enabled);
+
+        if (activeEmaEntries.length === 0) {
+          setSelectedEmaLine(null);
+          return;
+        }
+
+        const emaIndicator = chart.getIndicators({ id: 'ind_ema', paneId: 'candle_pane' })[0];
+        const indicatorResult = Array.isArray(emaIndicator?.result)
+          ? (emaIndicator.result as Array<Record<string, unknown> | undefined>)
+          : [];
+        const indicatorFigures = Array.isArray(emaIndicator?.figures) ? emaIndicator.figures : [];
+
+        const candidates: EmaHitCandidate[] = [];
+
+        activeEmaEntries.forEach(({ line, lineIndex }, activeIdx) => {
+          const figKey = indicatorFigures[activeIdx]?.key ?? `ema${activeIdx + 1}`;
+          let fallbackSeries: Array<number | null> | null = null;
+          const validPoints: Array<{ dataIndex: number; value: number }> = [];
+
+          for (const sampleIdx of sampleIndices) {
+            const row = indicatorResult[sampleIdx];
+            let val: number | undefined;
+            if (row) {
+              const direct = row[figKey];
+              const byPeriod = row[`ema${line.period}`];
+              if (typeof direct === 'number' && Number.isFinite(direct)) {
+                val = direct;
+              } else if (typeof byPeriod === 'number' && Number.isFinite(byPeriod)) {
+                val = byPeriod;
+              }
+            }
+            if (val === undefined) {
+              if (!fallbackSeries) {
+                fallbackSeries = computeEmaSeries(
+                  bars.map((b) => b.close),
+                  line.period
+                );
+              }
+              const computed = fallbackSeries[sampleIdx];
+              if (typeof computed === 'number' && Number.isFinite(computed)) {
+                val = computed;
+              }
+            }
+            if (typeof val === 'number' && Number.isFinite(val)) {
+              validPoints.push({ dataIndex: sampleIdx, value: val });
+            }
+          }
+
+          if (validPoints.length === 0) return;
+
+          const pixelCoords = chart.convertToPixel(validPoints, {
+            paneId: 'candle_pane',
+            absolute: true,
+          });
+          const coordArr = Array.isArray(pixelCoords) ? pixelCoords : [pixelCoords];
+          const samples: EmaPolylineSample[] = [];
+          for (let i = 0; i < validPoints.length; i++) {
+            const coord = coordArr[i];
+            if (
+              coord &&
+              typeof coord.x === 'number' &&
+              Number.isFinite(coord.x) &&
+              typeof coord.y === 'number' &&
+              Number.isFinite(coord.y)
+            ) {
+              samples.push({
+                x: coord.x,
+                y: coord.y,
+                value: validPoints[i].value,
+              });
+            }
+          }
+
+          if (samples.length > 0) {
+            candidates.push({
+              lineIndex,
+              period: line.period,
+              color: line.color,
+              lineWidth: line.lineWidth,
+              samples,
+            });
+          }
+        });
+
+        const hit = findNearestEmaHit({
+          clickX: localX,
+          clickY: localY,
+          candidates,
+          maxDistancePx: 10,
+        });
+
+        if (hit) {
+          setSelectedDrawing(null);
+          setSelectedAlertId(null);
+          setSelectedEmaLine({
+            lineIndex: hit.lineIndex,
+            period: hit.period,
+            x: localX,
+            y: localY,
+            value: hit.value,
+          });
+        } else {
+          setSelectedEmaLine(null);
+        }
+      },
+      [indicators.ema, loadingBars]
+    );
+
+    const handleUpdateSelectedEmaLine = useCallback(
+      (patch: EmaLinePatch) => {
+        if (!selectedEmaLine || !onIndicatorsChange) return;
+        const nextEma = updateEmaLineConfig(indicators.ema, selectedEmaLine.lineIndex, patch);
+        onIndicatorsChange({
+          ...indicators,
+          ema: nextEma,
+        });
+      },
+      [selectedEmaLine, indicators, onIndicatorsChange]
+    );
+
     useImperativeHandle(
       ref,
       () => ({
@@ -1486,6 +1733,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           cancelPendingOverlay();
           onActiveToolChangeRef.current('cursor');
           setSelectedDrawing(null);
+          setSelectedEmaLine(null);
         },
         resetView: resetChartView,
         undo: handleUndo,
@@ -1513,6 +1761,12 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       const chart = init(el, {
         locale: 'en-US',
         styles: buildChartStyles(display, pricePrecision, symbol, indicators.legendTypography),
+        layout: {
+          barSpaceLimit: {
+            min: 1,
+            max: 120,
+          },
+        },
         formatter: {
           formatExtendText: ({ type, data }) => {
             if (type !== 'last_price') return '';
@@ -1630,6 +1884,10 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           }
 
           if (type === 'forward') {
+            if (isResizingRef.current) {
+              callback([], { forward: true, backward: false });
+              return;
+            }
             if (timestamp === null || !Number.isFinite(timestamp)) {
               callback([], { forward: false, backward: false });
               return;
@@ -1778,12 +2036,110 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         },
       });
 
+      let resizeGeneration = 0;
+      let pendingResizeSnapshot: ResizeViewportSnapshot | null = null;
+
+      const captureLiveViewportSnapshot = (): ResizeViewportSnapshot | null => {
+        const mainSize = chart.getSize('candle_pane', 'main');
+        const rootSize = chart.getSize('candle_pane', 'root');
+        const totalBars = chart.getDataList().length;
+        if (
+          !mainSize ||
+          mainSize.width <= 0 ||
+          !rootSize ||
+          rootSize.width <= 0 ||
+          totalBars <= 0
+        ) {
+          return null;
+        }
+        const barSpace = chart.getBarSpace().bar;
+        if (!Number.isFinite(barSpace) || barSpace <= 0) return null;
+        return {
+          mainWidth: mainSize.width,
+          containerWidth: rootSize.width,
+          barSpace,
+          offsetRightDistance: chart.getOffsetRightDistance(),
+          visibleRange: chart.getVisibleRange(),
+          totalBars,
+        };
+      };
+
       const observer = new ResizeObserver(() => {
-        chart.resize();
+        const nextW = Math.floor(el.clientWidth);
+        const nextH = Math.floor(el.clientHeight);
+        if (nextW <= 0 || nextH <= 0) {
+          return;
+        }
+
+        setSelectedEmaLine(null);
+
+        const snapshot = pendingResizeSnapshot ?? captureLiveViewportSnapshot();
+        const barSpaceLimit = chart.getLayoutOptions().barSpaceLimit;
+        const plan = snapshot
+          ? computeResizeViewportPlan(snapshot, nextW, barSpaceLimit)
+          : null;
+
+        const gen = ++resizeGeneration;
+        isResizingRef.current = true;
+        if (snapshot && plan) {
+          pendingResizeSnapshot = snapshot;
+        }
+
+        const finishResizeCycle = () => {
+          if (gen !== resizeGeneration) return;
+          pendingResizeSnapshot = null;
+          isResizingRef.current = false;
+        };
+
+        if (!plan) {
+          chart.resize();
+          applyCandleYAxis(chart);
+          Promise.resolve().then(finishResizeCycle);
+          return;
+        }
+
+        const restoreRightAnchor = () => {
+          if (plan.anchorMode === 'live') {
+            chart.setOffsetRightDistance(plan.offsetRightDistance);
+          } else {
+            chart.scrollToDataIndex(plan.rightEdgeBarIndex, 0);
+          }
+        };
+
+        if (plan.isGrowing) {
+          // Growing (e.g. half-screen split -> 34-inch ultrawide): widen barSpace BEFORE
+          // layout expands totalBarSpace so visible bar count never spikes to multi-year history.
+          chart.setBarSpace(plan.nextBarSpace);
+          restoreRightAnchor();
+          chart.resize();
+          applyCandleYAxis(chart);
+
+          // Immediately after layout updates totalBarSpace (before browser paint), lock right anchor & Y-axis auto-scale
+          Promise.resolve().then(() => {
+            if (gen !== resizeGeneration) return;
+            restoreRightAnchor();
+            applyCandleYAxis(chart);
+            Promise.resolve().then(finishResizeCycle);
+          });
+        } else {
+          // Shrinking (e.g. 34-inch ultrawide -> half-screen split): shrink totalBarSpace FIRST
+          // while barSpace is still wider, then scale barSpace down before browser paint.
+          chart.resize();
+
+          Promise.resolve().then(() => {
+            if (gen !== resizeGeneration) return;
+            chart.setBarSpace(plan.nextBarSpace);
+            restoreRightAnchor();
+            applyCandleYAxis(chart);
+            Promise.resolve().then(finishResizeCycle);
+          });
+        }
       });
       observer.observe(el);
 
       return () => {
+        resizeGeneration++;
+        isResizingRef.current = false;
         observer.disconnect();
         stopDexPoll();
         stopStockPoll();
@@ -2172,6 +2528,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       // Starting any new tool clears any lingering temporary measurement
       clearTemporaryMeasure();
       setSelectedDrawing(null);
+      setSelectedEmaLine(null);
 
       // Temporary TradingView-style Measuring Tape / Ruler (never persisted to Firestore or Undo/Redo)
       if (activeTool === 'measureTool') {
@@ -2345,6 +2702,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             setSelectedDrawing(null);
           }
           setSelectedAlertId(null);
+          setSelectedEmaLine(null);
           return;
         }
 
@@ -2411,11 +2769,30 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       [selectedDrawing, commitCurrentOverlays]
     );
 
-    // Clear selected alert popover on symbol change or if the selected alert disappears
+    // Clear selected alert & EMA popovers on symbol/interval change or if targets disappear
     useEffect(() => {
       setSelectedAlertId(null);
+      setSelectedEmaLine(null);
       draggingAlertIdRef.current = null;
     }, [symbol]);
+
+    useEffect(() => {
+      setSelectedEmaLine(null);
+    }, [interval]);
+
+    useEffect(() => {
+      if (!selectedEmaLine) return;
+      if (!indicators.ema.enabled || hiddenIndicators.ema) {
+        setSelectedEmaLine(null);
+        return;
+      }
+      const line = resolveMovingAverageLines(indicators.ema, DEFAULT_EMA_COLORS)[
+        selectedEmaLine.lineIndex
+      ];
+      if (!line || line.period !== selectedEmaLine.period) {
+        setSelectedEmaLine(null);
+      }
+    }, [selectedEmaLine, indicators.ema, hiddenIndicators.ema]);
 
     useEffect(() => {
       if (selectedAlertId && !symbolAlerts.some((a) => a.id === selectedAlertId)) {
@@ -2423,7 +2800,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       }
     }, [selectedAlertId, symbolAlerts]);
 
-    // Render TradingView-style horizontal dashed price alert lines in isolated PRICE_ALERTS_GROUP
+    // Render TradingView-style horizontal dashed price & dynamic EMA alert lines in isolated PRICE_ALERTS_GROUP
     useEffect(() => {
       const chart = chartRef.current;
       if (!chart || loadingBars || barCount === 0) return;
@@ -2431,17 +2808,59 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
       chart.removeOverlay({ groupId: PRICE_ALERTS_GROUP });
 
-      // Sort triggered alerts behind active alerts so active amber lines stay crisply on top
+      const loadedBars = chart.getDataList();
+      const latestBarClose =
+        loadedBars.length > 0 ? loadedBars[loadedBars.length - 1]?.close : undefined;
+
+      // Sort triggered alerts behind active alerts so active lines stay crisply on top
       const ordered = [...symbolAlerts].sort((a, b) => Number(a.active) - Number(b.active));
 
       for (const alert of ordered) {
-        if (!Number.isFinite(alert.targetPrice) || alert.targetPrice <= 0) continue;
+        const isEma = isEmaAlert(alert);
+        let displayPrice = alert.targetPrice;
+
+        if (isEma) {
+          const period = Math.trunc(alert.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD);
+          const alertTf = alert.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME;
+          if (alertTf === interval && loadedBars.length >= period) {
+            const localEma = getLatestEmaValue(
+              loadedBars.map((b) => ({ timestamp: b.timestamp, close: b.close })),
+              period,
+              typeof latestBarClose === 'number' && Number.isFinite(latestBarClose)
+                ? latestBarClose
+                : undefined
+            );
+            if (localEma !== null && Number.isFinite(localEma) && localEma > 0) {
+              displayPrice = localEma;
+            }
+          }
+          if (!Number.isFinite(displayPrice) || displayPrice <= 0 || alertTf !== interval) {
+            const snapVal = emaSnapshots[alert.id]?.emaValue;
+            if (typeof snapVal === 'number' && Number.isFinite(snapVal) && snapVal > 0) {
+              displayPrice = snapVal;
+            } else if (
+              typeof alert.lastEmaValue === 'number' &&
+              Number.isFinite(alert.lastEmaValue) &&
+              alert.lastEmaValue > 0
+            ) {
+              displayPrice = alert.lastEmaValue;
+            }
+          }
+        }
+
+        if (!Number.isFinite(displayPrice) || displayPrice <= 0) continue;
         const isTriggered = !alert.active && alert.triggeredAt !== null;
         const extendData: PriceAlertOverlayData = {
           alertId: alert.id,
+          alertType: isEma ? 'ema' : 'price',
           condition: alert.condition,
           active: alert.active,
           triggered: isTriggered,
+          emaPeriod: isEma ? alert.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD : undefined,
+          emaTimeframe: isEma ? alert.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME : undefined,
+          emaTriggerOn: isEma ? alert.emaTriggerOn ?? 'candle_close' : undefined,
+          withinPct: isEma ? alert.withinPct : undefined,
+          chartInterval: interval,
           note: alert.note,
         };
 
@@ -2449,25 +2868,29 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           id: `price_alert_${alert.id}`,
           name: 'priceAlertLine',
           groupId: PRICE_ALERTS_GROUP,
-          lock: !alert.active,
+          lock: !alert.active || isEma,
           visible: true,
-          points: [{ value: alert.targetPrice }],
+          points: [{ value: displayPrice }],
           extendData,
           onClick: () => {
+            lastOverlayInteractionAtRef.current = Date.now();
             setSelectedDrawing(null);
+            setSelectedEmaLine(null);
             setSelectedAlertId(alert.id);
           },
           onSelected: () => {
+            lastOverlayInteractionAtRef.current = Date.now();
             setSelectedDrawing(null);
+            setSelectedEmaLine(null);
             setSelectedAlertId(alert.id);
           },
           onPressedMoveStart: () => {
-            if (!alert.active) return;
+            if (!alert.active || isEma) return;
             draggingAlertIdRef.current = alert.id;
           },
           onPressedMoveEnd: (event: OverlayEvent<unknown>) => {
             draggingAlertIdRef.current = null;
-            if (!alert.active) return;
+            if (!alert.active || isEma) return;
             const rawVal = event.overlay.points?.[0]?.value;
             if (typeof rawVal !== 'number' || !Number.isFinite(rawVal) || rawVal <= 0) return;
             const decimals = Math.max(0, Math.min(8, pricePrecisionRef.current));
@@ -2484,11 +2907,18 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           chart.removeOverlay({ groupId: PRICE_ALERTS_GROUP });
         }
       };
-    }, [symbolAlerts, symbol, barCount, loadingBars, pricePrecision]);
+    }, [symbolAlerts, emaSnapshots, symbol, interval, barCount, loadingBars, pricePrecision]);
 
     const selectedChartAlert = selectedAlertId
       ? symbolAlerts.find((a) => a.id === selectedAlertId) ?? null
       : null;
+
+    const selectedEmaLineConfig = selectedEmaLine
+      ? resolveMovingAverageLines(indicators.ema, DEFAULT_EMA_COLORS)[selectedEmaLine.lineIndex] ??
+        null
+      : null;
+
+    const activeEmaChartAlerts = symbolAlerts.filter((a) => a.active && isEmaAlert(a));
 
     const isLogScale = !percentageScale && display.priceScale === 'logarithm';
     const timeframeLabel =
@@ -2530,10 +2960,91 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           <ChartIndicatorLegend
             indicators={indicators}
             hiddenIndicators={hiddenIndicators}
+            activeInterval={interval}
             onToggleVisible={onToggleIndicatorVisible}
             onRemove={onRemoveIndicator}
             onOpenSettings={onOpenIndicatorSettings}
+            onCreateEmaAlert={
+              onCreateEmaAlert
+                ? (period) => onCreateEmaAlert(symbol, period, interval)
+                : undefined
+            }
           />
+
+          {/* Active Dynamic EMA Alerts Chart HUD Strip (with Timeframe Mismatch Indicator) */}
+          {activeEmaChartAlerts.length > 0 && (
+            <div
+              data-testid="chart-ema-alerts-hud"
+              className="pointer-events-none absolute top-2 right-[84px] z-10 flex max-w-[60%] flex-wrap items-center justify-end gap-1.5"
+            >
+              {activeEmaChartAlerts.slice(0, 4).map((alert) => {
+                const alertTf = alert.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME;
+                const period = alert.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD;
+                const isMismatch = alertTf !== interval;
+                const snapVal = emaSnapshots[alert.id]?.emaValue ?? alert.lastEmaValue ?? null;
+
+                return (
+                  <div
+                    key={alert.id}
+                    data-testid={`chart-ema-alert-badge-${alert.id}`}
+                    className={`pointer-events-auto flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[10px] shadow-md backdrop-blur-sm ${
+                      isMismatch
+                        ? 'border-amber-400/50 bg-[#181c27]/92 text-amber-200'
+                        : 'border-[#38bdf8]/45 bg-[#181c27]/92 text-[#bae6fd]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDrawing(null);
+                        setSelectedEmaLine(null);
+                        setSelectedAlertId(alert.id);
+                      }}
+                      title="Click to edit dynamic EMA alert"
+                      className="flex items-center gap-1 text-left hover:text-white"
+                    >
+                      {isMismatch ? (
+                        <AlertTriangle className="h-3 w-3 shrink-0 text-amber-400" />
+                      ) : (
+                        <Activity className="h-3 w-3 shrink-0 text-[#38bdf8]" />
+                      )}
+                      <span className="font-semibold">
+                        {formatTimeframeBadge(alertTf)} EMA {period}
+                      </span>
+                      <span className="opacity-80">
+                        {formatAlertConditionShort(alert.condition, alert.withinPct)}
+                      </span>
+                      {snapVal && snapVal > 0 ? (
+                        <span className="tabular-nums opacity-90">
+                          ${formatPrice(snapVal, pricePrecision)}
+                        </span>
+                      ) : null}
+                      <span className="rounded bg-[#0b0e11]/70 px-1 text-[9px] text-[#94a3b8]">
+                        {alert.emaTriggerOn === 'live_price' ? 'Live' : 'Close'}
+                      </span>
+                    </button>
+
+                    {isMismatch && (
+                      <button
+                        type="button"
+                        data-testid={`chart-ema-switch-tf-${alert.id}`}
+                        title={`Alert monitors ${formatTimeframeBadge(alertTf)} while chart is ${formatTimeframeBadge(interval)}. Click to switch chart to ${formatTimeframeBadge(alertTf)}.`}
+                        onClick={() => onSelectInterval(alertTf)}
+                        className="rounded border border-amber-400/45 bg-amber-400/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200 transition-colors hover:bg-amber-400/30 hover:text-white"
+                      >
+                        Alert TF {formatTimeframeBadge(alertTf)} · viewing {formatTimeframeBadge(interval)}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              {activeEmaChartAlerts.length > 4 && (
+                <span className="pointer-events-auto rounded border border-[#38bdf8]/35 bg-[#181c27]/90 px-1.5 py-0.5 font-mono text-[10px] text-[#7dd3fc]">
+                  +{activeEmaChartAlerts.length - 4} EMA
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Floating Drawing Properties Toolbar */}
           {selectedDrawing && !textNoteEditor && !selectedChartAlert && (
@@ -2551,11 +3062,13 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             />
           )}
 
-          {/* Quick-Edit Popover for Clicked Price Alert Line/Badge on Chart */}
+          {/* Quick-Edit Popover for Clicked Price / EMA Alert Line/Badge on Chart */}
           {selectedChartAlert && !textNoteEditor && onUpdateAlert && onDeleteAlert && (
             <ChartAlertPopover
               alert={selectedChartAlert}
               pricePrecision={pricePrecision}
+              currentInterval={interval}
+              onSelectInterval={onSelectInterval}
               onSave={(alertId, patch) => onUpdateAlert(alertId, patch)}
               onToggle={onToggleAlert}
               onRearm={onRearmAlert}
@@ -2563,6 +3076,37 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               onClose={() => setSelectedAlertId(null)}
             />
           )}
+
+          {/* Inline EMA Line Style & Alert Popover */}
+          {selectedEmaLine &&
+            selectedEmaLineConfig &&
+            !textNoteEditor &&
+            !selectedChartAlert &&
+            !selectedDrawing && (
+              <EmaLinePopover
+                period={selectedEmaLineConfig.period}
+                color={selectedEmaLineConfig.color}
+                lineWidth={selectedEmaLineConfig.lineWidth}
+                enabled={selectedEmaLineConfig.enabled}
+                value={selectedEmaLine.value}
+                pricePrecision={pricePrecision}
+                interval={interval}
+                x={selectedEmaLine.x}
+                y={selectedEmaLine.y}
+                containerWidth={containerRef.current?.clientWidth ?? 800}
+                containerHeight={containerRef.current?.clientHeight ?? 500}
+                onUpdate={handleUpdateSelectedEmaLine}
+                onCreateAlert={
+                  onCreateEmaAlert
+                    ? () => onCreateEmaAlert(symbol, selectedEmaLineConfig.period, interval)
+                    : undefined
+                }
+                onOpenSettings={
+                  onOpenIndicatorSettings ? () => onOpenIndicatorSettings('ema') : undefined
+                }
+                onClose={() => setSelectedEmaLine(null)}
+              />
+            )}
 
           {/* Inline Text Note / Horizontal Line Label Input Popover */}
           {textNoteEditor && (
@@ -2642,6 +3186,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             <div
               ref={containerRef}
               data-testid="klinechart-canvas"
+              onMouseDown={handleCanvasMouseDown}
+              onClick={handleCanvasClick}
               onDoubleClick={handleCanvasDoubleClick}
               className={`h-full w-full touch-none bg-transparent ${
                 activeTool === 'simpleAnnotation' ? 'cursor-text' : ''

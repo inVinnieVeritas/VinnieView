@@ -128,3 +128,40 @@ test('reconcileRemoteAlerts applies cross-device targetPrice edits immediately w
   assert.equal(deviceB[0].targetPrice, 96500);
 });
 
+test('sanitizePriceAlert validates dynamic EMA alerts across 1d/1w/lower timeframes and conditions', () => {
+  const validEma = sanitizePriceAlert({
+    id: 'alert_ema_200_1d',
+    symbol: 'ES1!',
+    alertType: 'ema',
+    condition: 'within_pct',
+    emaPeriod: 200,
+    emaTimeframe: '1d',
+    emaTriggerOn: 'candle_close',
+    withinPct: 1.25,
+    targetPrice: 0,
+    active: true,
+    triggeredAt: null,
+  });
+
+  assert.ok(validEma);
+  assert.equal(validEma.alertType, 'ema');
+  assert.equal(validEma.source, 'yahoo');
+  assert.equal(validEma.emaPeriod, 200);
+  assert.equal(validEma.emaTimeframe, '1d');
+  assert.equal(validEma.emaTriggerOn, 'candle_close');
+  assert.equal(validEma.withinPct, 1.25);
+
+  // Invalid EMA period rejected
+  assert.equal(
+    sanitizePriceAlert({
+      symbol: 'BTCUSDT',
+      alertType: 'ema',
+      condition: 'crosses_above',
+      emaPeriod: 1,
+      emaTimeframe: '1w',
+    }),
+    null
+  );
+});
+
+

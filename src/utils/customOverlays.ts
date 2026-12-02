@@ -1,30 +1,80 @@
 import { registerOverlay, type KLineData } from 'klinecharts';
-import type { EmojiMarkerExtendData, PriceAlertCondition } from '../types/trading';
+import type {
+  AlertType,
+  EmaAlertTriggerOn,
+  EmojiMarkerExtendData,
+  PriceAlertCondition,
+  TimeframeInterval,
+} from '../types/trading';
 import { isLightHexColor, resolveHorizontalLineLabel } from './chartChrome';
+import { formatTimeframeBadge } from './cronAlerts';
 import { formatPrice } from './market';
 import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
 
 export interface PriceAlertOverlayData {
   alertId: string;
+  alertType?: AlertType;
   condition: PriceAlertCondition;
   active: boolean;
   triggered: boolean;
+  emaPeriod?: number;
+  emaTimeframe?: TimeframeInterval;
+  emaTriggerOn?: EmaAlertTriggerOn;
+  withinPct?: number;
+  chartInterval?: TimeframeInterval;
   note?: string;
 }
 
 export function formatChartAlertBadgeText(
-  data: Pick<PriceAlertOverlayData, 'condition' | 'active' | 'triggered' | 'note'>,
+  data: Pick<
+    PriceAlertOverlayData,
+    | 'alertType'
+    | 'condition'
+    | 'active'
+    | 'triggered'
+    | 'emaPeriod'
+    | 'emaTimeframe'
+    | 'emaTriggerOn'
+    | 'withinPct'
+    | 'chartInterval'
+    | 'note'
+  >,
   price: number,
   precision = 2
 ): string {
+  const formattedPrice = formatPrice(price, precision);
+  const cleanNote = typeof data.note === 'string' ? data.note.trim() : '';
+  const snippet =
+    cleanNote.length > 0
+      ? cleanNote.length > 20
+        ? `${cleanNote.slice(0, 19)}…`
+        : cleanNote
+      : '';
+
+  if (data.alertType === 'ema') {
+    const tf = formatTimeframeBadge(data.emaTimeframe ?? '1d');
+    const period = Math.trunc(data.emaPeriod ?? 200);
+    const condSymbol =
+      data.condition === 'crosses_above' || data.condition === 'above'
+        ? '≥'
+        : data.condition === 'crosses_below' || data.condition === 'below'
+          ? '≤'
+          : `±${typeof data.withinPct === 'number' && Number.isFinite(data.withinPct) ? Number(data.withinPct.toFixed(2)) : 1}%`;
+    const modeTag = data.emaTriggerOn === 'live_price' ? 'Live' : 'Close';
+    const statusPrefix = data.active ? '' : data.triggered ? '[Triggered] ' : '[Paused] ';
+    const tfMismatch =
+      data.chartInterval && data.emaTimeframe && data.chartInterval !== data.emaTimeframe
+        ? ` · Chart ${formatTimeframeBadge(data.chartInterval)}`
+        : '';
+    const base = `${statusPrefix}${tf} EMA ${period} ${condSymbol} ${formattedPrice} (${modeTag})${tfMismatch}`;
+    return snippet ? `${base} · ${snippet}` : base;
+  }
+
   const symbol =
     data.condition === 'above' ? '>' : data.condition === 'below' ? '<' : '×';
-  const formattedPrice = formatPrice(price, precision);
   const prefix = data.active ? 'Alert' : data.triggered ? 'Triggered' : 'Paused';
   const base = `${prefix} ${symbol} ${formattedPrice}`;
-  const cleanNote = typeof data.note === 'string' ? data.note.trim() : '';
-  if (!cleanNote) return base;
-  const snippet = cleanNote.length > 22 ? `${cleanNote.slice(0, 21)}…` : cleanNote;
+  if (!snippet) return base;
   return `${base} · ${snippet}`;
 }
 
@@ -1213,22 +1263,35 @@ export function registerCustomOverlays(): void {
       if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return [];
 
       const rawData = overlay.extendData as PriceAlertOverlayData | undefined;
+      const isEma = rawData?.alertType === 'ema';
       const alertData: PriceAlertOverlayData = {
         alertId: rawData?.alertId ?? '',
+        alertType: isEma ? 'ema' : 'price',
         condition:
           rawData?.condition === 'above' ||
           rawData?.condition === 'below' ||
-          rawData?.condition === 'cross'
+          rawData?.condition === 'cross' ||
+          rawData?.condition === 'crosses_above' ||
+          rawData?.condition === 'crosses_below' ||
+          rawData?.condition === 'within_pct'
             ? rawData.condition
-            : 'above',
+            : isEma
+              ? 'crosses_above'
+              : 'above',
         active: rawData?.active !== false,
         triggered: rawData?.triggered === true,
+        emaPeriod: rawData?.emaPeriod,
+        emaTimeframe: rawData?.emaTimeframe,
+        emaTriggerOn: rawData?.emaTriggerOn,
+        withinPct: rawData?.withinPct,
+        chartInterval: rawData?.chartInterval,
         note: typeof rawData?.note === 'string' ? rawData.note : undefined,
       };
 
       const precision = chart.getSymbol()?.pricePrecision ?? 2;
       const isActive = alertData.active;
-      const accentColor = isActive ? '#f59e0b' : '#64748b';
+      const accentColor = isActive ? (isEma ? '#38bdf8' : '#f59e0b') : '#64748b';
+      const textColor = isActive ? (isEma ? '#bae6fd' : '#fde68a') : '#cbd5e1';
       const badgeText = formatChartAlertBadgeText(alertData, val, precision);
       const badgeX = Math.max(12, bounding.width - 10);
       const drawBadgeBelow = c0.y < 26;
@@ -1244,7 +1307,7 @@ export function registerCustomOverlays(): void {
           },
           styles: {
             style: 'dashed',
-            dashedValue: isActive ? [6, 4] : [3, 4],
+            dashedValue: isActive ? (isEma ? [4, 3] : [6, 4]) : [3, 4],
             color: accentColor,
             size: isActive ? 1.5 : 1,
           },
@@ -1259,7 +1322,7 @@ export function registerCustomOverlays(): void {
             baseline: drawBadgeBelow ? 'top' : 'bottom',
           },
           styles: {
-            color: isActive ? '#fde68a' : '#cbd5e1',
+            color: textColor,
             size: 11,
             weight: '600',
             family: 'JetBrains Mono, monospace',
@@ -1283,8 +1346,9 @@ export function registerCustomOverlays(): void {
       if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return [];
 
       const rawData = overlay.extendData as PriceAlertOverlayData | undefined;
+      const isEma = rawData?.alertType === 'ema';
       const isActive = rawData?.active !== false;
-      const bgColor = isActive ? '#f59e0b' : '#475569';
+      const bgColor = isActive ? (isEma ? '#0ea5e9' : '#f59e0b') : '#475569';
       const textColor = isActive ? '#0b0e11' : '#e2e8f0';
       const precision = chart.getSymbol()?.pricePrecision ?? 2;
       const isFromZero = yAxis?.isFromZero() ?? true;

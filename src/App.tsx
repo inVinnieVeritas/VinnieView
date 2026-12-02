@@ -10,6 +10,7 @@ import {
   loadCloudPushSubscription,
   loadCloudWorkspace,
   saveCloudDisplaySettings,
+  saveCloudMarketBrief,
   saveCloudPortfolioHoldings,
   saveCloudPushSubscription,
   saveCloudSymbolDrawings,
@@ -29,16 +30,18 @@ import type {
   AssetType,
   ChartDisplaySettings,
   DrawingToolId,
+  EmaAlertCondition,
+  EmaAlertSnapshot,
   IndicatorKey,
   IndicatorSettings,
   MagnetMode,
+  MarketBriefSettings,
   MarketPair,
   MobileTabId,
   OhlcBar,
   PortfolioHolding,
   PortfolioTransaction,
   PriceAlert,
-  PriceAlertCondition,
   PushSubscriptionRecord,
   SaveStatus,
   SerializedDrawing,
@@ -50,9 +53,14 @@ import type {
   WorkspaceState,
 } from './types/trading';
 import {
+  DEFAULT_EMA_ALERT_PERIOD,
+  DEFAULT_EMA_ALERT_TIMEFRAME,
+  DEFAULT_EMA_WITHIN_PCT,
   evaluatePriceAlertTrigger,
   formatAlertConditionLabel,
+  formatEmaAlertHeadline,
   generateAlertId,
+  isEmaAlert,
   loadLocalAlerts,
   MAX_ALERTS,
   mergeAlerts,
@@ -60,6 +68,8 @@ import {
   resolveAlertSource,
   saveLocalAlerts,
 } from './utils/alerts';
+import { isCronEmaCondition } from './utils/cronAlerts';
+import { sanitizeMarketBriefSettings } from './utils/marketBrief';
 import {
   formatPrice,
   formatSymbolDisplay,
@@ -101,7 +111,8 @@ import {
   sanitizeWatchlistFlags,
   saveLocalWorkspace,
 } from './utils/storage';
-import { AlertsPanel } from './components/AlertsPanel';
+import { AlertsPanel, type CreateAlertInput } from './components/AlertsPanel';
+import type { ChartAlertEditPatch } from './components/ChartAlertPopover';
 import { ChartCanvas, type ChartCanvasHandle } from './components/ChartCanvas';
 import { DrawingToolbar } from './components/DrawingToolbar';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -125,6 +136,7 @@ function VinnieViewApp() {
   const [workspace, setWorkspace] = useState<WorkspaceState>(() => loadLocalWorkspace());
   const [portfolio, setPortfolio] = useState<PortfolioHolding[]>(() => loadLocalPortfolio());
   const [alerts, setAlerts] = useState<PriceAlert[]>(() => loadLocalAlerts());
+  const [emaSnapshots, setEmaSnapshots] = useState<Record<string, EmaAlertSnapshot>>({});
   const [pushSubscription, setPushSubscription] = useState<PushSubscriptionRecord | null>(null);
   const [alertDraft, setAlertDraft] = useState<AlertDraft | null>(null);
   const [alertsOpen, setAlertsOpen] = useState(false);
@@ -188,6 +200,8 @@ function VinnieViewApp() {
   portfolioRef.current = portfolio;
   const alertsRef = useRef(alerts);
   alertsRef.current = alerts;
+  const quotesRef = useRef(quotes);
+  quotesRef.current = quotes;
   const pendingAlertUpdatesRef = useRef<Map<string, PriceAlert>>(new Map());
   const pendingAlertDeletesRef = useRef<Set<string>>(new Set());
   const prevQuotePricesRef = useRef<Record<string, number>>({});
@@ -484,6 +498,226 @@ function VinnieViewApp() {
     }
   }, [quotes]);
 
+  // Live evaluation & chart snapshot hydration for dynamic EMA alerts
+  const activeEmaAlertsKey = useMemo(
+    () =>
+      alerts
+        .filter((a) => isEmaAlert(a))
+        .map(
+          (a) =>
+            `${a.id}:${a.symbol}:${a.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD}:${a.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME}:${a.condition}:${a.emaTriggerOn ?? 'candle_close'}:${a.withinPct ?? ''}:${a.active ? 1 : 0}:${a.updatedAt}`
+        )
+        .join('|'),
+    [alerts]
+  );
+
+  useEffect(() => {
+    const emaAlerts = alertsRef.current.filter((a) => isEmaAlert(a)).slice(0, 50);
+    if (emaAlerts.length === 0) {
+      setEmaSnapshots({});
+      return;
+    }
+
+    let cancelled = false;
+
+    const evaluateEmaAlerts = async () => {
+      const currentList = alertsRef.current.filter((a) => isEmaAlert(a)).slice(0, 50);
+      if (currentList.length === 0) return;
+
+      try {
+        const res = await fetch('/api/alerts/ema-evaluate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            items: currentList.map((a) => {
+              const liveQuotePrice = quotesRef.current[a.symbol]?.price;
+              const prevPrice = prevQuotePricesRef.current[a.symbol];
+              return {
+                key: a.id,
+                symbol: a.symbol,
+                emaPeriod: a.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD,
+                emaTimeframe: a.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME,
+                condition: a.condition,
+                emaTriggerOn: a.emaTriggerOn ?? 'candle_close',
+                withinPct: a.withinPct,
+                createdAt: a.createdAt,
+                active: a.active,
+                triggeredAt: a.triggeredAt,
+                livePrice:
+                  typeof liveQuotePrice === 'number' && Number.isFinite(liveQuotePrice)
+                    ? liveQuotePrice
+                    : undefined,
+                previousObservedPrice:
+                  typeof prevPrice === 'number' && Number.isFinite(prevPrice)
+                    ? prevPrice
+                    : undefined,
+              };
+            }),
+          }),
+        });
+        if (!res.ok || cancelled) return;
+
+        const payload = (await res.json()) as {
+          snapshots?: Record<
+            string,
+            {
+              emaValue: number | null;
+              evaluatedPrice: number | null;
+              distancePct: number | null;
+              triggered: boolean;
+            }
+          >;
+          timestamp?: number;
+        };
+        if (cancelled || !payload.snapshots) return;
+
+        const now = payload.timestamp ?? Date.now();
+        const nextSnapshots: Record<string, EmaAlertSnapshot> = {};
+        const triggeredItems: Array<{
+          alert: PriceAlert;
+          emaValue: number;
+          evaluatedPrice: number;
+        }> = [];
+
+        for (const alert of currentList) {
+          const snap = payload.snapshots[alert.id];
+          if (!snap) continue;
+          nextSnapshots[alert.id] = {
+            emaValue: snap.emaValue,
+            evaluatedPrice: snap.evaluatedPrice,
+            distancePct: snap.distancePct,
+            updatedAt: now,
+          };
+          if (alert.active && snap.triggered && typeof snap.emaValue === 'number' && snap.emaValue > 0) {
+            triggeredItems.push({
+              alert,
+              emaValue: snap.emaValue,
+              evaluatedPrice:
+                typeof snap.evaluatedPrice === 'number' && snap.evaluatedPrice > 0
+                  ? snap.evaluatedPrice
+                  : quotesRef.current[alert.symbol]?.price ?? snap.emaValue,
+            });
+          }
+        }
+
+        setEmaSnapshots(nextSnapshots);
+
+        if (triggeredItems.length === 0) return;
+
+        const trigMap = new Map(triggeredItems.map((t) => [t.alert.id, t]));
+        const nextAlerts = alertsRef.current.map((a) => {
+          const hit = trigMap.get(a.id);
+          if (!hit || !a.active) return a;
+          return {
+            ...a,
+            active: false,
+            triggeredAt: now,
+            targetPrice: hit.emaValue,
+            lastEmaValue: hit.emaValue,
+            updatedAt: now,
+          };
+        });
+        alertsRef.current = nextAlerts;
+        setAlerts(nextAlerts);
+        setHasUnreadAlertTrigger(true);
+
+        const firstHit = triggeredItems[0];
+        const firstSym = formatSymbolDisplay(firstHit.alert.symbol);
+        const firstHeadline = formatEmaAlertHeadline(firstHit.alert);
+        const toastMsg = `${firstSym} ${firstHeadline} — EMA $${formatPrice(firstHit.emaValue)}${
+          firstHit.alert.note ? ` · ${firstHit.alert.note}` : ''
+        }`;
+
+        setTriggeredToast({
+          id: firstHit.alert.id,
+          symbol: firstHit.alert.symbol,
+          message: toastMsg,
+        });
+        if (toastTimerRef.current !== null) {
+          window.clearTimeout(toastTimerRef.current);
+        }
+        toastTimerRef.current = window.setTimeout(() => {
+          setTriggeredToast(null);
+        }, 8000);
+
+        for (const hit of triggeredItems) {
+          const symLabel = formatSymbolDisplay(hit.alert.symbol);
+          const headline = formatEmaAlertHeadline(hit.alert);
+          const notifBody = `${symLabel} ${headline} — Price $${formatPrice(hit.evaluatedPrice)} vs EMA $${formatPrice(hit.emaValue)}${
+            hit.alert.note ? ` — ${hit.alert.note}` : ''
+          }`;
+          void showLocalPriceAlertNotification(
+            `VinnieView EMA Alert: ${symLabel}`,
+            notifBody,
+            hit.alert.symbol
+          );
+
+          const currentUser = userRef.current;
+          if (currentUser) {
+            const updatedTriggered: PriceAlert = {
+              ...hit.alert,
+              active: false,
+              triggeredAt: now,
+              targetPrice: hit.emaValue,
+              lastEmaValue: hit.emaValue,
+              updatedAt: now,
+            };
+            pendingAlertUpdatesRef.current.set(updatedTriggered.id, updatedTriggered);
+            void updateCloudAlert(currentUser.uid, updatedTriggered)
+              .catch((err) => {
+                console.error('Failed to sync triggered EMA alert:', err);
+              })
+              .finally(() => {
+                if (pendingAlertUpdatesRef.current.get(updatedTriggered.id) === updatedTriggered) {
+                  pendingAlertUpdatesRef.current.delete(updatedTriggered.id);
+                }
+              });
+
+            void currentUser
+              .getIdToken()
+              .then((idToken) =>
+                fetch('/api/alerts/notify-telegram', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`,
+                  },
+                  body: JSON.stringify({
+                    alertId: hit.alert.id,
+                    symbol: hit.alert.symbol,
+                    alertType: 'ema',
+                    condition: hit.alert.condition,
+                    targetPrice: hit.emaValue,
+                    triggeredPrice: hit.evaluatedPrice,
+                    emaPeriod: hit.alert.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD,
+                    emaTimeframe: hit.alert.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME,
+                    emaTriggerOn: hit.alert.emaTriggerOn ?? 'candle_close',
+                    withinPct: hit.alert.withinPct,
+                    note: hit.alert.note,
+                  }),
+                })
+              )
+              .catch(() => {
+                // Best-effort Telegram forwarding
+              });
+          }
+        }
+      } catch {
+        // Ignore transient network errors; next cycle retries cleanly
+      }
+    };
+
+    void evaluateEmaAlerts();
+    const timer = window.setInterval(() => {
+      void evaluateEmaAlerts();
+    }, 30_000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeEmaAlertsKey]);
+
   // Keep Starter-Tier background alert checker in sync with the signed-in user's alerts
   // and reconcile any alerts triggered by /api/cron/check-alerts back into Firestore.
   useEffect(() => {
@@ -504,8 +738,20 @@ function VinnieViewApp() {
               alerts: alerts.map((a) => ({
                 id: a.id,
                 symbol: a.symbol,
+                alertType: isEmaAlert(a) ? 'ema' : 'price',
                 condition: a.condition,
                 targetPrice: a.targetPrice,
+                ...(isEmaAlert(a)
+                  ? {
+                      emaPeriod: a.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD,
+                      emaTimeframe: a.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME,
+                      emaTriggerOn: a.emaTriggerOn ?? 'candle_close',
+                      ...(a.withinPct !== undefined ? { withinPct: a.withinPct } : {}),
+                      ...(a.lastEmaValue !== undefined && a.lastEmaValue !== null
+                        ? { lastEmaValue: a.lastEmaValue }
+                        : {}),
+                    }
+                  : {}),
                 note: a.note,
                 active: a.active,
                 triggeredAt: a.triggeredAt,
@@ -520,6 +766,7 @@ function VinnieViewApp() {
               id: string;
               triggeredAt: number;
               triggeredPrice: number;
+              triggeredEmaValue?: number;
             }>;
           };
           const pending = Array.isArray(data.pendingTriggered) ? data.pendingTriggered : [];
@@ -530,10 +777,20 @@ function VinnieViewApp() {
           const nextAlerts = alertsRef.current.map((a) => {
             const hit = byId.get(a.id);
             if (!hit || (!a.active && a.triggeredAt !== null)) return a;
+            const resolvedEmaVal =
+              isEmaAlert(a) &&
+              typeof hit.triggeredEmaValue === 'number' &&
+              Number.isFinite(hit.triggeredEmaValue) &&
+              hit.triggeredEmaValue > 0
+                ? hit.triggeredEmaValue
+                : undefined;
             const updated: PriceAlert = {
               ...a,
               active: false,
               triggeredAt: hit.triggeredAt,
+              ...(resolvedEmaVal !== undefined
+                ? { targetPrice: resolvedEmaVal, lastEmaValue: resolvedEmaVal }
+                : {}),
               updatedAt: hit.triggeredAt,
             };
             toReconcile.push(updated);
@@ -779,13 +1036,17 @@ function VinnieViewApp() {
             JSON.stringify(prev.indicators) !== JSON.stringify(remoteMeta.indicators);
           const displayChanged =
             JSON.stringify(prev.display) !== JSON.stringify(remoteMeta.display);
+          const marketBriefChanged =
+            JSON.stringify(prev.marketBrief ?? null) !==
+            JSON.stringify(remoteMeta.marketBrief ?? null);
 
           if (
             !watchlistChanged &&
             !flagsChanged &&
             !collapsedChanged &&
             !indicatorsChanged &&
-            !displayChanged
+            !displayChanged &&
+            !marketBriefChanged
           ) {
             return prev;
           }
@@ -797,6 +1058,7 @@ function VinnieViewApp() {
             collapsedWatchlistSections: remoteMeta.collapsedWatchlistSections,
             indicators: remoteMeta.indicators,
             display: remoteMeta.display,
+            ...(remoteMeta.marketBrief ? { marketBrief: remoteMeta.marketBrief } : {}),
             updatedAt: remoteMeta.updatedAt,
           };
           workspaceRef.current = next;
@@ -1128,51 +1390,101 @@ function VinnieViewApp() {
     [updateWorkspaceMeta]
   );
 
-  // Price Alerts CRUD + Horizontal Line trigger + Web Push subscription sync
-  const handleCreateAlert = useCallback(
-    async (input: {
-      symbol: string;
-      condition: PriceAlertCondition;
-      targetPrice: number;
-      note?: string;
-    }) => {
-      const now = Date.now();
-      const newAlert: PriceAlert = {
-        id: generateAlertId(),
-        symbol: input.symbol,
-        source: resolveAlertSource(input.symbol),
-        condition: input.condition,
-        targetPrice: input.targetPrice,
-        ...(input.note ? { note: input.note.trim().slice(0, 200) } : {}),
-        active: true,
-        triggeredAt: null,
-        createdAt: now,
-        updatedAt: now,
-      };
+  const handleSelectSymbolAndInterval = useCallback(
+    (symbol: string, interval?: TimeframeInterval) => {
+      const normalized = normalizeWatchlistSymbol(symbol) ?? symbol.trim();
+      if (!normalized) return;
+      setPortfolioOpen(false);
+      setMobileTab('chart');
+      const cur = workspaceRef.current;
+      const symbolChanged = normalized !== cur.activeSymbol;
+      const intervalChanged = Boolean(interval && interval !== cur.activeInterval);
+      if (!symbolChanged && !intervalChanged) return;
+      if (symbolChanged) setActiveBarsSummary(null);
+      updateWorkspaceMeta((prev) => ({
+        ...prev,
+        activeSymbol: normalized,
+        ...(interval ? { activeInterval: interval } : {}),
+      }));
+    },
+    [updateWorkspaceMeta]
+  );
 
-      const nextAlerts = [newAlert, ...alertsRef.current].slice(0, MAX_ALERTS);
-      alertsRef.current = nextAlerts;
-      setAlerts(nextAlerts);
+  // Price & Dynamic EMA Alerts CRUD + Horizontal Line / EMA Legend triggers + Web Push subscription sync
+  const handleCreateAlert = useCallback(async (input: CreateAlertInput) => {
+    const now = Date.now();
+    const isEma = input.alertType === 'ema' || isCronEmaCondition(input.condition);
+    const emaCondition: EmaAlertCondition = isCronEmaCondition(input.condition)
+      ? input.condition
+      : 'crosses_above';
+    const initialEmaVal =
+      typeof input.lastEmaValue === 'number' && Number.isFinite(input.lastEmaValue) && input.lastEmaValue > 0
+        ? input.lastEmaValue
+        : Number.isFinite(input.targetPrice) && input.targetPrice > 0
+          ? input.targetPrice
+          : 0;
 
-      const currentUser = userRef.current;
-      if (currentUser) {
-        pendingAlertUpdatesRef.current.set(newAlert.id, newAlert);
-        setSaveStatus('saving');
-        try {
-          await createCloudAlert(currentUser.uid, newAlert, workspaceRef.current);
-          setSaveStatus('synced');
-        } catch (err) {
-          console.error('Failed to save cloud alert:', err);
-          setSaveStatus('error');
-        } finally {
-          if (pendingAlertUpdatesRef.current.get(newAlert.id) === newAlert) {
-            pendingAlertUpdatesRef.current.delete(newAlert.id);
-          }
+    const newAlert: PriceAlert = isEma
+      ? {
+          id: generateAlertId(),
+          symbol: input.symbol,
+          source: resolveAlertSource(input.symbol),
+          alertType: 'ema',
+          condition: emaCondition,
+          targetPrice: initialEmaVal,
+          emaPeriod: Math.max(2, Math.min(500, Math.trunc(input.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD))),
+          emaTimeframe: input.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME,
+          emaTriggerOn: input.emaTriggerOn === 'live_price' ? 'live_price' : 'candle_close',
+          ...(emaCondition === 'within_pct'
+            ? {
+                withinPct:
+                  typeof input.withinPct === 'number' && Number.isFinite(input.withinPct)
+                    ? Number(input.withinPct.toFixed(2))
+                    : DEFAULT_EMA_WITHIN_PCT,
+              }
+            : {}),
+          ...(initialEmaVal > 0 ? { lastEmaValue: initialEmaVal } : {}),
+          ...(input.note ? { note: input.note.trim().slice(0, 200) } : {}),
+          active: true,
+          triggeredAt: null,
+          createdAt: now,
+          updatedAt: now,
+        }
+      : {
+          id: generateAlertId(),
+          symbol: input.symbol,
+          source: resolveAlertSource(input.symbol),
+          alertType: 'price',
+          condition: input.condition,
+          targetPrice: input.targetPrice,
+          ...(input.note ? { note: input.note.trim().slice(0, 200) } : {}),
+          active: true,
+          triggeredAt: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+    const nextAlerts = [newAlert, ...alertsRef.current].slice(0, MAX_ALERTS);
+    alertsRef.current = nextAlerts;
+    setAlerts(nextAlerts);
+
+    const currentUser = userRef.current;
+    if (currentUser) {
+      pendingAlertUpdatesRef.current.set(newAlert.id, newAlert);
+      setSaveStatus('saving');
+      try {
+        await createCloudAlert(currentUser.uid, newAlert, workspaceRef.current);
+        setSaveStatus('synced');
+      } catch (err) {
+        console.error('Failed to save cloud alert:', err);
+        setSaveStatus('error');
+      } finally {
+        if (pendingAlertUpdatesRef.current.get(newAlert.id) === newAlert) {
+          pendingAlertUpdatesRef.current.delete(newAlert.id);
         }
       }
-    },
-    []
-  );
+    }
+  }, []);
 
   const handleToggleAlert = useCallback((alertId: string) => {
     const existing = alertsRef.current.find((a) => a.id === alertId);
@@ -1239,58 +1551,84 @@ function VinnieViewApp() {
     }
   }, []);
 
-  const handleUpdateAlert = useCallback(
-    (
-      alertId: string,
-      patch: {
-        condition?: PriceAlertCondition;
-        targetPrice?: number;
-        note?: string;
-      }
-    ) => {
-      if (
-        patch.targetPrice !== undefined &&
-        (!Number.isFinite(patch.targetPrice) || patch.targetPrice <= 0 || patch.targetPrice > 1e12)
-      ) {
-        return;
-      }
+  const handleUpdateAlert = useCallback((alertId: string, patch: ChartAlertEditPatch) => {
+    const existing = alertsRef.current.find((a) => a.id === alertId);
+    if (!existing) return;
 
-      const existing = alertsRef.current.find((a) => a.id === alertId);
-      if (!existing) return;
+    const emaMode = isEmaAlert(existing);
+    if (
+      !emaMode &&
+      patch.targetPrice !== undefined &&
+      (!Number.isFinite(patch.targetPrice) || patch.targetPrice <= 0 || patch.targetPrice > 1e12)
+    ) {
+      return;
+    }
 
-      const now = Date.now();
-      const nextNote =
-        patch.note !== undefined ? patch.note.trim().slice(0, 200) : existing.note;
-      const updatedItem: PriceAlert = {
-        ...existing,
-        condition: patch.condition ?? existing.condition,
-        targetPrice: patch.targetPrice ?? existing.targetPrice,
-        ...(nextNote ? { note: nextNote } : { note: undefined }),
-        updatedAt: now,
-      };
-      const nextAlerts = alertsRef.current.map((a) => (a.id === alertId ? updatedItem : a));
-      alertsRef.current = nextAlerts;
-      setAlerts(nextAlerts);
+    if (
+      emaMode &&
+      patch.emaPeriod !== undefined &&
+      (!Number.isFinite(patch.emaPeriod) || patch.emaPeriod < 2 || patch.emaPeriod > 500)
+    ) {
+      return;
+    }
 
-      const currentUser = userRef.current;
-      if (currentUser) {
-        pendingAlertUpdatesRef.current.set(updatedItem.id, updatedItem);
-        setSaveStatus('saving');
-        void updateCloudAlert(currentUser.uid, updatedItem)
-          .then(() => setSaveStatus('synced'))
-          .catch((err) => {
-            console.error('Failed to update cloud alert:', err);
-            setSaveStatus('error');
-          })
-          .finally(() => {
-            if (pendingAlertUpdatesRef.current.get(updatedItem.id) === updatedItem) {
-              pendingAlertUpdatesRef.current.delete(updatedItem.id);
-            }
-          });
-      }
-    },
-    []
-  );
+    const now = Date.now();
+    const nextNote =
+      patch.note !== undefined ? patch.note.trim().slice(0, 200) : existing.note;
+    const nextCondition = patch.condition ?? existing.condition;
+
+    const updatedItem: PriceAlert = emaMode
+      ? {
+          ...existing,
+          alertType: 'ema',
+          condition: nextCondition,
+          emaPeriod:
+            patch.emaPeriod !== undefined
+              ? Math.trunc(patch.emaPeriod)
+              : existing.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD,
+          emaTimeframe: patch.emaTimeframe ?? existing.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME,
+          emaTriggerOn: patch.emaTriggerOn ?? existing.emaTriggerOn ?? 'candle_close',
+          withinPct:
+            nextCondition === 'within_pct'
+              ? patch.withinPct !== undefined &&
+                Number.isFinite(patch.withinPct) &&
+                patch.withinPct >= 0.05 &&
+                patch.withinPct <= 25
+                ? Number(patch.withinPct.toFixed(2))
+                : existing.withinPct ?? DEFAULT_EMA_WITHIN_PCT
+              : undefined,
+          ...(nextNote ? { note: nextNote } : { note: undefined }),
+          updatedAt: now,
+        }
+      : {
+          ...existing,
+          condition: nextCondition,
+          targetPrice: patch.targetPrice ?? existing.targetPrice,
+          ...(nextNote ? { note: nextNote } : { note: undefined }),
+          updatedAt: now,
+        };
+
+    const nextAlerts = alertsRef.current.map((a) => (a.id === alertId ? updatedItem : a));
+    alertsRef.current = nextAlerts;
+    setAlerts(nextAlerts);
+
+    const currentUser = userRef.current;
+    if (currentUser) {
+      pendingAlertUpdatesRef.current.set(updatedItem.id, updatedItem);
+      setSaveStatus('saving');
+      void updateCloudAlert(currentUser.uid, updatedItem)
+        .then(() => setSaveStatus('synced'))
+        .catch((err) => {
+          console.error('Failed to update cloud alert:', err);
+          setSaveStatus('error');
+        })
+        .finally(() => {
+          if (pendingAlertUpdatesRef.current.get(updatedItem.id) === updatedItem) {
+            pendingAlertUpdatesRef.current.delete(updatedItem.id);
+          }
+        });
+    }
+  }, []);
 
   const handleDeleteAlert = useCallback((alertId: string) => {
     const nextAlerts = alertsRef.current.filter((a) => a.id !== alertId);
@@ -1316,7 +1654,27 @@ function VinnieViewApp() {
 
   const handleCreateAlertAtPrice = useCallback(
     (symbol: string, price: number, note?: string) => {
-      setAlertDraft({ symbol, targetPrice: price, note });
+      setAlertDraft({ symbol, alertType: 'price', targetPrice: price, note });
+      setHasUnreadAlertTrigger(false);
+      if (isMobileViewport) {
+        setMobileTab('alerts');
+      } else {
+        setAlertsOpen(true);
+      }
+    },
+    [isMobileViewport]
+  );
+
+  const handleCreateEmaAlert = useCallback(
+    (symbol: string, period: number, timeframe: TimeframeInterval) => {
+      setAlertDraft({
+        symbol,
+        alertType: 'ema',
+        emaPeriod: period,
+        emaTimeframe: timeframe,
+        condition: 'crosses_above',
+        emaTriggerOn: 'candle_close',
+      });
       setHasUnreadAlertTrigger(false);
       if (isMobileViewport) {
         setMobileTab('alerts');
@@ -1412,6 +1770,94 @@ function VinnieViewApp() {
     },
     [scheduleCloudDisplaySave]
   );
+
+  const handleMarketBriefChange = useCallback((brief: MarketBriefSettings) => {
+    const cleanBrief = sanitizeMarketBriefSettings(brief);
+    const next: WorkspaceState = {
+      ...workspaceRef.current,
+      marketBrief: cleanBrief,
+      updatedAt: Date.now(),
+    };
+    workspaceRef.current = next;
+    saveLocalWorkspace(next);
+    setWorkspace(next);
+
+    const currentUser = userRef.current;
+    if (!currentUser || !authReadyRef.current || cloudReadyUidRef.current !== currentUser.uid) {
+      setSaveStatus(currentUser ? 'saving' : 'local');
+      return;
+    }
+
+    setSaveStatus('saving');
+    inFlightMetaWritesRef.current += 1;
+    void saveCloudMarketBrief(currentUser.uid, cleanBrief, next)
+      .then(() => {
+        if (
+          metaSaveTimerRef.current === null &&
+          displaySaveTimerRef.current === null &&
+          inFlightMetaWritesRef.current === 1 &&
+          pendingWatchlistAddsRef.current.size === 0 &&
+          pendingWatchlistRemovalsRef.current.size === 0
+        ) {
+          setSaveStatus('synced');
+        }
+      })
+      .catch((err) => {
+        console.error(
+          `Failed to sync market brief preferences [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${currentUser.uid}):`,
+          err
+        );
+        setSaveStatus('error');
+      })
+      .finally(() => {
+        inFlightMetaWritesRef.current = Math.max(0, inFlightMetaWritesRef.current - 1);
+      });
+  }, []);
+
+  // Sync Scheduled Market Brief settings, watchlist, and minimal portfolio to server + cold-start mirror
+  const briefSyncKey = useMemo(
+    () =>
+      JSON.stringify({
+        settings: sanitizeMarketBriefSettings(workspace.marketBrief),
+        watchlist: workspace.watchlist,
+        portfolio: portfolio.map((h) => ({
+          symbol: h.symbol,
+          assetType: h.assetType,
+          quantity: h.quantity,
+          avgBuyPrice: h.avgBuyPrice,
+          currency: h.currency,
+        })),
+      }),
+    [workspace.marketBrief, workspace.watchlist, portfolio]
+  );
+
+  useEffect(() => {
+    if (!user || cloudReadyUid !== user.uid) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const idToken = await user.getIdToken();
+          if (cancelled) return;
+          await fetch('/api/brief/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: briefSyncKey,
+          });
+        } catch {
+          // Best-effort cold-start mirror sync
+        }
+      })();
+    }, 650);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [user, cloudReadyUid, briefSyncKey]);
 
   const handleTogglePriceScale = useCallback(() => {
     const prev = workspaceRef.current;
@@ -1837,6 +2283,92 @@ function VinnieViewApp() {
     }
   }, []);
 
+  const handleSendBriefNow = useCallback(
+    async (
+      settingsOverride?: MarketBriefSettings
+    ): Promise<{ ok: boolean; message: string }> => {
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        return { ok: false, message: 'Sign in first to send a Market Brief preview.' };
+      }
+      try {
+        const idToken = await currentUser.getIdToken();
+        const activeSettings = sanitizeMarketBriefSettings(
+          settingsOverride ?? workspaceRef.current.marketBrief
+        );
+        const response = await fetch('/api/cron/market-brief?force=true', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            force: true,
+            settings: activeSettings,
+            watchlist: workspaceRef.current.watchlist,
+            portfolio: portfolioRef.current.map((h) => ({
+              symbol: h.symbol,
+              assetType: h.assetType,
+              quantity: h.quantity,
+              avgBuyPrice: h.avgBuyPrice,
+              currency: h.currency,
+            })),
+            alerts: alertsRef.current.map((a) => ({
+              id: a.id,
+              symbol: a.symbol,
+              alertType: isEmaAlert(a) ? 'ema' : 'price',
+              condition: a.condition,
+              targetPrice: a.targetPrice,
+              ...(isEmaAlert(a)
+                ? {
+                    emaPeriod: a.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD,
+                    emaTimeframe: a.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME,
+                    emaTriggerOn: a.emaTriggerOn ?? 'candle_close',
+                    ...(a.withinPct !== undefined ? { withinPct: a.withinPct } : {}),
+                  }
+                : {}),
+              active: a.active,
+              triggeredAt: a.triggeredAt,
+            })),
+          }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as {
+          ok?: boolean;
+          delivered?: boolean;
+          error?: string;
+          period?: string;
+          aiModel?: string;
+          aiError?: string;
+        };
+        if (!response.ok || !payload.ok) {
+          return {
+            ok: false,
+            message:
+              payload.error ||
+              `Unable to send Market Brief preview (HTTP ${response.status}).`,
+          };
+        }
+        const aiNote =
+          activeSettings.includeAiRecap && payload.aiError
+            ? ' (AI recap skipped — check Gemini API key)'
+            : payload.aiModel
+              ? ` with AI recap`
+              : '';
+        return {
+          ok: true,
+          message: `Market Brief sent to Telegram${aiNote}.`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message:
+            err instanceof Error ? err.message : 'Network error sending Market Brief preview.',
+        };
+      }
+    },
+    []
+  );
+
   const handleDismissLocalMerge = useCallback(() => {
     clearLocalMigrationKeys();
     markLocalMergeDismissed();
@@ -2196,13 +2728,16 @@ function VinnieViewApp() {
             onToggleIndicatorVisible={handleToggleIndicatorVisible}
             onRemoveIndicator={handleRemoveIndicator}
             onOpenIndicatorSettings={setIndicatorSettingsTarget}
+            onIndicatorsChange={handleIndicatorsChange}
             onTogglePriceScale={handleTogglePriceScale}
             onSelectInterval={handleSelectInterval}
             onLatestBar={handleLatestBar}
             onActiveBarsSummary={setActiveBarsSummary}
             onResolvedPrecision={handleResolvedPrecision}
             onCreateAlertAtPrice={handleCreateAlertAtPrice}
+            onCreateEmaAlert={handleCreateEmaAlert}
             symbolAlerts={activeSymbolAlerts}
+            emaSnapshots={emaSnapshots}
             onUpdateAlert={handleUpdateAlert}
             onToggleAlert={handleToggleAlert}
             onRearmAlert={handleRearmAlert}
@@ -2266,6 +2801,9 @@ function VinnieViewApp() {
             open
             alerts={alerts}
             activeSymbol={workspace.activeSymbol}
+            activeInterval={workspace.activeInterval}
+            emaPeriods={workspace.indicators.ema.periods}
+            emaSnapshots={emaSnapshots}
             watchlist={workspace.watchlist}
             quotes={quotes}
             draft={alertDraft}
@@ -2275,6 +2813,7 @@ function VinnieViewApp() {
             onRearmAlert={handleRearmAlert}
             onDeleteAlert={handleDeleteAlert}
             onSelectSymbol={handleSelectSymbol}
+            onSelectSymbolAndInterval={handleSelectSymbolAndInterval}
             isSignedIn={Boolean(user)}
             pushSubscription={pushSubscription}
             onUpdatePushSubscription={handleUpdatePushSubscription}
@@ -2330,6 +2869,9 @@ function VinnieViewApp() {
           onClose={() => setAlertsOpen(false)}
           alerts={alerts}
           activeSymbol={workspace.activeSymbol}
+          activeInterval={workspace.activeInterval}
+          emaPeriods={workspace.indicators.ema.periods}
+          emaSnapshots={emaSnapshots}
           watchlist={workspace.watchlist}
           quotes={quotes}
           draft={alertDraft}
@@ -2339,6 +2881,7 @@ function VinnieViewApp() {
           onRearmAlert={handleRearmAlert}
           onDeleteAlert={handleDeleteAlert}
           onSelectSymbol={handleSelectSymbol}
+          onSelectSymbolAndInterval={handleSelectSymbolAndInterval}
           isSignedIn={Boolean(user)}
           pushSubscription={pushSubscription}
           onUpdatePushSubscription={handleUpdatePushSubscription}
@@ -2392,6 +2935,8 @@ function VinnieViewApp() {
         onDismissLocalMerge={handleDismissLocalMerge}
         onImportWorkspace={handleImportWorkspace}
         onUpdateDisplay={handleDisplayChange}
+        onUpdateMarketBrief={handleMarketBriefChange}
+        onSendBriefNow={handleSendBriefNow}
         onClose={() => setSettingsOpen(false)}
       />
     </div>

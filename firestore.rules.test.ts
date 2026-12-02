@@ -19,13 +19,16 @@ test('firestore.rules secures every collection defined in firebase-blueprint.jso
   assert.ok(blueprint.firestore['/users/{userId}/portfolio/{docId}']);
   assert.ok(blueprint.firestore['/users/{userId}/alerts/{alertId}']);
   assert.ok(blueprint.firestore['/alertMirrors/{mirrorKey}']);
+  assert.ok(blueprint.firestore['/briefMirrors/{mirrorKey}']);
   assert.match(rulesContent, /match\s+\/users\/\{userId\}/);
   assert.match(rulesContent, /match\s+\/symbolDrawings\/\{symbolKey\}/);
   assert.match(rulesContent, /match\s+\/portfolio\/\{docId\}/);
   assert.match(rulesContent, /match\s+\/alerts\/\{alertId\}/);
   assert.match(rulesContent, /match\s+\/alertMirrors\/\{mirrorKey\}/);
+  assert.match(rulesContent, /match\s+\/briefMirrors\/\{mirrorKey\}/);
   assert.match(rulesContent, /isValidMirrorKey/);
   assert.match(rulesContent, /isValidAlertMirrorWrite/);
+  assert.match(rulesContent, /isValidBriefMirrorWrite/);
 });
 
 test('firestore.rules enforces strict owner isolation while allowing flexible workspace preference updates', () => {
@@ -40,7 +43,11 @@ test('firestore.rules enforces strict owner isolation while allowing flexible wo
   assert.match(rulesContent, /\^\[A-Z0-9\]\{1,10\}=F\$/);
   assert.match(rulesContent, /docId\s*==\s*'holdings'/);
   assert.match(rulesContent, /\['binance', 'okx', 'dex', 'yahoo'\]/);
-  assert.match(rulesContent, /\['above', 'below', 'cross'\]/);
+  assert.match(
+    rulesContent,
+    /\['above', 'below', 'cross', 'crosses_above', 'crosses_below', 'within_pct'\]/
+  );
+  assert.match(rulesContent, /\['candle_close', 'live_price'\]/);
   assert.match(rulesContent, /isValidUserWorkspaceWrite/);
   assert.match(rulesContent, /isValidSymbolDrawingsWrite/);
   assert.match(rulesContent, /isValidPortfolioHoldingsWrite/);

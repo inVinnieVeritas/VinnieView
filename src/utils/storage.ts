@@ -42,6 +42,7 @@ import type {
   WorkspaceState,
 } from '../types/trading';
 import { LOCAL_PORTFOLIO_KEY, sanitizeHoldingsList } from './portfolio';
+import { sanitizeMarketBriefSettings } from './marketBrief';
 
 export const LOCAL_STORAGE_KEY = 'vinnieview_workspace_v1';
 export const LEGACY_LOCAL_STORAGE_KEY = 'kryptodesk_workspace_v1';
@@ -1091,6 +1092,8 @@ export function sanitizeWorkspace(raw: unknown): WorkspaceState {
     }
   }
 
+  const marketBrief = obj.marketBrief ? sanitizeMarketBriefSettings(obj.marketBrief) : undefined;
+
   return {
     activeSymbol,
     activeInterval,
@@ -1100,6 +1103,7 @@ export function sanitizeWorkspace(raw: unknown): WorkspaceState {
     indicators: sanitizeIndicators(obj.indicators),
     display: sanitizeDisplay(obj.display),
     drawingsBySymbol,
+    ...(marketBrief ? { marketBrief } : {}),
     updatedAt:
       typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
         ? obj.updatedAt
@@ -1213,6 +1217,11 @@ export function mergeWorkspaces(cloud: WorkspaceState, local: WorkspaceState): W
       : local.collapsedWatchlistSections
   );
 
+  const mergedMarketBrief =
+    cloud.updatedAt >= local.updatedAt
+      ? (cloud.marketBrief ?? local.marketBrief)
+      : (local.marketBrief ?? cloud.marketBrief);
+
   return {
     activeSymbol: cloud.activeSymbol || local.activeSymbol,
     activeInterval: cloud.activeInterval || local.activeInterval,
@@ -1222,6 +1231,7 @@ export function mergeWorkspaces(cloud: WorkspaceState, local: WorkspaceState): W
     indicators: cloud.updatedAt >= local.updatedAt ? cloud.indicators : local.indicators,
     display: cloud.updatedAt >= local.updatedAt ? cloud.display : local.display,
     drawingsBySymbol: mergedDrawings,
+    ...(mergedMarketBrief ? { marketBrief: sanitizeMarketBriefSettings(mergedMarketBrief) } : {}),
     updatedAt: Date.now(),
   };
 }

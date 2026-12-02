@@ -197,3 +197,90 @@ export function resolveHorizontalLineLabel(extendData: unknown): string {
   return extendData.trim();
 }
 
+export interface ResizeViewportSnapshot {
+  mainWidth: number;
+  containerWidth: number;
+  barSpace: number;
+  offsetRightDistance: number;
+  visibleRange: {
+    from: number;
+    to: number;
+    realFrom: number;
+    realTo: number;
+  };
+  totalBars: number;
+}
+
+export interface ResizeViewportPlan {
+  nextMainWidth: number;
+  nextBarSpace: number;
+  isGrowing: boolean;
+  anchorMode: 'live' | 'historical';
+  offsetRightDistance: number;
+  rightEdgeBarIndex: number;
+}
+
+/**
+ * Computes the exact scaled barSpace and right-edge candle anchor required to keep the
+ * visible bar count and right-edge anchor stable when the chart container resizes
+ * (e.g., switching between half-screen split and 34-inch ultrawide full-screen).
+ * Returns null if the resize is height-only or lacks valid viewport dimensions.
+ */
+export function computeResizeViewportPlan(
+  snapshot: ResizeViewportSnapshot,
+  nextContainerWidth: number,
+  barSpaceLimit: { min: number; max: number } = { min: 1, max: 120 }
+): ResizeViewportPlan | null {
+  if (
+    !Number.isFinite(nextContainerWidth) ||
+    nextContainerWidth <= 0 ||
+    !Number.isFinite(snapshot.mainWidth) ||
+    snapshot.mainWidth <= 0 ||
+    !Number.isFinite(snapshot.containerWidth) ||
+    snapshot.containerWidth <= 0 ||
+    !Number.isFinite(snapshot.barSpace) ||
+    snapshot.barSpace <= 0 ||
+    snapshot.totalBars <= 0
+  ) {
+    return null;
+  }
+
+  const yAxisWidth = Math.max(0, snapshot.containerWidth - snapshot.mainWidth);
+  const nextMainWidth = Math.max(40, Math.floor(nextContainerWidth) - yAxisWidth);
+
+  if (Math.abs(nextMainWidth - snapshot.mainWidth) < 1) {
+    return null;
+  }
+
+  const minBarSpace = Math.max(0.5, barSpaceLimit.min);
+  const maxBarSpace = Math.max(minBarSpace, barSpaceLimit.max);
+  const widthRatio = nextMainWidth / snapshot.mainWidth;
+  const rawNextBarSpace = snapshot.barSpace * widthRatio;
+  const nextBarSpace = Number(
+    Math.min(maxBarSpace, Math.max(minBarSpace, rawNextBarSpace)).toFixed(4)
+  );
+  const appliedRatio = nextBarSpace / snapshot.barSpace;
+
+  const isLiveAnchored =
+    snapshot.visibleRange.realTo >= snapshot.totalBars || snapshot.offsetRightDistance > 0;
+  const maxOffsetRight = Math.max(0, nextMainWidth * 0.45);
+  const scaledOffsetRight = isLiveAnchored
+    ? Math.max(0, Math.min(maxOffsetRight, Number((snapshot.offsetRightDistance * appliedRatio).toFixed(2))))
+    : 0;
+
+  const rightEdgeBarIndex = Math.max(
+    0,
+    Math.min(snapshot.totalBars - 1, Math.round(snapshot.visibleRange.realTo) - 1)
+  );
+
+  return {
+    nextMainWidth,
+    nextBarSpace,
+    isGrowing: nextMainWidth > snapshot.mainWidth,
+    anchorMode: isLiveAnchored ? 'live' : 'historical',
+    offsetRightDistance: scaledOffsetRight,
+    rightEdgeBarIndex,
+  };
+}
+
+

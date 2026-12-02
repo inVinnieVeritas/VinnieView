@@ -24,6 +24,7 @@ import {
 import type {
   ChartDisplaySettings,
   IndicatorSettings,
+  MarketBriefSettings,
   PortfolioHolding,
   PriceAlert,
   PushSubscriptionRecord,
@@ -38,6 +39,7 @@ import {
   resolveAlertSource,
   sanitizePriceAlert,
 } from '../utils/alerts';
+import { sanitizeMarketBriefSettings } from '../utils/marketBrief';
 import { sanitizeHoldingsList } from '../utils/portfolio';
 import {
   createDefaultWorkspace,
@@ -73,6 +75,7 @@ export interface RemoteWorkspaceMeta {
   collapsedWatchlistSections?: WatchlistCollapsedSections;
   indicators: IndicatorSettings;
   display: ChartDisplaySettings;
+  marketBrief?: MarketBriefSettings;
   pushSubscription?: PushSubscriptionRecord | null;
   updatedAt: number;
 }
@@ -91,6 +94,7 @@ function buildWorkspaceCreatePayload(uid: string, workspace: WorkspaceState) {
     },
     indicators: clean.indicators,
     display: clean.display,
+    ...(clean.marketBrief ? { marketBrief: clean.marketBrief } : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -109,6 +113,7 @@ function buildWorkspaceUpdatePayload(workspace: WorkspaceState) {
     },
     indicators: clean.indicators,
     display: clean.display,
+    ...(clean.marketBrief ? { marketBrief: clean.marketBrief } : {}),
     updatedAt: serverTimestamp(),
   });
 }
@@ -200,6 +205,7 @@ export async function loadCloudWorkspace(uid: string): Promise<CloudWorkspaceLoa
     collapsedWatchlistSections: userData.collapsedWatchlistSections,
     indicators: userData.indicators,
     display: userData.display,
+    marketBrief: userData.marketBrief,
     drawingsBySymbol,
     updatedAt:
       userData.updatedAt && typeof userData.updatedAt.toMillis === 'function'
@@ -211,7 +217,7 @@ export async function loadCloudWorkspace(uid: string): Promise<CloudWorkspaceLoa
 }
 
 /**
- * Live cross-device listener for workspace metadata (watchlist, flags, collapsed sections, indicators, display/scale, active symbol/interval).
+ * Live cross-device listener for workspace metadata (watchlist, flags, collapsed sections, indicators, display/scale, active symbol/interval, marketBrief).
  * Ignores snapshots triggered by local pending writes to prevent echo re-renders.
  */
 export function subscribeToWorkspaceMeta(
@@ -236,6 +242,9 @@ export function subscribeToWorkspaceMeta(
       const collapsedWatchlistSections = sanitizeCollapsedWatchlistSections(
         data.collapsedWatchlistSections
       );
+      const marketBrief = data.marketBrief
+        ? sanitizeMarketBriefSettings(data.marketBrief)
+        : undefined;
       const meta: RemoteWorkspaceMeta = {
         activeSymbol: migrateLegacySymbol(data.activeSymbol) ?? defaults.activeSymbol,
         activeInterval: migrateLegacyInterval(data.activeInterval),
@@ -244,6 +253,7 @@ export function subscribeToWorkspaceMeta(
         ...(collapsedWatchlistSections ? { collapsedWatchlistSections } : {}),
         indicators: sanitizeIndicators(data.indicators),
         display: sanitizeDisplay(data.display),
+        ...(marketBrief ? { marketBrief } : {}),
         ...(data.pushSubscription !== undefined
           ? { pushSubscription: parsePushSubscriptionRecord(data.pushSubscription) }
           : {}),
@@ -367,6 +377,32 @@ export async function saveCloudDisplaySettings(
         updatedAt: serverTimestamp(),
       }),
       fallbackWithDisplay
+    );
+  });
+}
+
+/**
+ * Persists Scheduled Market Brief settings to /users/{uid}.
+ */
+export async function saveCloudMarketBrief(
+  uid: string,
+  marketBrief: MarketBriefSettings,
+  workspaceFallback: WorkspaceState
+): Promise<void> {
+  if (!isAuthenticatedOwner(uid)) return;
+  const cleanBrief = stripUndefinedDeep(sanitizeMarketBriefSettings(marketBrief));
+  const fallbackWithBrief: WorkspaceState = {
+    ...workspaceFallback,
+    marketBrief: cleanBrief,
+  };
+  return enqueueUserWorkspaceWrite(uid, async () => {
+    await upsertUserWorkspaceFields(
+      uid,
+      stripUndefinedDeep({
+        marketBrief: cleanBrief,
+        updatedAt: serverTimestamp(),
+      }),
+      fallbackWithBrief
     );
   });
 }
@@ -753,8 +789,14 @@ function parseFirestoreAlertDoc(docId: string, data: Record<string, unknown>): P
     id: docId,
     symbol: data.symbol,
     source: data.source,
+    alertType: data.alertType,
     condition: data.condition,
     targetPrice: data.targetPrice,
+    emaPeriod: data.emaPeriod,
+    emaTimeframe: data.emaTimeframe,
+    emaTriggerOn: data.emaTriggerOn,
+    withinPct: data.withinPct,
+    lastEmaValue: data.lastEmaValue,
     note: data.note,
     active,
     triggeredAt: triggeredAt ?? (data.triggered === true ? updatedAt : null),
@@ -816,6 +858,35 @@ export function subscribeToAlerts(
   );
 }
 
+function buildAlertFirestorePayload(
+  uid: string,
+  clean: PriceAlert,
+  isCreate: boolean
+): Record<string, unknown> {
+  const isEma = clean.alertType === 'ema';
+  return stripUndefinedDeep({
+    ownerId: uid,
+    symbol: clean.symbol,
+    source: resolveAlertSource(clean.symbol),
+    alertType: isEma ? 'ema' : 'price',
+    condition: clean.condition,
+    targetPrice: clean.targetPrice,
+    ...(isEma && clean.emaPeriod !== undefined ? { emaPeriod: Math.trunc(clean.emaPeriod) } : {}),
+    ...(isEma && clean.emaTimeframe ? { emaTimeframe: clean.emaTimeframe } : {}),
+    ...(isEma && clean.emaTriggerOn ? { emaTriggerOn: clean.emaTriggerOn } : {}),
+    ...(isEma && clean.condition === 'within_pct' && clean.withinPct !== undefined
+      ? { withinPct: clean.withinPct }
+      : {}),
+    ...(isEma && clean.lastEmaValue !== undefined ? { lastEmaValue: clean.lastEmaValue } : {}),
+    note: clean.note ?? '',
+    active: clean.active,
+    triggered: clean.triggeredAt !== null,
+    triggeredAt: clean.triggeredAt,
+    ...(isCreate ? { createdAt: serverTimestamp() } : {}),
+    updatedAt: serverTimestamp(),
+  });
+}
+
 export async function createCloudAlert(
   uid: string,
   alert: PriceAlert,
@@ -829,19 +900,7 @@ export async function createCloudAlert(
   const alertPath = `users/${uid}/alerts/${clean.id}`;
   const alertRef = doc(db, 'users', uid, 'alerts', clean.id);
 
-  const payload = stripUndefinedDeep({
-    ownerId: uid,
-    symbol: clean.symbol,
-    source: resolveAlertSource(clean.symbol),
-    condition: clean.condition,
-    targetPrice: clean.targetPrice,
-    ...(clean.note ? { note: clean.note } : {}),
-    active: clean.active,
-    triggered: clean.triggeredAt !== null,
-    triggeredAt: clean.triggeredAt,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  const payload = buildAlertFirestorePayload(uid, clean, true);
 
   let userSnap;
   try {
@@ -879,22 +938,7 @@ export async function updateCloudAlert(uid: string, alert: PriceAlert): Promise<
   const alertRef = doc(db, 'users', uid, 'alerts', clean.id);
 
   try {
-    await setDoc(
-      alertRef,
-      stripUndefinedDeep({
-        ownerId: uid,
-        symbol: clean.symbol,
-        source: resolveAlertSource(clean.symbol),
-        condition: clean.condition,
-        targetPrice: clean.targetPrice,
-        note: clean.note ?? '',
-        active: clean.active,
-        triggered: clean.triggeredAt !== null,
-        triggeredAt: clean.triggeredAt,
-        updatedAt: serverTimestamp(),
-      }),
-      { merge: true }
-    );
+    await setDoc(alertRef, buildAlertFirestorePayload(uid, clean, false), { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, alertPath);
   }

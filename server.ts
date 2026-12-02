@@ -4,13 +4,39 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  evaluateEmaAlertOnBars,
   evaluateServerAlertTrigger,
   formatTelegramAlertMessage,
+  formatTelegramSymbolLabel,
   formatTelegramTestMessage,
+  getLatestEmaValue,
+  isCronAlertTimeframe,
+  isCronEmaCondition,
+  isCronStaticCondition,
   resolveServerAlertSource,
   type CronAlertCondition,
   type CronAlertSource,
+  type CronAlertTimeframe,
+  type CronAlertTriggerOn,
+  type CronAlertType,
 } from './src/utils/cronAlerts.ts';
+import type { MarketBriefSettings } from './src/types/trading.ts';
+import {
+  computeApproachingAlerts,
+  computePeriodChangePctFromDailyBars,
+  computePortfolioBriefSummary,
+  computeWatchlistMovers,
+  DEFAULT_MARKET_BRIEF_SETTINGS,
+  formatBrusselsDateLabel,
+  formatTelegramMarketBriefHtml,
+  generateGeminiMarketRecap,
+  sanitizeMarketBriefSettings,
+  shouldRunMarketBrief,
+  type BriefAlertInput,
+  type BriefPortfolioHoldingInput,
+  type BriefWatchlistQuote,
+  type MarketBriefPayload,
+} from './src/utils/marketBrief.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2116,8 +2142,13 @@ interface ServerAlertRecord {
   ownerId: string;
   symbol: string;
   source: CronAlertSource;
+  alertType: CronAlertType;
   condition: CronAlertCondition;
   targetPrice: number;
+  emaPeriod?: number;
+  emaTimeframe?: CronAlertTimeframe;
+  emaTriggerOn?: CronAlertTriggerOn;
+  withinPct?: number;
   note?: string;
   active: boolean;
   triggeredAt: number | null;
@@ -2131,14 +2162,20 @@ interface ServerTriggeredRecord {
   id: string;
   triggeredAt: number;
   triggeredPrice: number;
+  triggeredEmaValue?: number;
 }
 
 interface MirrorAlertEntry {
   id: string;
   symbol: string;
   source: CronAlertSource;
+  alertType: CronAlertType;
   condition: CronAlertCondition;
   targetPrice: number;
+  emaPeriod?: number;
+  emaTimeframe?: CronAlertTimeframe;
+  emaTriggerOn?: CronAlertTriggerOn;
+  withinPct?: number;
   createdAt: number;
 }
 
@@ -2193,13 +2230,26 @@ function isValidCronSecret(req: express.Request): boolean {
   if (!expected) return false;
 
   const headerRaw = req.header('x-cron-secret');
+  const authHeader = req.header('authorization') ?? '';
+  const bearerRaw = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const queryRaw = typeof req.query.secret === 'string' ? req.query.secret : '';
-  const candidate = (headerRaw && headerRaw.trim()) || queryRaw.trim();
-  if (!candidate) return false;
+
+  const candidates = [
+    headerRaw ? headerRaw.trim() : '',
+    bearerRaw,
+    queryRaw.trim(),
+  ].filter(Boolean);
+
+  if (candidates.length === 0) return false;
 
   const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
-  const candidateDigest = crypto.createHash('sha256').update(candidate, 'utf8').digest();
-  return crypto.timingSafeEqual(expectedDigest, candidateDigest);
+  for (const candidate of candidates) {
+    const candidateDigest = crypto.createHash('sha256').update(candidate, 'utf8').digest();
+    if (crypto.timingSafeEqual(expectedDigest, candidateDigest)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractBearerToken(req: express.Request): string | null {
@@ -2406,24 +2456,79 @@ async function fetchUserFirestoreAlertsViaRest(
       if (active !== true || triggered === true || triggeredAt !== null) continue;
 
       const symbol = readFirestoreFieldString(fields, 'symbol')?.trim() ?? '';
+      const rawAlertType = readFirestoreFieldString(fields, 'alertType');
       const rawCondition = readFirestoreFieldString(fields, 'condition') ?? '';
-      const targetPrice = readFirestoreFieldNumber(fields, 'targetPrice');
+      const targetPrice = readFirestoreFieldNumber(fields, 'targetPrice') ?? 0;
       const note = readFirestoreFieldString(fields, 'note')?.trim() ?? undefined;
+      const createdAtField = fields.createdAt as
+        | { timestampValue?: unknown; integerValue?: unknown; doubleValue?: unknown }
+        | undefined;
+      let createdAt = Date.now();
+      if (typeof createdAtField?.timestampValue === 'string') {
+        const parsed = Date.parse(createdAtField.timestampValue);
+        if (Number.isFinite(parsed) && parsed > 0) createdAt = parsed;
+      } else {
+        const numCreated = readFirestoreFieldNumber(fields, 'createdAt');
+        if (numCreated !== null && numCreated > 0) createdAt = Math.trunc(numCreated);
+      }
 
       if (!isValidServerAlertSymbol(symbol)) continue;
-      if (rawCondition !== 'above' && rawCondition !== 'below' && rawCondition !== 'cross') continue;
-      if (targetPrice === null || !Number.isFinite(targetPrice) || targetPrice <= 0) continue;
+
+      const isEma = rawAlertType === 'ema' || isCronEmaCondition(rawCondition);
+      if (isEma) {
+        if (!isCronEmaCondition(rawCondition)) continue;
+        const emaPeriodRaw = readFirestoreFieldNumber(fields, 'emaPeriod');
+        const emaPeriod = emaPeriodRaw !== null ? Math.trunc(emaPeriodRaw) : NaN;
+        if (!Number.isFinite(emaPeriod) || emaPeriod < 2 || emaPeriod > 500) continue;
+        const tfRaw = readFirestoreFieldString(fields, 'emaTimeframe') ?? '1d';
+        const emaTimeframe: CronAlertTimeframe = isCronAlertTimeframe(tfRaw) ? tfRaw : '1d';
+        const trigRaw = readFirestoreFieldString(fields, 'emaTriggerOn');
+        const emaTriggerOn: CronAlertTriggerOn = trigRaw === 'live_price' ? 'live_price' : 'candle_close';
+        const withinRaw = readFirestoreFieldNumber(fields, 'withinPct');
+        const withinPct =
+          rawCondition === 'within_pct'
+            ? withinRaw !== null && withinRaw >= 0.05 && withinRaw <= 25
+              ? Number(withinRaw.toFixed(2))
+              : 1
+            : undefined;
+
+        alerts.push({
+          id: alertId,
+          ownerId: uid,
+          symbol,
+          source: resolveServerAlertSource(symbol),
+          alertType: 'ema',
+          condition: rawCondition,
+          targetPrice: Number.isFinite(targetPrice) && targetPrice >= 0 ? targetPrice : 0,
+          emaPeriod,
+          emaTimeframe,
+          emaTriggerOn,
+          ...(withinPct !== undefined ? { withinPct } : {}),
+          ...(note ? { note: note.slice(0, 200) } : {}),
+          active: true,
+          triggeredAt: null,
+          createdAt,
+          fromFirestoreRest: true,
+          idToken,
+        });
+        continue;
+      }
+
+      if (!isCronStaticCondition(rawCondition)) continue;
+      if (!Number.isFinite(targetPrice) || targetPrice <= 0) continue;
 
       alerts.push({
         id: alertId,
         ownerId: uid,
         symbol,
         source: resolveServerAlertSource(symbol),
+        alertType: 'price',
         condition: rawCondition,
         targetPrice,
         ...(note ? { note: note.slice(0, 200) } : {}),
         active: true,
         triggeredAt: null,
+        createdAt,
         fromFirestoreRest: true,
         idToken,
       });
@@ -2440,7 +2545,8 @@ async function fetchUserFirestoreAlertsViaRest(
 async function markFirestoreAlertTriggeredViaRest(
   uid: string,
   alertId: string,
-  idToken: string
+  idToken: string,
+  computedEmaValue?: number
 ): Promise<boolean> {
   if (!firebaseAppletConfig) return false;
   const { projectId, firestoreDatabaseId } = firebaseAppletConfig;
@@ -2448,6 +2554,17 @@ async function markFirestoreAlertTriggeredViaRest(
   const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
     projectId
   )}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents:commit`;
+
+  const fields: Record<string, unknown> = {
+    active: { booleanValue: false },
+    triggered: { booleanValue: true },
+  };
+  const fieldPaths = ['active', 'triggered'];
+  if (typeof computedEmaValue === 'number' && Number.isFinite(computedEmaValue) && computedEmaValue > 0) {
+    fields.targetPrice = { doubleValue: computedEmaValue };
+    fields.lastEmaValue = { doubleValue: computedEmaValue };
+    fieldPaths.push('targetPrice', 'lastEmaValue');
+  }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
@@ -2464,13 +2581,10 @@ async function markFirestoreAlertTriggeredViaRest(
           {
             update: {
               name: docPath,
-              fields: {
-                active: { booleanValue: false },
-                triggered: { booleanValue: true },
-              },
+              fields,
             },
             updateMask: {
-              fieldPaths: ['active', 'triggered'],
+              fieldPaths,
             },
             updateTransforms: [
               { fieldPath: 'triggeredAt', setToServerValue: 'REQUEST_TIME' },
@@ -2526,8 +2640,19 @@ function buildMirrorAlertListFromMemory(): MirrorAlertEntry[] {
         id: alert.id,
         symbol: alert.symbol,
         source: alert.source,
+        alertType: alert.alertType,
         condition: alert.condition,
         targetPrice: alert.targetPrice,
+        ...(alert.alertType === 'ema' && alert.emaPeriod !== undefined
+          ? {
+              emaPeriod: Math.trunc(alert.emaPeriod),
+              emaTimeframe: alert.emaTimeframe ?? '1d',
+              emaTriggerOn: alert.emaTriggerOn ?? 'candle_close',
+              ...(alert.condition === 'within_pct' && alert.withinPct !== undefined
+                ? { withinPct: alert.withinPct }
+                : {}),
+            }
+          : {}),
         createdAt:
           typeof alert.createdAt === 'number' && Number.isFinite(alert.createdAt)
             ? Math.trunc(alert.createdAt)
@@ -2591,17 +2716,56 @@ async function fetchAlertMirrorFromFirestore(): Promise<{
       if (!f) continue;
       const id = readFirestoreFieldString(f, 'id')?.trim() ?? '';
       const symbol = readFirestoreFieldString(f, 'symbol')?.trim() ?? '';
+      const rawAlertType = readFirestoreFieldString(f, 'alertType');
       const rawCondition = readFirestoreFieldString(f, 'condition') ?? '';
-      const targetPrice = readFirestoreFieldNumber(f, 'targetPrice');
+      const targetPrice = readFirestoreFieldNumber(f, 'targetPrice') ?? 0;
       const createdAt = readFirestoreFieldNumber(f, 'createdAt') ?? Date.now();
       if (!ALERT_ID_REGEX.test(id)) continue;
       if (!isValidServerAlertSymbol(symbol)) continue;
-      if (rawCondition !== 'above' && rawCondition !== 'below' && rawCondition !== 'cross') continue;
-      if (targetPrice === null || !Number.isFinite(targetPrice) || targetPrice <= 0) continue;
+
+      const isEma = rawAlertType === 'ema' || isCronEmaCondition(rawCondition);
+      if (isEma) {
+        if (!isCronEmaCondition(rawCondition)) continue;
+        const emaPeriodRaw = readFirestoreFieldNumber(f, 'emaPeriod');
+        const emaPeriod = emaPeriodRaw !== null ? Math.trunc(emaPeriodRaw) : NaN;
+        if (!Number.isFinite(emaPeriod) || emaPeriod < 2 || emaPeriod > 500) continue;
+        const tfRaw = readFirestoreFieldString(f, 'emaTimeframe') ?? '1d';
+        const emaTimeframe: CronAlertTimeframe = isCronAlertTimeframe(tfRaw) ? tfRaw : '1d';
+        const trigRaw = readFirestoreFieldString(f, 'emaTriggerOn');
+        const emaTriggerOn: CronAlertTriggerOn =
+          trigRaw === 'live_price' ? 'live_price' : 'candle_close';
+        const withinRaw = readFirestoreFieldNumber(f, 'withinPct');
+        const withinPct =
+          rawCondition === 'within_pct'
+            ? withinRaw !== null && withinRaw >= 0.05 && withinRaw <= 25
+              ? Number(withinRaw.toFixed(2))
+              : 1
+            : undefined;
+
+        alerts.push({
+          id,
+          symbol,
+          source: resolveServerAlertSource(symbol),
+          alertType: 'ema',
+          condition: rawCondition,
+          targetPrice: Number.isFinite(targetPrice) && targetPrice >= 0 ? targetPrice : 0,
+          emaPeriod,
+          emaTimeframe,
+          emaTriggerOn,
+          ...(withinPct !== undefined ? { withinPct } : {}),
+          createdAt: Math.trunc(createdAt),
+        });
+        if (alerts.length >= MAX_ALERTS_PER_USER) break;
+        continue;
+      }
+
+      if (!isCronStaticCondition(rawCondition)) continue;
+      if (!Number.isFinite(targetPrice) || targetPrice <= 0) continue;
       alerts.push({
         id,
         symbol,
         source: resolveServerAlertSource(symbol),
+        alertType: 'price',
         condition: rawCondition,
         targetPrice,
         createdAt: Math.trunc(createdAt),
@@ -2617,6 +2781,7 @@ async function fetchAlertMirrorFromFirestore(): Promise<{
       const id = readFirestoreFieldString(f, 'id')?.trim() ?? '';
       const triggeredAt = readFirestoreFieldNumber(f, 'triggeredAt');
       const triggeredPrice = readFirestoreFieldNumber(f, 'triggeredPrice');
+      const triggeredEmaValue = readFirestoreFieldNumber(f, 'triggeredEmaValue');
       if (!ALERT_ID_REGEX.test(id)) continue;
       if (triggeredAt === null || triggeredAt < 0) continue;
       if (triggeredPrice === null || triggeredPrice <= 0) continue;
@@ -2624,6 +2789,7 @@ async function fetchAlertMirrorFromFirestore(): Promise<{
         id,
         triggeredAt: Math.trunc(triggeredAt),
         triggeredPrice,
+        ...(triggeredEmaValue !== null && triggeredEmaValue > 0 ? { triggeredEmaValue } : {}),
       });
       if (triggered.length >= MAX_ALERTS_PER_USER) break;
     }
@@ -2657,31 +2823,41 @@ async function patchAlertMirrorInFirestore(
     fields: {
       alerts: {
         arrayValue: {
-          values: trimmedAlerts.map((a) => ({
-            mapValue: {
-              fields: {
-                id: { stringValue: a.id },
-                symbol: { stringValue: a.symbol },
-                source: { stringValue: a.source },
-                condition: { stringValue: a.condition },
-                targetPrice: { doubleValue: a.targetPrice },
-                createdAt: { integerValue: String(Math.trunc(a.createdAt)) },
-              },
-            },
-          })),
+          values: trimmedAlerts.map((a) => {
+            const fields: Record<string, unknown> = {
+              id: { stringValue: a.id },
+              symbol: { stringValue: a.symbol },
+              source: { stringValue: a.source },
+              alertType: { stringValue: a.alertType },
+              condition: { stringValue: a.condition },
+              targetPrice: { doubleValue: a.targetPrice },
+              createdAt: { integerValue: String(Math.trunc(a.createdAt)) },
+            };
+            if (a.alertType === 'ema' && typeof a.emaPeriod === 'number') {
+              fields.emaPeriod = { integerValue: String(Math.trunc(a.emaPeriod)) };
+              fields.emaTimeframe = { stringValue: a.emaTimeframe ?? '1d' };
+              fields.emaTriggerOn = { stringValue: a.emaTriggerOn ?? 'candle_close' };
+              if (a.condition === 'within_pct' && typeof a.withinPct === 'number') {
+                fields.withinPct = { doubleValue: a.withinPct };
+              }
+            }
+            return { mapValue: { fields } };
+          }),
         },
       },
       triggered: {
         arrayValue: {
-          values: trimmedTriggered.map((t) => ({
-            mapValue: {
-              fields: {
-                id: { stringValue: t.id },
-                triggeredAt: { integerValue: String(Math.trunc(t.triggeredAt)) },
-                triggeredPrice: { doubleValue: t.triggeredPrice },
-              },
-            },
-          })),
+          values: trimmedTriggered.map((t) => {
+            const fields: Record<string, unknown> = {
+              id: { stringValue: t.id },
+              triggeredAt: { integerValue: String(Math.trunc(t.triggeredAt)) },
+              triggeredPrice: { doubleValue: t.triggeredPrice },
+            };
+            if (typeof t.triggeredEmaValue === 'number' && Number.isFinite(t.triggeredEmaValue) && t.triggeredEmaValue > 0) {
+              fields.triggeredEmaValue = { doubleValue: t.triggeredEmaValue };
+            }
+            return { mapValue: { fields } };
+          }),
         },
       },
       updatedAt: { integerValue: String(now) },
@@ -2708,6 +2884,460 @@ async function patchAlertMirrorInFirestore(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+interface ServerBriefSnapshot {
+  settings: MarketBriefSettings;
+  watchlist: string[];
+  portfolio: BriefPortfolioHoldingInput[];
+  updatedAt: number;
+}
+
+const MAX_BRIEF_WATCHLIST_ITEMS = 200;
+const MAX_BRIEF_PORTFOLIO_ITEMS = 200;
+
+const serverBriefSnapshotByUid = new Map<string, ServerBriefSnapshot>();
+let serverBriefMirrorCache: ServerBriefSnapshot | null = null;
+
+function sanitizeBriefWatchlistServer(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const rawSym = typeof item === 'string' ? item.trim() : '';
+    if (!rawSym || !isValidServerAlertSymbol(rawSym)) continue;
+    if (seen.has(rawSym)) continue;
+    seen.add(rawSym);
+    out.push(rawSym);
+    if (out.length >= MAX_BRIEF_WATCHLIST_ITEMS) break;
+  }
+  return out;
+}
+
+function sanitizeBriefPortfolioServer(raw: unknown): BriefPortfolioHoldingInput[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BriefPortfolioHoldingInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const symbol = typeof obj.symbol === 'string' ? obj.symbol.trim() : '';
+    if (!symbol || !isValidServerAlertSymbol(symbol)) continue;
+    const quantity = Number(obj.quantity);
+    const avgBuyPrice = Number(obj.avgBuyPrice);
+    if (!Number.isFinite(quantity) || quantity <= 0) continue;
+    if (!Number.isFinite(avgBuyPrice) || avgBuyPrice < 0) continue;
+    const assetType: 'crypto' | 'stock' = obj.assetType === 'stock' ? 'stock' : 'crypto';
+    const rawCurrency = typeof obj.currency === 'string' ? obj.currency.trim().toUpperCase() : 'USD';
+    const currency = CURRENCY_CODE_REGEX.test(rawCurrency) ? rawCurrency : 'USD';
+    out.push({
+      symbol,
+      assetType,
+      quantity,
+      avgBuyPrice,
+      currency,
+    });
+    if (out.length >= MAX_BRIEF_PORTFOLIO_ITEMS) break;
+  }
+  return out;
+}
+
+function getBriefMirrorKey(): string | null {
+  const secret = process.env.CRON_SECRET?.trim() ?? '';
+  if (!secret) return null;
+  return crypto
+    .createHash('sha256')
+    .update(`vinnieview-brief-mirror-v1:${secret}`, 'utf8')
+    .digest('hex');
+}
+
+function getBriefMirrorDocumentUrl(): string | null {
+  if (!firebaseAppletConfig) return null;
+  const mirrorKey = getBriefMirrorKey();
+  if (!mirrorKey) return null;
+  const { projectId, firestoreDatabaseId } = firebaseAppletConfig;
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(
+    firestoreDatabaseId
+  )}/documents/briefMirrors/${mirrorKey}`;
+}
+
+async function fetchBriefMirrorFromFirestore(): Promise<ServerBriefSnapshot | null> {
+  const mirrorUrl = getBriefMirrorDocumentUrl();
+  if (!mirrorUrl) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(mirrorUrl, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (response.status === 404) {
+      return null;
+    }
+    if (!response.ok) {
+      console.error('[brief] Firestore brief mirror GET failed:', response.status);
+      return null;
+    }
+
+    const doc = (await response.json()) as {
+      fields?: {
+        settings?: { mapValue?: { fields?: Record<string, unknown> } };
+        watchlist?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+        portfolio?: { arrayValue?: { values?: Array<{ mapValue?: { fields?: Record<string, unknown> } }> } };
+        updatedAt?: { integerValue?: string; doubleValue?: number };
+      };
+    };
+
+    const sf = doc?.fields?.settings?.mapValue?.fields ?? {};
+    const settings = sanitizeMarketBriefSettings({
+      cadence: readFirestoreFieldString(sf, 'cadence') ?? undefined,
+      dayOfWeek: readFirestoreFieldString(sf, 'dayOfWeek') ?? undefined,
+      includePortfolioPnl: readFirestoreFieldBool(sf, 'includePortfolioPnl') ?? undefined,
+      includeWatchlistMovers: readFirestoreFieldBool(sf, 'includeWatchlistMovers') ?? undefined,
+      includeApproachingAlerts: readFirestoreFieldBool(sf, 'includeApproachingAlerts') ?? undefined,
+      approachingThresholdPct: readFirestoreFieldNumber(sf, 'approachingThresholdPct') ?? undefined,
+      includeAiRecap: readFirestoreFieldBool(sf, 'includeAiRecap') ?? undefined,
+    });
+
+    const rawWatchlist = (doc?.fields?.watchlist?.arrayValue?.values ?? []).map(
+      (v) => v?.stringValue ?? ''
+    );
+    const watchlist = sanitizeBriefWatchlistServer(rawWatchlist);
+
+    const rawPortfolio = (doc?.fields?.portfolio?.arrayValue?.values ?? []).map((entry) => {
+      const f = entry?.mapValue?.fields;
+      if (!f) return null;
+      return {
+        symbol: readFirestoreFieldString(f, 'symbol') ?? '',
+        assetType: readFirestoreFieldString(f, 'assetType') ?? 'crypto',
+        quantity: readFirestoreFieldNumber(f, 'quantity') ?? 0,
+        avgBuyPrice: readFirestoreFieldNumber(f, 'avgBuyPrice') ?? 0,
+        currency: readFirestoreFieldString(f, 'currency') ?? 'USD',
+      };
+    });
+    const portfolio = sanitizeBriefPortfolioServer(rawPortfolio);
+    const updatedAt = readFirestoreFieldNumber(doc?.fields ?? {}, 'updatedAt') ?? Date.now();
+
+    return {
+      settings,
+      watchlist,
+      portfolio,
+      updatedAt: Math.trunc(updatedAt),
+    };
+  } catch (err) {
+    console.error('[brief] Firestore brief mirror GET error:', err);
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function patchBriefMirrorInFirestore(snapshot: ServerBriefSnapshot): Promise<boolean> {
+  const mirrorUrl = getBriefMirrorDocumentUrl();
+  if (!mirrorUrl) return false;
+
+  const patchUrl =
+    `${mirrorUrl}?updateMask.fieldPaths=settings` +
+    `&updateMask.fieldPaths=watchlist` +
+    `&updateMask.fieldPaths=portfolio` +
+    `&updateMask.fieldPaths=updatedAt`;
+
+  const s = sanitizeMarketBriefSettings(snapshot.settings);
+  const body = {
+    fields: {
+      settings: {
+        mapValue: {
+          fields: {
+            cadence: { stringValue: s.cadence },
+            dayOfWeek: { stringValue: s.dayOfWeek },
+            includePortfolioPnl: { booleanValue: s.includePortfolioPnl },
+            includeWatchlistMovers: { booleanValue: s.includeWatchlistMovers },
+            includeApproachingAlerts: { booleanValue: s.includeApproachingAlerts },
+            approachingThresholdPct: { integerValue: String(s.approachingThresholdPct) },
+            includeAiRecap: { booleanValue: s.includeAiRecap },
+          },
+        },
+      },
+      watchlist: {
+        arrayValue: {
+          values: snapshot.watchlist.slice(0, MAX_BRIEF_WATCHLIST_ITEMS).map((sym) => ({
+            stringValue: sym,
+          })),
+        },
+      },
+      portfolio: {
+        arrayValue: {
+          values: snapshot.portfolio.slice(0, MAX_BRIEF_PORTFOLIO_ITEMS).map((h) => ({
+            mapValue: {
+              fields: {
+                symbol: { stringValue: h.symbol },
+                assetType: { stringValue: h.assetType },
+                quantity: { doubleValue: h.quantity },
+                avgBuyPrice: { doubleValue: h.avgBuyPrice },
+                currency: { stringValue: h.currency },
+              },
+            },
+          })),
+        },
+      },
+      updatedAt: { integerValue: String(Math.trunc(snapshot.updatedAt)) },
+    },
+  };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(patchUrl, {
+      method: 'PATCH',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      console.error('[brief] Firestore brief mirror PATCH failed:', response.status);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error('[brief] Firestore brief mirror PATCH error:', err);
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+interface BriefFeedQuote {
+  price: number;
+  changePct24h: number | null;
+}
+
+async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<string, BriefFeedQuote>> {
+  const quotes = new Map<string, BriefFeedQuote>();
+  if (uniqueSymbols.length === 0) return quotes;
+
+  const binanceSymbols: string[] = [];
+  const okxSymbols: string[] = [];
+  const dexSymbols: string[] = [];
+  const yahooSymbols: string[] = [];
+
+  for (const sym of uniqueSymbols) {
+    const source = resolveServerAlertSource(sym);
+    if (source === 'binance') binanceSymbols.push(sym);
+    else if (source === 'okx') okxSymbols.push(sym);
+    else if (source === 'dex') dexSymbols.push(sym);
+    else yahooSymbols.push(sym);
+  }
+
+  const tasks: Promise<void>[] = [];
+
+  // 1. Binance (single 24hr snapshot + per-symbol fallback for slash/unlisted pairs)
+  if (binanceSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        let snapshots = new Map<string, TickerSnapshot>();
+        try {
+          snapshots = await getBinanceTickerSnapshots();
+        } catch {
+          // Fall through to targeted 24hr endpoint
+        }
+        const missing: Array<{ original: string; normalized: string }> = [];
+        for (const sym of binanceSymbols) {
+          const normalized = normalizeBinanceSymbolServer(sym);
+          if (!normalized) continue;
+          const snap = snapshots.get(normalized);
+          if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+            quotes.set(sym, {
+              price: snap.price,
+              changePct24h: Number.isFinite(snap.change24h) ? snap.change24h : null,
+            });
+          } else {
+            missing.push({ original: sym, normalized });
+          }
+        }
+        if (missing.length > 0) {
+          await Promise.allSettled(
+            missing.slice(0, 12).map(async ({ original, normalized }) => {
+              const { status, data } = await fetchJsonWithTimeout(
+                `${BINANCE_BASE_URL}/ticker/24hr?symbol=${encodeURIComponent(normalized)}`,
+                6000
+              );
+              if (status === 200 && data && typeof data === 'object') {
+                const raw = data as { lastPrice?: string; priceChangePercent?: string };
+                const p = Number(raw.lastPrice);
+                const ch = Number(raw.priceChangePercent);
+                if (Number.isFinite(p) && p > 0) {
+                  quotes.set(original, {
+                    price: p,
+                    changePct24h: Number.isFinite(ch) ? ch : null,
+                  });
+                }
+              }
+            })
+          );
+        }
+      })()
+    );
+  }
+
+  // 2. OKX
+  if (okxSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const snapshots = await getOkxTickerSnapshots();
+          for (const sym of okxSymbols) {
+            const match = OKX_SYMBOL_REGEX.exec(sym.trim().toUpperCase());
+            if (!match) continue;
+            const snap = snapshots.get(match[1]);
+            if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+              quotes.set(sym, {
+                price: snap.price,
+                changePct24h: Number.isFinite(snap.change24h) ? snap.change24h : null,
+              });
+            }
+          }
+        } catch {
+          // Ignore transient OKX error
+        }
+      })()
+    );
+  }
+
+  // 3. DEX (DexScreener batched by chain + GeckoTerminal pool fallback)
+  if (dexSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        const now = Date.now();
+        const missingItems: Array<{ symbol: string; network: DexNetwork; poolAddress: string }> = [];
+        const missingByChain = new Map<
+          string,
+          Array<{ symbol: string; network: DexNetwork; poolAddress: string }>
+        >();
+
+        for (const sym of dexSymbols) {
+          const cached = dexQuoteCache.get(sym);
+          if (cached && now - cached.cachedAt < DEX_QUOTE_CACHE_TTL_MS && cached.quote.price > 0) {
+            quotes.set(sym, {
+              price: cached.quote.price,
+              changePct24h: Number.isFinite(cached.quote.changePct) ? cached.quote.changePct : null,
+            });
+            continue;
+          }
+          const match = DEX_SYMBOL_REGEX.exec(sym);
+          if (!match) continue;
+          const network = match[1] as DexNetwork;
+          const poolAddress = match[3];
+          const item = { symbol: sym, network, poolAddress };
+          missingItems.push(item);
+          const dsChain = DEX_NETWORK_CONFIG[network].dsChain;
+          const bucket = missingByChain.get(dsChain) ?? [];
+          bucket.push(item);
+          missingByChain.set(dsChain, bucket);
+        }
+
+        await Promise.allSettled(
+          Array.from(missingByChain.entries()).map(async ([dsChain, items]) => {
+            const addresses = items.map((i) => i.poolAddress).join(',');
+            const url = `${DEXSCREENER_BASE_URL}/pairs/${dsChain}/${addresses}`;
+            const { status, data } = await fetchJsonWithTimeout(url, 8000);
+            if (status !== 200 || !data || typeof data !== 'object') return;
+            const payload = data as { pairs?: DexScreenerPairRaw[]; pair?: DexScreenerPairRaw };
+            const pairsList: DexScreenerPairRaw[] = Array.isArray(payload.pairs)
+              ? payload.pairs
+              : payload.pair
+                ? [payload.pair]
+                : [];
+            const byPoolLower = new Map<string, DexScreenerPairRaw>();
+            for (const p of pairsList) {
+              if (typeof p?.pairAddress === 'string') {
+                byPoolLower.set(p.pairAddress.toLowerCase(), p);
+              }
+            }
+            for (const item of items) {
+              const matched = byPoolLower.get(item.poolAddress.toLowerCase());
+              const price = Number(matched?.priceUsd);
+              const ch24 = Number(matched?.priceChange?.h24);
+              if (Number.isFinite(price) && price > 0) {
+                quotes.set(item.symbol, {
+                  price,
+                  changePct24h: Number.isFinite(ch24) ? ch24 : null,
+                });
+              }
+            }
+          })
+        );
+
+        const stillMissing = missingItems.filter((item) => !quotes.has(item.symbol));
+        if (stillMissing.length > 0) {
+          await Promise.allSettled(
+            stillMissing.slice(0, 8).map(async (item) => {
+              const gtSlug = DEX_NETWORK_CONFIG[item.network].gtSlug;
+              const url = `${GECKOTERMINAL_BASE_URL}/networks/${gtSlug}/pools/${encodeURIComponent(
+                item.poolAddress
+              )}`;
+              const { status, data } = await fetchJsonWithTimeout(
+                url,
+                8000,
+                'application/json;version=20230302'
+              );
+              if (status !== 200 || !data || typeof data !== 'object') return;
+              const pool = (data as { data?: GeckoPoolItemRaw }).data;
+              const price = Number(pool?.attributes?.base_token_price_usd);
+              const ch24 = Number(pool?.attributes?.price_change_percentage?.h24);
+              if (Number.isFinite(price) && price > 0) {
+                quotes.set(item.symbol, {
+                  price,
+                  changePct24h: Number.isFinite(ch24) ? ch24 : null,
+                });
+              }
+            })
+          );
+        }
+      })()
+    );
+  }
+
+  // 4. Yahoo Finance (stocks, ETFs, and 1! -> =F continuous futures)
+  if (yahooSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        const byYahooUpstream = new Map<string, string[]>();
+        for (const sym of yahooSymbols) {
+          const upstream = toYahooFinanceSymbol(sym);
+          const group = byYahooUpstream.get(upstream) ?? [];
+          group.push(sym);
+          byYahooUpstream.set(upstream, group);
+        }
+        const entries = Array.from(byYahooUpstream.entries());
+        for (let i = 0; i < entries.length; i += 6) {
+          const chunk = entries.slice(i, i + 6);
+          await Promise.allSettled(
+            chunk.map(async ([upstream, origSymbols]) => {
+              try {
+                const quote = await fetchYahooStockQuote(upstream);
+                if (quote && Number.isFinite(quote.price) && quote.price > 0) {
+                  for (const orig of origSymbols) {
+                    quotes.set(orig, {
+                      price: quote.price,
+                      changePct24h: Number.isFinite(quote.changePct) ? quote.changePct : null,
+                    });
+                  }
+                }
+              } catch {
+                // Ignore transient Yahoo error for individual symbol
+              }
+            })
+          );
+        }
+      })()
+    );
+  }
+
+  await Promise.allSettled(tasks);
+  return quotes;
 }
 
 async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<string, number>> {
@@ -2905,6 +3535,98 @@ async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<stri
 
   await Promise.allSettled(tasks);
   return prices;
+}
+
+const alertCandleCache = new Map<
+  string,
+  { bars: OhlcBarRecord[]; cachedAt: number; ttlMs: number }
+>();
+
+/**
+ * Fetches historical OHLC candles for a `(symbol, timeframe)` across all 4 market feeds
+ * (Binance including slash pairs, OKX, GeckoTerminal DEX, and Yahoo Finance including 1! -> =F)
+ * for dynamic EMA alert evaluation on both `/api/cron/check-alerts` and `/api/alerts/ema-evaluate`.
+ */
+async function fetchAlertTimeframeBars(
+  symbol: string,
+  timeframe: CronAlertTimeframe
+): Promise<OhlcBarRecord[]> {
+  const cacheKey = `${symbol}::${timeframe}`;
+  const now = Date.now();
+  const ttlMs =
+    timeframe === '1d' || timeframe === '1w' || timeframe === '1M'
+      ? 90 * 1000
+      : 25 * 1000;
+  const cached = alertCandleCache.get(cacheKey);
+  if (cached && now - cached.cachedAt < cached.ttlMs) {
+    return cached.bars;
+  }
+
+  let bars: OhlcBarRecord[] = [];
+  const source = resolveServerAlertSource(symbol);
+
+  try {
+    if (source === 'dex') {
+      const dexMatch = DEX_SYMBOL_REGEX.exec(symbol);
+      if (dexMatch) {
+        const network = dexMatch[1] as DexNetwork;
+        const poolAddress = dexMatch[3];
+        const res = await enqueueDexAnalyticsFetch(() =>
+          fetchDexKlines(network, poolAddress, timeframe)
+        );
+        bars = res.bars;
+      }
+    } else if (source === 'okx') {
+      const okxMatch = OKX_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+      const mappedBar = OKX_BAR_MAP[timeframe];
+      if (okxMatch && mappedBar) {
+        const instId = okxMatch[1];
+        const url = new URL(`${OKX_BASE_URL}/market/candles`);
+        url.searchParams.set('instId', instId);
+        url.searchParams.set('bar', mappedBar);
+        url.searchParams.set('limit', '300');
+        const { status, data } = await fetchJsonWithTimeout(url.toString(), 10000);
+        if (status === 200 && data && typeof data === 'object') {
+          const payload = data as { code?: string; data?: unknown[] };
+          if (payload.code === '0' && Array.isArray(payload.data)) {
+            bars = normalizeBinanceKlineRows(payload.data);
+          }
+        }
+      }
+    } else if (source === 'binance') {
+      const normalized = normalizeBinanceSymbolServer(symbol);
+      if (normalized && ALLOWED_INTERVALS.has(timeframe)) {
+        const url = new URL(`${BINANCE_BASE_URL}/klines`);
+        url.searchParams.set('symbol', normalized);
+        url.searchParams.set('interval', timeframe);
+        url.searchParams.set('limit', '500');
+        const { status, data } = await fetchJsonWithTimeout(url.toString(), 10000);
+        if (status === 200 && Array.isArray(data)) {
+          bars = normalizeBinanceKlineRows(data);
+        }
+      }
+    } else {
+      const res = await fetchYahooStockKlines(symbol, timeframe);
+      bars = res.bars;
+    }
+  } catch (err) {
+    console.warn(
+      '[alerts] Historical candle fetch failed:',
+      symbol,
+      timeframe,
+      err instanceof Error ? err.message : err
+    );
+    return cached?.bars ?? [];
+  }
+
+  if (bars.length > 0) {
+    if (alertCandleCache.size > 240) {
+      const oldest = alertCandleCache.keys().next().value;
+      if (oldest) alertCandleCache.delete(oldest);
+    }
+    alertCandleCache.set(cacheKey, { bars, cachedAt: now, ttlMs });
+  }
+  return bars;
 }
 
 async function startServer() {
@@ -4091,8 +4813,9 @@ async function startServer() {
       const item = raw as Record<string, unknown>;
       const id = typeof item.id === 'string' ? item.id.trim() : '';
       const symbol = typeof item.symbol === 'string' ? item.symbol.trim() : '';
+      const rawAlertType = item.alertType;
       const condition = item.condition;
-      const targetPrice = Number(item.targetPrice);
+      const targetPrice = Number(item.targetPrice ?? 0);
       const active = item.active === true;
       const triggeredAt =
         typeof item.triggeredAt === 'number' && Number.isFinite(item.triggeredAt)
@@ -4113,8 +4836,31 @@ async function startServer() {
 
       if (!ALERT_ID_REGEX.test(id)) continue;
       if (!isValidServerAlertSymbol(symbol)) continue;
-      if (condition !== 'above' && condition !== 'below' && condition !== 'cross') continue;
-      if (!Number.isFinite(targetPrice) || targetPrice <= 0 || targetPrice > 1e12) continue;
+
+      const isEma = rawAlertType === 'ema' || isCronEmaCondition(condition);
+      let emaPeriod: number | undefined;
+      let emaTimeframe: CronAlertTimeframe | undefined;
+      let emaTriggerOn: CronAlertTriggerOn | undefined;
+      let withinPct: number | undefined;
+
+      if (isEma) {
+        if (!isCronEmaCondition(condition)) continue;
+        const parsedPeriod = Math.trunc(Number(item.emaPeriod));
+        if (!Number.isFinite(parsedPeriod) || parsedPeriod < 2 || parsedPeriod > 500) continue;
+        emaPeriod = parsedPeriod;
+        emaTimeframe = isCronAlertTimeframe(item.emaTimeframe) ? item.emaTimeframe : '1d';
+        emaTriggerOn = item.emaTriggerOn === 'live_price' ? 'live_price' : 'candle_close';
+        if (condition === 'within_pct') {
+          const parsedPct = Number(item.withinPct);
+          withinPct =
+            Number.isFinite(parsedPct) && parsedPct >= 0.05 && parsedPct <= 25
+              ? Number(parsedPct.toFixed(2))
+              : 1;
+        }
+      } else {
+        if (!isCronStaticCondition(condition)) continue;
+        if (!Number.isFinite(targetPrice) || targetPrice <= 0 || targetPrice > 1e12) continue;
+      }
 
       seenClientIds.add(id);
 
@@ -4138,8 +4884,17 @@ async function startServer() {
         ownerId: uid,
         symbol,
         source: resolveServerAlertSource(symbol),
+        alertType: isEma ? 'ema' : 'price',
         condition,
-        targetPrice,
+        targetPrice: Number.isFinite(targetPrice) && targetPrice >= 0 ? targetPrice : 0,
+        ...(isEma
+          ? {
+              emaPeriod,
+              emaTimeframe,
+              emaTriggerOn,
+              ...(withinPct !== undefined ? { withinPct } : {}),
+            }
+          : {}),
         createdAt,
         ...(note ? { note } : {}),
         active: true,
@@ -4180,6 +4935,153 @@ async function startServer() {
     res.json({ ok: true, synced: nextActiveMap.size, pendingTriggered });
   });
 
+  // Compute live dynamic EMA values & evaluation states for client-side chart badges and multi-timeframe EMA alerts
+  app.post('/api/alerts/ema-evaluate', async (req, res) => {
+    const body = req.body as { items?: unknown } | null;
+    if (!body || !Array.isArray(body.items) || body.items.length > 50) {
+      res.status(400).json({ error: 'items must be an array of at most 50 EMA alert queries.' });
+      return;
+    }
+
+    interface EmaEvalQueryItem {
+      key: string;
+      symbol: string;
+      emaPeriod: number;
+      emaTimeframe: CronAlertTimeframe;
+      condition?: CronAlertCondition;
+      emaTriggerOn: CronAlertTriggerOn;
+      withinPct?: number;
+      createdAt?: number;
+      livePrice?: number;
+      previousObservedPrice?: number;
+      active: boolean;
+      triggeredAt: number | null;
+    }
+
+    const parsedItems: EmaEvalQueryItem[] = [];
+    const uniqueFetchPairs = new Map<string, { symbol: string; timeframe: CronAlertTimeframe }>();
+
+    for (const raw of body.items) {
+      if (!raw || typeof raw !== 'object') continue;
+      const obj = raw as Record<string, unknown>;
+      const key = typeof obj.key === 'string' && obj.key.trim() ? obj.key.trim().slice(0, 160) : '';
+      const symbol = typeof obj.symbol === 'string' ? obj.symbol.trim() : '';
+      const emaPeriod = Math.trunc(Number(obj.emaPeriod));
+      const tfRaw = typeof obj.emaTimeframe === 'string' ? obj.emaTimeframe.trim() : '1d';
+      if (!key || !isValidServerAlertSymbol(symbol)) continue;
+      if (!Number.isFinite(emaPeriod) || emaPeriod < 2 || emaPeriod > 500) continue;
+      if (!isCronAlertTimeframe(tfRaw)) continue;
+
+      const condition = isCronEmaCondition(obj.condition) ? obj.condition : undefined;
+      const emaTriggerOn: CronAlertTriggerOn =
+        obj.emaTriggerOn === 'live_price' ? 'live_price' : 'candle_close';
+      const withinRaw = Number(obj.withinPct);
+      const withinPct =
+        Number.isFinite(withinRaw) && withinRaw >= 0.05 && withinRaw <= 25
+          ? Number(withinRaw.toFixed(2))
+          : undefined;
+      const createdAtRaw = Number(obj.createdAt);
+      const createdAt =
+        Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.trunc(createdAtRaw) : undefined;
+      const liveRaw = Number(obj.livePrice);
+      const livePrice = Number.isFinite(liveRaw) && liveRaw > 0 ? liveRaw : undefined;
+      const prevRaw = Number(obj.previousObservedPrice);
+      const previousObservedPrice = Number.isFinite(prevRaw) && prevRaw > 0 ? prevRaw : undefined;
+      const active = obj.active !== false;
+      const trigAtRaw = obj.triggeredAt;
+      const triggeredAt =
+        typeof trigAtRaw === 'number' && Number.isFinite(trigAtRaw) ? Math.trunc(trigAtRaw) : null;
+
+      parsedItems.push({
+        key,
+        symbol,
+        emaPeriod,
+        emaTimeframe: tfRaw,
+        condition,
+        emaTriggerOn,
+        withinPct,
+        createdAt,
+        livePrice,
+        previousObservedPrice,
+        active,
+        triggeredAt,
+      });
+
+      const pairKey = `${symbol}::${tfRaw}`;
+      if (!uniqueFetchPairs.has(pairKey)) {
+        uniqueFetchPairs.set(pairKey, { symbol, timeframe: tfRaw });
+      }
+    }
+
+    const barsByPair = new Map<string, OhlcBarRecord[]>();
+    const pairs = Array.from(uniqueFetchPairs.entries());
+    const BATCH = 6;
+    for (let i = 0; i < pairs.length; i += BATCH) {
+      const slice = pairs.slice(i, i + BATCH);
+      await Promise.allSettled(
+        slice.map(async ([pairKey, { symbol, timeframe }]) => {
+          const bars = await fetchAlertTimeframeBars(symbol, timeframe);
+          barsByPair.set(pairKey, bars);
+        })
+      );
+    }
+
+    const nowMs = Date.now();
+    const snapshots: Record<
+      string,
+      {
+        emaValue: number | null;
+        evaluatedPrice: number | null;
+        distancePct: number | null;
+        triggered: boolean;
+        evaluatedBarTime: number | null;
+      }
+    > = {};
+
+    for (const item of parsedItems) {
+      const bars = barsByPair.get(`${item.symbol}::${item.emaTimeframe}`) ?? [];
+      if (item.condition && isCronEmaCondition(item.condition)) {
+        const evalRes = evaluateEmaAlertOnBars(
+          {
+            active: item.active,
+            triggeredAt: item.triggeredAt,
+            condition: item.condition,
+            emaPeriod: item.emaPeriod,
+            emaTimeframe: item.emaTimeframe,
+            emaTriggerOn: item.emaTriggerOn,
+            withinPct: item.withinPct,
+            createdAt: item.createdAt,
+          },
+          bars,
+          {
+            nowMs,
+            livePrice: item.livePrice,
+            previousObservedPrice: item.previousObservedPrice,
+          }
+        );
+        snapshots[item.key] = evalRes;
+      } else {
+        const emaVal = getLatestEmaValue(bars, item.emaPeriod, item.livePrice);
+        const latestPrice =
+          item.livePrice ?? (bars.length > 0 ? bars[bars.length - 1].close : null);
+        const distancePct =
+          emaVal !== null && emaVal > 0 && latestPrice !== null
+            ? ((latestPrice - emaVal) / emaVal) * 100
+            : null;
+        snapshots[item.key] = {
+          emaValue: emaVal,
+          evaluatedPrice: latestPrice,
+          distancePct,
+          triggered: false,
+          evaluatedBarTime: bars.length > 0 ? bars[bars.length - 1].timestamp : null,
+        };
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ snapshots, timestamp: nowMs });
+  });
+
   // Deliver a Telegram notification when a live in-browser alert triggers
   app.post('/api/alerts/notify-telegram', async (req, res) => {
     const authUser = await verifyFirebaseIdToken(req);
@@ -4196,9 +5098,23 @@ async function startServer() {
 
     const alertId = typeof body.alertId === 'string' ? body.alertId.trim() : '';
     const symbol = typeof body.symbol === 'string' ? body.symbol.trim() : '';
+    const alertType: CronAlertType = body.alertType === 'ema' ? 'ema' : 'price';
     const condition = body.condition;
     const targetPrice = Number(body.targetPrice);
     const triggeredPrice = Number(body.triggeredPrice);
+    const emaPeriod =
+      body.emaPeriod !== undefined ? Math.trunc(Number(body.emaPeriod)) : undefined;
+    const emaTimeframe = isCronAlertTimeframe(body.emaTimeframe) ? body.emaTimeframe : undefined;
+    const emaTriggerOn: CronAlertTriggerOn | undefined =
+      body.emaTriggerOn === 'live_price'
+        ? 'live_price'
+        : body.emaTriggerOn === 'candle_close'
+          ? 'candle_close'
+          : undefined;
+    const withinPct =
+      typeof body.withinPct === 'number' && Number.isFinite(body.withinPct) && body.withinPct > 0
+        ? body.withinPct
+        : undefined;
     const note =
       typeof body.note === 'string' && body.note.trim()
         ? body.note.trim().slice(0, 200)
@@ -4208,7 +5124,16 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid alert identifier or symbol.' });
       return;
     }
-    if (condition !== 'above' && condition !== 'below' && condition !== 'cross') {
+    if (alertType === 'ema') {
+      if (!isCronEmaCondition(condition)) {
+        res.status(400).json({ error: 'Invalid EMA alert condition.' });
+        return;
+      }
+      if (!emaPeriod || emaPeriod < 2 || emaPeriod > 500 || !emaTimeframe) {
+        res.status(400).json({ error: 'Invalid EMA period or timeframe.' });
+        return;
+      }
+    } else if (!isCronStaticCondition(condition)) {
       res.status(400).json({ error: 'Invalid alert condition.' });
       return;
     }
@@ -4230,7 +5155,10 @@ async function startServer() {
       buildMirrorTriggeredListFromMemory()
     );
 
-    const dedupKey = `${authUser.uid}:${alertId}:${targetPrice}`;
+    const dedupKey =
+      alertType === 'ema'
+        ? `${authUser.uid}:${alertId}:ema:${emaTimeframe}:${emaPeriod}`
+        : `${authUser.uid}:${alertId}:${targetPrice}`;
     if (!claimTelegramDeliverySlot(dedupKey)) {
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true, delivered: false, configured: true });
@@ -4239,9 +5167,14 @@ async function startServer() {
 
     const message = formatTelegramAlertMessage({
       symbol,
+      alertType,
       condition,
       targetPrice,
       triggeredPrice,
+      emaPeriod,
+      emaTimeframe,
+      emaTriggerOn,
+      withinPct,
       note,
     });
     const result = await sendTelegramMessage(message);
@@ -4276,6 +5209,7 @@ async function startServer() {
 
   // Lightweight, zero-cost background alert checker (GET or POST /api/cron/check-alerts)
   // Secured via x-cron-secret header or ?secret= query param compared against CRON_SECRET.
+  // Supports both static price alerts AND dynamic timeframe-aware EMA alerts across all 4 market feeds.
   // Checks in-memory cache first; if empty after a container cold restart, falls back to
   // fetching the minimal active-alerts mirror via Firestore REST (GET) and updates it (PATCH).
   const handleCronCheckAlerts = async (req: express.Request, res: express.Response) => {
@@ -4332,8 +5266,17 @@ async function startServer() {
               ownerId: MIRROR_OWNER_BUCKET,
               symbol: item.symbol,
               source: item.source,
+              alertType: item.alertType,
               condition: item.condition,
               targetPrice: item.targetPrice,
+              ...(item.alertType === 'ema'
+                ? {
+                    emaPeriod: item.emaPeriod,
+                    emaTimeframe: item.emaTimeframe,
+                    emaTriggerOn: item.emaTriggerOn,
+                    withinPct: item.withinPct,
+                  }
+                : {}),
               createdAt: item.createdAt,
               active: true,
               triggeredAt: null,
@@ -4358,21 +5301,94 @@ async function startServer() {
       return;
     }
 
-    const uniqueSymbols = Array.from(new Set(activeAlertsToCheck.map((a) => a.symbol)));
-    const latestPrices = await fetchLatestAlertPrices(uniqueSymbols);
+    // Fetch live spot prices once per unique symbol (for static price alerts + live_price EMA alerts)
+    const priceNeededSymbols = Array.from(
+      new Set(
+        activeAlertsToCheck
+          .filter((a) => a.alertType !== 'ema' || a.emaTriggerOn === 'live_price')
+          .map((a) => a.symbol)
+      )
+    );
+    const latestPrices = await fetchLatestAlertPrices(priceNeededSymbols);
+
+    // Fetch historical candles once per unique (symbol, timeframe) for active dynamic EMA alerts
+    const emaCandlePairs = new Map<string, { symbol: string; timeframe: CronAlertTimeframe }>();
+    for (const alert of activeAlertsToCheck) {
+      if (alert.alertType === 'ema') {
+        const tf = alert.emaTimeframe ?? '1d';
+        const key = `${alert.symbol}::${tf}`;
+        if (!emaCandlePairs.has(key)) {
+          emaCandlePairs.set(key, { symbol: alert.symbol, timeframe: tf });
+        }
+      }
+    }
+
+    const barsByPair = new Map<string, OhlcBarRecord[]>();
+    if (emaCandlePairs.size > 0) {
+      const entries = Array.from(emaCandlePairs.entries());
+      const BATCH = 6;
+      for (let i = 0; i < entries.length; i += BATCH) {
+        const slice = entries.slice(i, i + BATCH);
+        await Promise.allSettled(
+          slice.map(async ([pairKey, { symbol, timeframe }]) => {
+            const bars = await fetchAlertTimeframeBars(symbol, timeframe);
+            barsByPair.set(pairKey, bars);
+          })
+        );
+      }
+    }
 
     let triggeredCount = 0;
 
     for (const alert of activeAlertsToCheck) {
-      const currentPrice = latestPrices.get(alert.symbol);
-      if (currentPrice === undefined || !Number.isFinite(currentPrice) || currentPrice <= 0) {
-        continue;
+      let triggered = false;
+      let triggeredPrice: number | null = null;
+      let resolvedTargetPrice = alert.targetPrice;
+
+      if (alert.alertType === 'ema') {
+        if (!isCronEmaCondition(alert.condition) || !alert.emaPeriod) continue;
+        const tf = alert.emaTimeframe ?? '1d';
+        const bars = barsByPair.get(`${alert.symbol}::${tf}`) ?? [];
+        const livePrice = latestPrices.get(alert.symbol) ?? null;
+        const prevPrice = serverLastObservedPriceBySymbol.get(alert.symbol) ?? null;
+
+        const evalRes = evaluateEmaAlertOnBars(
+          {
+            active: alert.active,
+            triggeredAt: alert.triggeredAt,
+            condition: alert.condition,
+            emaPeriod: alert.emaPeriod,
+            emaTimeframe: tf,
+            emaTriggerOn: alert.emaTriggerOn ?? 'candle_close',
+            withinPct: alert.withinPct,
+            createdAt: alert.createdAt,
+          },
+          bars,
+          {
+            nowMs: timestamp,
+            livePrice,
+            previousObservedPrice: prevPrice,
+          }
+        );
+
+        if (evalRes.triggered && evalRes.emaValue !== null && evalRes.evaluatedPrice !== null) {
+          triggered = true;
+          triggeredPrice = evalRes.evaluatedPrice;
+          resolvedTargetPrice = evalRes.emaValue;
+        }
+      } else {
+        const currentPrice = latestPrices.get(alert.symbol);
+        if (currentPrice === undefined || !Number.isFinite(currentPrice) || currentPrice <= 0) {
+          continue;
+        }
+        const prevPrice = serverLastObservedPriceBySymbol.get(alert.symbol) ?? null;
+        if (evaluateServerAlertTrigger(alert, prevPrice, currentPrice)) {
+          triggered = true;
+          triggeredPrice = currentPrice;
+        }
       }
 
-      const prevPrice = serverLastObservedPriceBySymbol.get(alert.symbol) ?? null;
-      if (!evaluateServerAlertTrigger(alert, prevPrice, currentPrice)) {
-        continue;
-      }
+      if (!triggered || triggeredPrice === null) continue;
 
       triggeredCount += 1;
 
@@ -4383,7 +5399,10 @@ async function startServer() {
       const triggeredRecord: ServerTriggeredRecord = {
         id: alert.id,
         triggeredAt: timestamp,
-        triggeredPrice: currentPrice,
+        triggeredPrice,
+        ...(alert.alertType === 'ema' && resolvedTargetPrice > 0
+          ? { triggeredEmaValue: resolvedTargetPrice }
+          : {}),
       };
       serverTriggeredMirrorById.set(alert.id, triggeredRecord);
 
@@ -4397,16 +5416,29 @@ async function startServer() {
       }
 
       if (alert.fromFirestoreRest && alert.idToken) {
-        await markFirestoreAlertTriggeredViaRest(alert.ownerId, alert.id, alert.idToken);
+        await markFirestoreAlertTriggeredViaRest(
+          alert.ownerId,
+          alert.id,
+          alert.idToken,
+          alert.alertType === 'ema' ? resolvedTargetPrice : undefined
+        );
       }
 
-      const dedupKey = `${alert.id}:${alert.targetPrice}`;
+      const dedupKey =
+        alert.alertType === 'ema'
+          ? `${alert.id}:ema:${alert.emaTimeframe ?? '1d'}:${alert.emaPeriod ?? 0}`
+          : `${alert.id}:${alert.targetPrice}`;
       if (claimTelegramDeliverySlot(dedupKey)) {
         const message = formatTelegramAlertMessage({
           symbol: alert.symbol,
+          alertType: alert.alertType,
           condition: alert.condition,
-          targetPrice: alert.targetPrice,
-          triggeredPrice: currentPrice,
+          targetPrice: resolvedTargetPrice,
+          triggeredPrice,
+          emaPeriod: alert.emaPeriod,
+          emaTimeframe: alert.emaTimeframe,
+          emaTriggerOn: alert.emaTriggerOn,
+          withinPct: alert.withinPct,
           note: alert.note,
         });
         await sendTelegramMessage(message);
@@ -4436,6 +5468,419 @@ async function startServer() {
 
   app.get('/api/cron/check-alerts', handleCronCheckAlerts);
   app.post('/api/cron/check-alerts', handleCronCheckAlerts);
+
+  // Sync Scheduled Market Brief settings, watchlist, and minimal portfolio to server memory + cold-start Firestore mirror
+  app.post('/api/brief/sync', async (req, res) => {
+    const firebaseUser = await verifyFirebaseIdToken(req);
+    if (!firebaseUser) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const snapshot: ServerBriefSnapshot = {
+      settings: sanitizeMarketBriefSettings(body.settings),
+      watchlist: sanitizeBriefWatchlistServer(body.watchlist),
+      portfolio: sanitizeBriefPortfolioServer(body.portfolio),
+      updatedAt: Date.now(),
+    };
+
+    serverBriefSnapshotByUid.set(firebaseUser.uid, snapshot);
+    serverBriefMirrorCache = snapshot;
+
+    // Best-effort PATCH to Starter-Tier Firestore cold-start mirror
+    const mirrorSynced = await patchBriefMirrorInFirestore(snapshot);
+
+    res.json({
+      ok: true,
+      mirrorSynced,
+      cadence: snapshot.settings.cadence,
+      watchlistCount: snapshot.watchlist.length,
+      portfolioCount: snapshot.portfolio.length,
+    });
+  });
+
+  // Modular Scheduled Market Brief endpoint (GET/POST /api/cron/market-brief)
+  // Protected by CRON_SECRET (x-cron-secret, Authorization: Bearer, or ?secret=).
+  // Also allows authenticated signed-in users to trigger an immediate preview via POST ?force=true.
+  const handleCronMarketBrief = async (req: express.Request, res: express.Response) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const force =
+      req.query.force === 'true' ||
+      req.query.force === '1' ||
+      body.force === true;
+
+    const cronAuthorized = isValidCronSecret(req);
+    let firebaseUser: VerifiedFirebaseUser | null = null;
+
+    if (!cronAuthorized) {
+      if (req.method === 'POST' && force) {
+        firebaseUser = await verifyFirebaseIdToken(req);
+      }
+      if (!firebaseUser) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+    }
+
+    const timestamp = Date.now();
+    const nowDate = new Date(timestamp);
+
+    // 1. Resolve Brief snapshot (request override for authenticated preview -> memory -> Firestore cold-start mirror)
+    let snapshot: ServerBriefSnapshot | null = null;
+    if (!cronAuthorized && firebaseUser && (body.settings || body.watchlist || body.portfolio)) {
+      const existing = serverBriefSnapshotByUid.get(firebaseUser.uid) ?? serverBriefMirrorCache;
+      snapshot = {
+        settings: body.settings
+          ? sanitizeMarketBriefSettings(body.settings)
+          : (existing?.settings ?? { ...DEFAULT_MARKET_BRIEF_SETTINGS }),
+        watchlist: Array.isArray(body.watchlist)
+          ? sanitizeBriefWatchlistServer(body.watchlist)
+          : (existing?.watchlist ?? []),
+        portfolio: Array.isArray(body.portfolio)
+          ? sanitizeBriefPortfolioServer(body.portfolio)
+          : (existing?.portfolio ?? []),
+        updatedAt: timestamp,
+      };
+      serverBriefSnapshotByUid.set(firebaseUser.uid, snapshot);
+      serverBriefMirrorCache = snapshot;
+      void patchBriefMirrorInFirestore(snapshot);
+    } else {
+      snapshot = serverBriefMirrorCache;
+      if (!snapshot && serverBriefSnapshotByUid.size > 0) {
+        for (const candidate of serverBriefSnapshotByUid.values()) {
+          if (!snapshot || candidate.updatedAt > snapshot.updatedAt) {
+            snapshot = candidate;
+          }
+        }
+      }
+      if (!snapshot) {
+        const mirrored = await fetchBriefMirrorFromFirestore();
+        if (mirrored) {
+          snapshot = mirrored;
+          serverBriefMirrorCache = mirrored;
+        }
+      }
+    }
+
+    const settings = snapshot?.settings ?? { ...DEFAULT_MARKET_BRIEF_SETTINGS };
+    const schedule = shouldRunMarketBrief(settings, { force, now: nowDate });
+    if (!schedule.shouldRun) {
+      res.json({
+        ok: true,
+        skipped: true,
+        reason: schedule.reason,
+        cadence: settings.cadence,
+        dayOfWeek: settings.dayOfWeek,
+        brusselsDay: schedule.brusselsDay,
+        timestamp,
+      });
+      return;
+    }
+
+    const effectiveCadence: 'daily' | 'weekly' =
+      settings.cadence === 'daily' ? 'daily' : 'weekly';
+    const periodLabel: '24h' | '7d' = effectiveCadence === 'daily' ? '24h' : '7d';
+    const watchlist = snapshot?.watchlist ?? [];
+    const portfolio = snapshot?.portfolio ?? [];
+
+    // 2. Collect active alerts if Approaching Alerts section is enabled
+    let activeAlerts: BriefAlertInput[] = [];
+    if (settings.includeApproachingAlerts) {
+      if (!cronAuthorized && firebaseUser && Array.isArray(body.alerts)) {
+        for (const raw of body.alerts.slice(0, MAX_ALERTS_PER_USER)) {
+          if (!raw || typeof raw !== 'object') continue;
+          const a = raw as Record<string, unknown>;
+          const id = typeof a.id === 'string' ? a.id.trim() : '';
+          const symbol = typeof a.symbol === 'string' ? a.symbol.trim() : '';
+          const condition = typeof a.condition === 'string' ? a.condition.trim() : '';
+          const active = a.active === true;
+          const triggeredAt = typeof a.triggeredAt === 'number' ? a.triggeredAt : null;
+          if (!id || !isValidServerAlertSymbol(symbol) || !active || triggeredAt !== null) continue;
+          const isEma = a.alertType === 'ema' || isCronEmaCondition(condition);
+          if (isEma) {
+            if (!isCronEmaCondition(condition)) continue;
+            const emaPeriod = Math.trunc(Number(a.emaPeriod));
+            if (!Number.isFinite(emaPeriod) || emaPeriod < 2 || emaPeriod > 500) continue;
+            const emaTimeframe: CronAlertTimeframe = isCronAlertTimeframe(a.emaTimeframe)
+              ? a.emaTimeframe
+              : '1d';
+            activeAlerts.push({
+              id,
+              symbol,
+              alertType: 'ema',
+              condition,
+              targetPrice: Number(a.targetPrice) || 0,
+              emaPeriod,
+              emaTimeframe,
+              emaTriggerOn: a.emaTriggerOn === 'live_price' ? 'live_price' : 'candle_close',
+              withinPct: typeof a.withinPct === 'number' ? a.withinPct : undefined,
+              active: true,
+              triggeredAt: null,
+            });
+          } else if (isCronStaticCondition(condition)) {
+            const targetPrice = Number(a.targetPrice);
+            if (!Number.isFinite(targetPrice) || targetPrice <= 0) continue;
+            activeAlerts.push({
+              id,
+              symbol,
+              alertType: 'price',
+              condition,
+              targetPrice,
+              active: true,
+              triggeredAt: null,
+            });
+          }
+        }
+      } else {
+        const seenAlertIds = new Set<string>();
+        for (const userMap of serverActiveAlertsByUid.values()) {
+          for (const a of userMap.values()) {
+            if (!a.active || a.triggeredAt !== null || seenAlertIds.has(a.id)) continue;
+            seenAlertIds.add(a.id);
+            activeAlerts.push({
+              id: a.id,
+              symbol: a.symbol,
+              alertType: a.alertType,
+              condition: a.condition,
+              targetPrice: a.targetPrice,
+              emaPeriod: a.emaPeriod,
+              emaTimeframe: a.emaTimeframe,
+              emaTriggerOn: a.emaTriggerOn,
+              withinPct: a.withinPct,
+              active: true,
+              triggeredAt: null,
+            });
+          }
+        }
+        if (activeAlerts.length === 0) {
+          const alertMirror = await fetchAlertMirrorFromFirestore();
+          if (alertMirror && alertMirror.alerts.length > 0) {
+            activeAlerts = alertMirror.alerts.map((a) => ({
+              id: a.id,
+              symbol: a.symbol,
+              alertType: a.alertType,
+              condition: a.condition,
+              targetPrice: a.targetPrice,
+              emaPeriod: a.emaPeriod,
+              emaTimeframe: a.emaTimeframe,
+              emaTriggerOn: a.emaTriggerOn,
+              withinPct: a.withinPct,
+              active: true,
+              triggeredAt: null,
+            }));
+          }
+        }
+      }
+    }
+
+    // 3. Gather all unique symbols needed for enabled sections and fetch live quotes across all 4 feeds
+    const symbolsSet = new Set<string>();
+    if (settings.includePortfolioPnl) {
+      for (const h of portfolio) symbolsSet.add(h.symbol);
+    }
+    if (settings.includeWatchlistMovers || settings.includeAiRecap) {
+      for (const sym of watchlist) symbolsSet.add(sym);
+    }
+    if (settings.includeApproachingAlerts) {
+      for (const a of activeAlerts) symbolsSet.add(a.symbol);
+    }
+
+    const quoteMap = await fetchMarketBriefQuotes(Array.from(symbolsSet));
+    const livePriceMap = new Map<string, number>();
+    for (const [sym, q] of quoteMap.entries()) {
+      if (Number.isFinite(q.price) && q.price > 0) {
+        livePriceMap.set(sym, q.price);
+      }
+    }
+
+    // 4. Portfolio P&L section (only when enabled)
+    let portfolioSummary = null;
+    if (settings.includePortfolioPnl) {
+      const fxRates = new Map<string, number>([
+        ['USD', 1],
+        ['USDT', 1],
+        ['USDC', 1],
+      ]);
+      const uniqueCurrencies = Array.from(
+        new Set(portfolio.map((h) => (h.currency || 'USD').trim().toUpperCase()))
+      ).filter((c) => !fxRates.has(c));
+
+      if (uniqueCurrencies.length > 0) {
+        await Promise.allSettled(
+          uniqueCurrencies.map(async (cur) => {
+            const { rate } = await getLiveFxRateToUsd(cur);
+            fxRates.set(cur, rate);
+          })
+        );
+      }
+      portfolioSummary = computePortfolioBriefSummary(portfolio, livePriceMap, fxRates);
+    }
+
+    // 5. Watchlist Movers section (24h for Daily, 7d/1W for Weekly)
+    const watchlistQuotesSnapshot: BriefWatchlistQuote[] = [];
+    if (settings.includeWatchlistMovers || settings.includeAiRecap) {
+      if (periodLabel === '7d') {
+        const quotedSymbols = watchlist.filter((sym) => quoteMap.has(sym));
+        for (let i = 0; i < quotedSymbols.length; i += 6) {
+          const batch = quotedSymbols.slice(i, i + 6);
+          await Promise.allSettled(
+            batch.map(async (sym) => {
+              const q = quoteMap.get(sym);
+              if (!q || !Number.isFinite(q.price) || q.price <= 0) return;
+              let periodPct: number | null = null;
+              try {
+                const dailyBars = await fetchAlertTimeframeBars(sym, '1d');
+                periodPct = computePeriodChangePctFromDailyBars(dailyBars, q.price, 7);
+              } catch {
+                periodPct = null;
+              }
+              const resolvedPct = periodPct ?? q.changePct24h;
+              if (resolvedPct !== null && Number.isFinite(resolvedPct)) {
+                watchlistQuotesSnapshot.push({
+                  symbol: sym,
+                  label: formatTelegramSymbolLabel(sym),
+                  price: q.price,
+                  changePct: resolvedPct,
+                });
+              }
+            })
+          );
+        }
+      } else {
+        for (const sym of watchlist) {
+          const q = quoteMap.get(sym);
+          if (!q || !Number.isFinite(q.price) || q.price <= 0) continue;
+          if (q.changePct24h !== null && Number.isFinite(q.changePct24h)) {
+            watchlistQuotesSnapshot.push({
+              symbol: sym,
+              label: formatTelegramSymbolLabel(sym),
+              price: q.price,
+              changePct: q.changePct24h,
+            });
+          }
+        }
+      }
+    }
+
+    const watchlistMovers = settings.includeWatchlistMovers
+      ? computeWatchlistMovers(watchlistQuotesSnapshot, periodLabel, 3)
+      : null;
+
+    // 6. Approaching Alerts section (static price + dynamic EMA)
+    let approachingAlerts = null;
+    if (settings.includeApproachingAlerts) {
+      const emaValuesByAlertId = new Map<string, number>();
+      const emaAlerts = activeAlerts.filter(
+        (a) => a.alertType === 'ema' && typeof a.emaPeriod === 'number' && a.emaTimeframe
+      );
+
+      if (emaAlerts.length > 0) {
+        const pairMap = new Map<string, { symbol: string; timeframe: CronAlertTimeframe }>();
+        for (const a of emaAlerts) {
+          const tf = a.emaTimeframe ?? '1d';
+          const key = `${a.symbol}::${tf}`;
+          if (!pairMap.has(key)) {
+            pairMap.set(key, { symbol: a.symbol, timeframe: tf });
+          }
+        }
+
+        const barsByPair = new Map<string, OhlcBarRecord[]>();
+        const pairEntries = Array.from(pairMap.entries());
+        for (let i = 0; i < pairEntries.length; i += 6) {
+          const chunk = pairEntries.slice(i, i + 6);
+          await Promise.allSettled(
+            chunk.map(async ([pairKey, { symbol, timeframe }]) => {
+              const bars = await fetchAlertTimeframeBars(symbol, timeframe);
+              barsByPair.set(pairKey, bars);
+            })
+          );
+        }
+
+        for (const a of emaAlerts) {
+          const tf = a.emaTimeframe ?? '1d';
+          const bars = barsByPair.get(`${a.symbol}::${tf}`) ?? [];
+          const livePrice = livePriceMap.get(a.symbol) ?? null;
+          const emaVal = getLatestEmaValue(bars, a.emaPeriod!, livePrice);
+          if (emaVal !== null && Number.isFinite(emaVal) && emaVal > 0) {
+            emaValuesByAlertId.set(a.id, emaVal);
+          }
+        }
+      }
+
+      approachingAlerts = computeApproachingAlerts(
+        activeAlerts,
+        livePriceMap,
+        emaValuesByAlertId,
+        settings.approachingThresholdPct
+      );
+    }
+
+    const briefPayload: MarketBriefPayload = {
+      cadence: effectiveCadence,
+      dateLabel: formatBrusselsDateLabel(nowDate),
+      periodLabel,
+      portfolio: portfolioSummary,
+      watchlistMovers,
+      watchlistQuotesSnapshot,
+      approachingAlerts,
+      approachingThresholdPct: settings.approachingThresholdPct,
+      aiRecapBullets: null,
+      aiModelUsed: null,
+    };
+
+    // 7. Optional AI Market Recap via Gemini REST API (graceful fallback, never blocks Telegram)
+    let aiModel: string | null = null;
+    let aiError: string | undefined;
+    if (settings.includeAiRecap) {
+      const geminiApiKey =
+        process.env.VINNIEVIEW_GEMINI_API_KEY?.trim() ||
+        process.env.GEMINI_API_KEY?.trim() ||
+        '';
+      if (geminiApiKey) {
+        const recapRes = await generateGeminiMarketRecap(briefPayload, {
+          apiKey: geminiApiKey,
+        });
+        if (recapRes.bullets && recapRes.bullets.length > 0) {
+          briefPayload.aiRecapBullets = recapRes.bullets;
+          briefPayload.aiModelUsed = recapRes.model;
+          aiModel = recapRes.model;
+        } else if (recapRes.error) {
+          aiError = recapRes.error;
+          console.warn('[brief] AI recap skipped after error:', recapRes.error);
+        }
+      } else {
+        aiError = 'missing-gemini-api-key';
+      }
+    }
+
+    // 8. Format and send via Telegram
+    const messageHtml = formatTelegramMarketBriefHtml(briefPayload);
+    const telegramResult = await sendTelegramMessage(messageHtml);
+
+    res.status(telegramResult.ok ? 200 : telegramResult.configured ? 502 : 400).json({
+      ok: telegramResult.ok,
+      skipped: false,
+      delivered: telegramResult.ok,
+      configured: telegramResult.configured,
+      ...(telegramResult.error ? { error: telegramResult.error } : {}),
+      cadence: effectiveCadence,
+      period: periodLabel,
+      brusselsDay: schedule.brusselsDay,
+      sections: {
+        portfolioPnl: Boolean(portfolioSummary),
+        watchlistMovers: Boolean(watchlistMovers),
+        approachingAlerts: approachingAlerts !== null ? approachingAlerts.length : null,
+        aiRecap: Boolean(briefPayload.aiRecapBullets && briefPayload.aiRecapBullets.length > 0),
+      },
+      ...(aiModel ? { aiModel } : {}),
+      ...(aiError ? { aiError } : {}),
+      timestamp,
+    });
+  };
+
+  app.get('/api/cron/market-brief', handleCronMarketBrief);
+  app.post('/api/cron/market-brief', handleCronMarketBrief);
 
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(__dirname, 'dist');

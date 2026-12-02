@@ -139,4 +139,43 @@ describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', (
       'Triggered × 100.25'
     );
   });
+
+  it('formats dynamic EMA chart alert badges with timeframe, period, mode, and timeframe mismatch', () => {
+    assert.equal(
+      formatChartAlertBadgeText(
+        {
+          alertType: 'ema',
+          condition: 'crosses_above',
+          active: true,
+          triggered: false,
+          emaPeriod: 200,
+          emaTimeframe: '1d',
+          emaTriggerOn: 'candle_close',
+          chartInterval: '1d',
+        },
+        94120.5,
+        2
+      ),
+      '1D EMA 200 ≥ 94,120.50 (Close)'
+    );
+
+    assert.equal(
+      formatChartAlertBadgeText(
+        {
+          alertType: 'ema',
+          condition: 'within_pct',
+          withinPct: 1.5,
+          active: true,
+          triggered: false,
+          emaPeriod: 50,
+          emaTimeframe: '1w',
+          emaTriggerOn: 'live_price',
+          chartInterval: '4h',
+        },
+        88400,
+        2
+      ),
+      '1W EMA 50 ±1.5% 88,400.00 (Live) · Chart 4h'
+    );
+  });
 });

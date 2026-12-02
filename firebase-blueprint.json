@@ -48,6 +48,10 @@
           "type": "object",
           "description": "Optional browser Web Push subscription metadata ({ endpoint, p256dh?, auth?, updatedAt }) or null when disabled."
         },
+        "marketBrief": {
+          "type": "object",
+          "description": "Optional Scheduled Market Brief preferences ({ cadence: 'off' | 'daily' | 'weekly', dayOfWeek, includePortfolioPnl, includeWatchlistMovers, includeApproachingAlerts, approachingThresholdPct: 2 | 3 | 5, includeAiRecap })."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -148,7 +152,7 @@
     },
     "PriceAlert": {
       "title": "PriceAlert",
-      "description": "Per-user multi-device price alert targeting a Binance, OKX, GeckoTerminal DEX, or Yahoo Finance symbol with condition (above, below, cross), target price, optional note, and active/triggered state.",
+      "description": "Per-user multi-device static price or dynamic timeframe-aware EMA alert targeting a Binance, OKX, GeckoTerminal DEX, or Yahoo Finance symbol with condition, target price / EMA config, optional note, and active/triggered state.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -170,14 +174,41 @@
           "description": "Market feed source for the alert symbol.",
           "enum": ["binance", "okx", "dex", "yahoo"]
         },
+        "alertType": {
+          "type": "string",
+          "description": "Alert mode: fixed static price ('price') or dynamic timeframe-aware EMA ('ema').",
+          "enum": ["price", "ema"]
+        },
         "condition": {
           "type": "string",
-          "description": "Trigger condition when live price compares to targetPrice.",
-          "enum": ["above", "below", "cross"]
+          "description": "Trigger condition for static price (above, below, cross) or dynamic EMA (crosses_above, crosses_below, within_pct).",
+          "enum": ["above", "below", "cross", "crosses_above", "crosses_below", "within_pct"]
         },
         "targetPrice": {
           "type": "number",
-          "description": "Positive target trigger price."
+          "description": "Positive target trigger price for static alerts, or latest computed EMA level (>= 0) for dynamic EMA alerts."
+        },
+        "emaPeriod": {
+          "type": "number",
+          "description": "Optional integer EMA length (2 to 500) for dynamic EMA alerts."
+        },
+        "emaTimeframe": {
+          "type": "string",
+          "description": "Candle timeframe on which the EMA is computed (default 1d or 1w).",
+          "enum": ["1m", "5m", "15m", "1h", "4h", "1d", "1w", "1M"]
+        },
+        "emaTriggerOn": {
+          "type": "string",
+          "description": "Whether EMA alerts evaluate on completed candle close or live streaming price.",
+          "enum": ["candle_close", "live_price"]
+        },
+        "withinPct": {
+          "type": "number",
+          "description": "Optional percentage proximity threshold (0.05 to 25) when condition is within_pct."
+        },
+        "lastEmaValue": {
+          "type": "number",
+          "description": "Optional last computed EMA level for UI reference."
         },
         "note": {
           "type": "string",
@@ -216,16 +247,16 @@
     },
     "ActiveAlertsMirror": {
       "title": "ActiveAlertsMirror",
-      "description": "Minimal, non-sensitive active-alerts mirror document keyed by a server-only 256-bit SHA-256 capability ID derived from CRON_SECRET for Starter-Tier cold-start cron fallback. Stores only active untriggered alert thresholds (id, symbol, source, condition, targetPrice, createdAt), recently triggered IDs for client reconciliation, and updatedAt. Contains zero PII or user workspace data.",
+      "description": "Minimal, non-sensitive active-alerts mirror document keyed by a server-only 256-bit SHA-256 capability ID derived from CRON_SECRET for Starter-Tier cold-start cron fallback. Stores only active untriggered alert thresholds (id, symbol, source, alertType, condition, targetPrice, emaPeriod, emaTimeframe, emaTriggerOn, withinPct, createdAt), recently triggered IDs for client reconciliation, and updatedAt. Contains zero PII or user workspace data.",
       "type": "object",
       "properties": {
         "alerts": {
           "type": "array",
-          "description": "Up to 100 minimal active untriggered alert objects ({ id, symbol, source, condition, targetPrice, createdAt })."
+          "description": "Up to 100 minimal active untriggered alert objects ({ id, symbol, source, alertType?, condition, targetPrice, emaPeriod?, emaTimeframe?, emaTriggerOn?, withinPct?, createdAt })."
         },
         "triggered": {
           "type": "array",
-          "description": "Up to 100 recently cron-triggered alert records ({ id, triggeredAt, triggeredPrice }) pending client reconciliation."
+          "description": "Up to 100 recently cron-triggered alert records ({ id, triggeredAt, triggeredPrice, triggeredEmaValue? }) pending client reconciliation."
         },
         "updatedAt": {
           "type": "number",
@@ -234,6 +265,35 @@
       },
       "required": [
         "alerts",
+        "updatedAt"
+      ]
+    },
+    "MarketBriefMirror": {
+      "title": "MarketBriefMirror",
+      "description": "Minimal, non-sensitive scheduled market brief mirror document keyed by a server-only 256-bit SHA-256 capability ID derived from CRON_SECRET for Starter-Tier cold-start cron fallback. Stores only brief settings, watchlist symbols, minimal portfolio positions ({ symbol, assetType, quantity, avgBuyPrice, currency }), and updatedAt. Contains zero PII.",
+      "type": "object",
+      "properties": {
+        "settings": {
+          "type": "object",
+          "description": "Scheduled market brief preferences (cadence, dayOfWeek, enabled sections, approachingThresholdPct)."
+        },
+        "watchlist": {
+          "type": "array",
+          "description": "Up to 200 canonical watchlist symbols used to compute movers."
+        },
+        "portfolio": {
+          "type": "array",
+          "description": "Up to 200 minimal holding entries ({ symbol, assetType, quantity, avgBuyPrice, currency }) used to compute portfolio P&L."
+        },
+        "updatedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when the brief mirror document was last updated."
+        }
+      },
+      "required": [
+        "settings",
+        "watchlist",
+        "portfolio",
         "updatedAt"
       ]
     }
@@ -258,6 +318,10 @@
     "/alertMirrors/{mirrorKey}": {
       "schema": { "$ref": "#/entities/ActiveAlertsMirror" },
       "description": "Non-enumerable, server-capability-keyed active-alerts mirror for Starter-Tier cold-start cron checks."
+    },
+    "/briefMirrors/{mirrorKey}": {
+      "schema": { "$ref": "#/entities/MarketBriefMirror" },
+      "description": "Non-enumerable, server-capability-keyed market brief mirror for Starter-Tier cold-start scheduled brief runs."
     }
   }
 }

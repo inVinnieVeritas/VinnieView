@@ -1,5 +1,23 @@
-export type CronAlertCondition = 'above' | 'below' | 'cross';
+export type CronAlertType = 'price' | 'ema';
+export type CronStaticAlertCondition = 'above' | 'below' | 'cross';
+export type CronEmaAlertCondition = 'crosses_above' | 'crosses_below' | 'within_pct';
+export type CronAlertCondition = CronStaticAlertCondition | CronEmaAlertCondition;
+export type CronAlertTriggerOn = 'candle_close' | 'live_price';
+export type CronAlertTimeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1d' | '1w' | '1M';
 export type CronAlertSource = 'binance' | 'okx' | 'dex' | 'yahoo';
+
+export const ALLOWED_EMA_ALERT_TIMEFRAMES: readonly CronAlertTimeframe[] = [
+  '1m',
+  '5m',
+  '15m',
+  '1h',
+  '4h',
+  '1d',
+  '1w',
+  '1M',
+] as const;
+
+export const EMA_ALERT_TIMEFRAME_SET = new Set<string>(ALLOWED_EMA_ALERT_TIMEFRAMES);
 
 export interface EvaluableAlert {
   active: boolean;
@@ -7,6 +25,31 @@ export interface EvaluableAlert {
   triggeredAt?: number | null;
   condition: CronAlertCondition;
   targetPrice: number;
+}
+
+export interface EmaBarPoint {
+  timestamp: number;
+  close: number;
+}
+
+export interface EvaluableEmaAlert {
+  active: boolean;
+  triggered?: boolean;
+  triggeredAt?: number | null;
+  condition: CronEmaAlertCondition;
+  emaPeriod: number;
+  emaTimeframe: CronAlertTimeframe;
+  emaTriggerOn: CronAlertTriggerOn;
+  withinPct?: number;
+  createdAt?: number;
+}
+
+export interface EmaEvaluationResult {
+  triggered: boolean;
+  emaValue: number | null;
+  evaluatedPrice: number | null;
+  evaluatedBarTime: number | null;
+  distancePct: number | null;
 }
 
 const BINANCE_COMPACT_RE = /^[A-Z0-9]{1,16}(USDT|USDC|EUR)$/;
@@ -27,6 +70,52 @@ const DEX_CHAIN_SHORT_LABELS: Record<string, string> = {
   sui: 'SUI',
   ton: 'TON',
 };
+
+export function isCronEmaCondition(value: unknown): value is CronEmaAlertCondition {
+  return value === 'crosses_above' || value === 'crosses_below' || value === 'within_pct';
+}
+
+export function isCronStaticCondition(value: unknown): value is CronStaticAlertCondition {
+  return value === 'above' || value === 'below' || value === 'cross';
+}
+
+export function isCronAlertTimeframe(value: unknown): value is CronAlertTimeframe {
+  return typeof value === 'string' && EMA_ALERT_TIMEFRAME_SET.has(value);
+}
+
+export function getTimeframeDurationMs(timeframe: CronAlertTimeframe): number {
+  switch (timeframe) {
+    case '1m':
+      return 60_000;
+    case '5m':
+      return 5 * 60_000;
+    case '15m':
+      return 15 * 60_000;
+    case '1h':
+      return 60 * 60_000;
+    case '4h':
+      return 4 * 60 * 60_000;
+    case '1d':
+      return 24 * 60 * 60_000;
+    case '1w':
+      return 7 * 24 * 60 * 60_000;
+    case '1M':
+      return 30 * 24 * 60 * 60_000;
+  }
+}
+
+export function formatTimeframeBadge(timeframe: CronAlertTimeframe): string {
+  switch (timeframe) {
+    case '1d':
+      return '1D';
+    case '1w':
+      return '1W';
+    case '1M':
+      return '1M';
+    default:
+      return timeframe;
+  }
+}
 
 export function resolveServerAlertSource(symbol: string): CronAlertSource {
   const trimmed = symbol.trim();
@@ -87,15 +176,268 @@ export function formatTelegramSymbolLabel(symbol: string): string {
   return upper;
 }
 
-export function formatConditionVerb(condition: CronAlertCondition): string {
+export function formatConditionVerb(condition: CronAlertCondition, withinPct?: number): string {
   switch (condition) {
     case 'above':
+    case 'crosses_above':
       return 'crossed above';
     case 'below':
+    case 'crosses_below':
       return 'crossed below';
+    case 'within_pct': {
+      const pct =
+        typeof withinPct === 'number' && Number.isFinite(withinPct) && withinPct > 0
+          ? Number(withinPct.toFixed(2))
+          : 1;
+      return `moved within ${pct}% of`;
+    }
     case 'cross':
       return 'crossed';
   }
+}
+
+/**
+ * Standard Exponential Moving Average (SMA-seeded, k = 2 / (period + 1)),
+ * matching TradingView and klinecharts EMA calculation.
+ */
+export function computeEmaSeries(closes: readonly number[], period: number): Array<number | null> {
+  const n = Math.trunc(period);
+  if (!Number.isFinite(n) || n < 2 || closes.length === 0) {
+    return closes.map(() => null);
+  }
+  const out: Array<number | null> = new Array(closes.length).fill(null);
+  if (closes.length < n) return out;
+
+  let seedSum = 0;
+  for (let i = 0; i < n; i++) {
+    const c = closes[i];
+    if (!Number.isFinite(c) || c <= 0) return out;
+    seedSum += c;
+  }
+
+  let ema = seedSum / n;
+  out[n - 1] = ema;
+  const k = 2 / (n + 1);
+
+  for (let i = n; i < closes.length; i++) {
+    const c = closes[i];
+    if (!Number.isFinite(c) || c <= 0) {
+      out[i] = ema;
+      continue;
+    }
+    ema = c * k + ema * (1 - k);
+    out[i] = ema;
+  }
+
+  return out;
+}
+
+/**
+ * Computes the latest dynamic EMA value from historical bars, optionally
+ * incorporating a live streaming price into the latest candle.
+ */
+export function getLatestEmaValue(
+  bars: readonly EmaBarPoint[],
+  period: number,
+  livePrice?: number | null
+): number | null {
+  const n = Math.trunc(period);
+  if (!Number.isFinite(n) || n < 2 || bars.length < n) return null;
+
+  const closes = bars.map((b) => b.close);
+  if (typeof livePrice === 'number' && Number.isFinite(livePrice) && livePrice > 0 && closes.length > 0) {
+    closes[closes.length - 1] = livePrice;
+  }
+
+  const series = computeEmaSeries(closes, n);
+  const last = series[series.length - 1];
+  return typeof last === 'number' && Number.isFinite(last) && last > 0 ? last : null;
+}
+
+/**
+ * Evaluates a dynamic timeframe-aware EMA alert against historical OHLC bars
+ * (and optional live streaming price / previous observed price).
+ *
+ * - `candle_close`: Evaluates the most recently CLOSED candle of `emaTimeframe`
+ *   (skipping an in-progress forming bar), and requires that candle to have closed
+ *   at or after `alert.createdAt` so freshly created alerts wait for a real close.
+ * - `live_price`: Evaluates the live price against the live EMA value (recomputing
+ *   the current candle's EMA with `livePrice`), detecting real-time crosses or
+ *   `within_pct` proximity.
+ */
+export function evaluateEmaAlertOnBars(
+  alert: EvaluableEmaAlert,
+  bars: readonly EmaBarPoint[],
+  options: {
+    nowMs?: number;
+    livePrice?: number | null;
+    previousObservedPrice?: number | null;
+  } = {}
+): EmaEvaluationResult {
+  const empty: EmaEvaluationResult = {
+    triggered: false,
+    emaValue: null,
+    evaluatedPrice: null,
+    evaluatedBarTime: null,
+    distancePct: null,
+  };
+
+  const period = Math.trunc(alert.emaPeriod);
+  if (!Number.isFinite(period) || period < 2 || period > 500) return empty;
+  if (!Array.isArray(bars) || bars.length < period + 1) return empty;
+
+  const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const intervalMs = getTimeframeDurationMs(alert.emaTimeframe);
+  const livePrice =
+    typeof options.livePrice === 'number' && Number.isFinite(options.livePrice) && options.livePrice > 0
+      ? options.livePrice
+      : null;
+  const previousObservedPrice =
+    typeof options.previousObservedPrice === 'number' &&
+    Number.isFinite(options.previousObservedPrice) &&
+    options.previousObservedPrice > 0
+      ? options.previousObservedPrice
+      : null;
+
+  const closes = bars.map((b) => b.close);
+  if (alert.emaTriggerOn === 'live_price' && livePrice !== null) {
+    closes[closes.length - 1] = livePrice;
+  }
+
+  const emaSeries = computeEmaSeries(closes, period);
+  const latestIdx = bars.length - 1;
+  const latestEma = emaSeries[latestIdx];
+  const latestPrice = closes[latestIdx];
+  const latestDistancePct =
+    latestEma !== null && latestEma > 0 && Number.isFinite(latestPrice)
+      ? ((latestPrice - latestEma) / latestEma) * 100
+      : null;
+
+  const canTrigger =
+    alert.active &&
+    alert.triggered !== true &&
+    (alert.triggeredAt === null || alert.triggeredAt === undefined);
+
+  const withinPct =
+    typeof alert.withinPct === 'number' && Number.isFinite(alert.withinPct) && alert.withinPct > 0
+      ? alert.withinPct
+      : 1;
+
+  if (alert.emaTriggerOn === 'candle_close') {
+    const lastBar = bars[latestIdx];
+    const lastBarStillOpen = nowMs < lastBar.timestamp + intervalMs;
+    const closedIdx = lastBarStillOpen ? latestIdx - 1 : latestIdx;
+    const prevIdx = closedIdx - 1;
+
+    if (prevIdx < 0) {
+      return {
+        triggered: false,
+        emaValue: latestEma,
+        evaluatedPrice: latestPrice,
+        evaluatedBarTime: lastBar.timestamp,
+        distancePct: latestDistancePct,
+      };
+    }
+
+    const closedBar = bars[closedIdx];
+    const prevBar = bars[prevIdx];
+    const closedEma = emaSeries[closedIdx];
+    const prevEma = emaSeries[prevIdx];
+
+    if (closedEma === null || prevEma === null || closedEma <= 0 || prevEma <= 0) {
+      return {
+        triggered: false,
+        emaValue: latestEma,
+        evaluatedPrice: latestPrice,
+        evaluatedBarTime: closedBar.timestamp,
+        distancePct: latestDistancePct,
+      };
+    }
+
+    const closedDistPct = ((closedBar.close - closedEma) / closedEma) * 100;
+    const closedAtMs = closedBar.timestamp + intervalMs;
+    const createdAt = typeof alert.createdAt === 'number' && Number.isFinite(alert.createdAt) ? alert.createdAt : 0;
+
+    // Never fire on a historical candle that already closed before the alert was created
+    if (!canTrigger || closedAtMs < createdAt) {
+      return {
+        triggered: false,
+        emaValue: latestEma ?? closedEma,
+        evaluatedPrice: livePrice ?? closedBar.close,
+        evaluatedBarTime: closedBar.timestamp,
+        distancePct: latestDistancePct ?? closedDistPct,
+      };
+    }
+
+    let matched = false;
+    if (alert.condition === 'crosses_above') {
+      matched = prevBar.close < prevEma && closedBar.close >= closedEma;
+    } else if (alert.condition === 'crosses_below') {
+      matched = prevBar.close > prevEma && closedBar.close <= closedEma;
+    } else if (alert.condition === 'within_pct') {
+      matched = Math.abs(closedDistPct) <= withinPct;
+    }
+
+    return {
+      triggered: matched,
+      emaValue: matched ? closedEma : (latestEma ?? closedEma),
+      evaluatedPrice: matched ? closedBar.close : (livePrice ?? closedBar.close),
+      evaluatedBarTime: closedBar.timestamp,
+      distancePct: matched ? closedDistPct : (latestDistancePct ?? closedDistPct),
+    };
+  }
+
+  // Trigger mode: live_price
+  const prevIdx = latestIdx - 1;
+  const prevEma = prevIdx >= 0 ? emaSeries[prevIdx] : null;
+  const prevBarClose = prevIdx >= 0 ? bars[prevIdx].close : null;
+
+  if (latestEma === null || latestEma <= 0 || !Number.isFinite(latestPrice) || latestPrice <= 0) {
+    return empty;
+  }
+
+  if (!canTrigger) {
+    return {
+      triggered: false,
+      emaValue: latestEma,
+      evaluatedPrice: latestPrice,
+      evaluatedBarTime: bars[latestIdx].timestamp,
+      distancePct: latestDistancePct,
+    };
+  }
+
+  let matched = false;
+  if (alert.condition === 'within_pct') {
+    matched = latestDistancePct !== null && Math.abs(latestDistancePct) <= withinPct;
+  } else if (alert.condition === 'crosses_above') {
+    const crossedFromTick =
+      previousObservedPrice !== null && previousObservedPrice < latestEma && latestPrice >= latestEma;
+    const crossedFromPrevBar =
+      previousObservedPrice === null &&
+      prevBarClose !== null &&
+      prevEma !== null &&
+      prevBarClose < prevEma &&
+      latestPrice >= latestEma;
+    matched = crossedFromTick || crossedFromPrevBar;
+  } else if (alert.condition === 'crosses_below') {
+    const crossedFromTick =
+      previousObservedPrice !== null && previousObservedPrice > latestEma && latestPrice <= latestEma;
+    const crossedFromPrevBar =
+      previousObservedPrice === null &&
+      prevBarClose !== null &&
+      prevEma !== null &&
+      prevBarClose > prevEma &&
+      latestPrice <= latestEma;
+    matched = crossedFromTick || crossedFromPrevBar;
+  }
+
+  return {
+    triggered: matched,
+    emaValue: latestEma,
+    evaluatedPrice: latestPrice,
+    evaluatedBarTime: bars[latestIdx].timestamp,
+    distancePct: latestDistancePct,
+  };
 }
 
 export function evaluateServerAlertTrigger(
@@ -103,7 +445,7 @@ export function evaluateServerAlertTrigger(
   previousPrice: number | null,
   currentPrice: number
 ): boolean {
-  if (!alert.active || alert.triggered === true || alert.triggeredAt !== null && alert.triggeredAt !== undefined) {
+  if (!alert.active || alert.triggered === true || (alert.triggeredAt !== null && alert.triggeredAt !== undefined)) {
     return false;
   }
   if (!Number.isFinite(currentPrice) || currentPrice <= 0) return false;
@@ -115,6 +457,10 @@ export function evaluateServerAlertTrigger(
 
   if (alert.condition === 'below') {
     return currentPrice <= alert.targetPrice;
+  }
+
+  if (alert.condition !== 'cross') {
+    return false;
   }
 
   if (previousPrice === null || !Number.isFinite(previousPrice) || previousPrice <= 0) {
@@ -129,22 +475,37 @@ export function evaluateServerAlertTrigger(
 
 export function formatTelegramAlertMessage(params: {
   symbol: string;
+  alertType?: CronAlertType;
   condition: CronAlertCondition;
   targetPrice: number;
   triggeredPrice: number;
+  emaPeriod?: number;
+  emaTimeframe?: CronAlertTimeframe;
+  emaTriggerOn?: CronAlertTriggerOn;
+  withinPct?: number;
   note?: string;
 }): string {
   const ticker = escapeTelegramHtml(formatTelegramSymbolLabel(params.symbol));
-  const verb = formatConditionVerb(params.condition);
+  const verb = formatConditionVerb(params.condition, params.withinPct);
   const currentFmt = formatTelegramPrice(params.triggeredPrice);
   const targetFmt = formatTelegramPrice(params.targetPrice);
 
-  const lines = [
-    `🔔 <b>VinnieView Price Alert</b>`,
-    `<b>${ticker}</b> ${verb} <b>$${targetFmt}</b>`,
-    `Triggered Price: <code>$${currentFmt}</code>`,
-    `Target Price: <code>$${targetFmt}</code>`,
-  ];
+  const lines: string[] = [];
+
+  if (params.alertType === 'ema' && typeof params.emaPeriod === 'number' && params.emaTimeframe) {
+    const tfBadge = formatTimeframeBadge(params.emaTimeframe);
+    const modeLabel = params.emaTriggerOn === 'live_price' ? 'Live Price' : 'Candle Close';
+    lines.push(`🔔 <b>VinnieView EMA Alert</b>`);
+    lines.push(`<b>${ticker}</b> ${verb} <b>${escapeTelegramHtml(tfBadge)} EMA ${Math.trunc(params.emaPeriod)}</b>`);
+    lines.push(`Triggered Price: <code>$${currentFmt}</code>`);
+    lines.push(`${escapeTelegramHtml(tfBadge)} EMA ${Math.trunc(params.emaPeriod)}: <code>$${targetFmt}</code>`);
+    lines.push(`Trigger Mode: ${modeLabel}`);
+  } else {
+    lines.push(`🔔 <b>VinnieView Price Alert</b>`);
+    lines.push(`<b>${ticker}</b> ${verb} <b>$${targetFmt}</b>`);
+    lines.push(`Triggered Price: <code>$${currentFmt}</code>`);
+    lines.push(`Target Price: <code>$${targetFmt}</code>`);
+  }
 
   const cleanNote = typeof params.note === 'string' ? params.note.trim().slice(0, 200) : '';
   if (cleanNote) {
