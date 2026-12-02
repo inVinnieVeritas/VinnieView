@@ -135,7 +135,7 @@ export function ChartIndicatorLegend({
         fontSize: `${typography.fontSize}px`,
         fontWeight: fontWeightVal,
       }}
-      className="pointer-events-none absolute top-[56px] left-2.5 z-10 flex flex-col items-start gap-0.5 select-none"
+      className="pointer-events-none absolute top-[58px] left-2.5 right-20 z-10 flex flex-col items-start gap-1.5 select-none"
     >
       {rows.map((row) => {
         const isHidden = Boolean(hiddenIndicators[row.key]);
@@ -151,7 +151,7 @@ export function ChartIndicatorLegend({
           <div
             key={row.key}
             data-testid={`indicator-legend-${row.key}`}
-            className={`group pointer-events-auto flex items-center gap-1.5 rounded px-1.5 py-0.5 leading-snug transition-colors hover:bg-[#1e222d]/90 ${
+            className={`group pointer-events-auto flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-1 rounded bg-[#131722]/65 px-1.5 py-0.5 leading-normal transition-colors hover:bg-[#1e222d]/90 ${
               isHidden ? 'text-[#5d606b]' : 'text-[#d1d4dc]'
             }`}
           >
@@ -160,7 +160,7 @@ export function ChartIndicatorLegend({
                 <span className={isHidden ? 'line-through opacity-75' : ''}>{row.label}</span>
                 <span
                   style={{ fontSize: `${badgeFontSize}px` }}
-                  className="flex items-center gap-1.5 tabular-nums"
+                  className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums"
                 >
                   {row.periodBadges.map((badge) => {
                     const dimmed = isHidden || !badge.enabled;

@@ -20,6 +20,15 @@ export interface BollExtendData {
   showFill?: boolean;
   fillColor?: string;
   fillOpacity?: number; // 0..50 percent
+  logScale?: boolean;
+  interval?: string;
+}
+
+export interface BollingerCalcOptions {
+  /** Guard DN against negative/near-zero values that distort logarithmic price scaling */
+  guardLogScale?: boolean;
+  /** Timeframe interval (e.g., '1M') where wide multi-year sigma frequently drives raw DN <= 0 */
+  interval?: string;
 }
 
 export interface RsiExtendData {
@@ -161,14 +170,21 @@ export function calculateWilderRsi(
 
 /**
  * Computes classic Bollinger Bands (SMA basis + population standard deviation bands).
+ * On logarithmic price scale or Monthly (`1M`) timeframe, guards `dn` against negative
+ * or near-zero values (relative to the lookback candles) by omitting unsafe `dn` points
+ * so the Y-axis stays proportional to the candles.
  */
 export function calculateBollingerBands(
   dataList: readonly KLineData[],
   period = 20,
-  stdDev = 2
+  stdDev = 2,
+  options?: BollingerCalcOptions
 ): BollPoint[] {
   const safePeriod = Math.max(2, Math.round(Number.isFinite(period) ? period : 20));
   const safeStdDev = Number.isFinite(stdDev) && stdDev > 0 ? stdDev : 2;
+  const isLogScale = Boolean(options?.guardLogScale);
+  const isMonthly = options?.interval === '1M';
+  const guardLower = isLogScale || isMonthly;
   const result: BollPoint[] = new Array(dataList.length);
 
   let rollingSum = 0;
@@ -186,15 +202,35 @@ export function calculateBollingerBands(
 
     const mid = rollingSum / safePeriod;
     let sumSq = 0;
+    let windowMinLow = Infinity;
     for (let j = i - safePeriod + 1; j <= i; j++) {
-      const diff = dataList[j].close - mid;
+      const bar = dataList[j];
+      const diff = bar.close - mid;
       sumSq += diff * diff;
+      const candidateLow = bar.low > 0 ? bar.low : bar.close;
+      if (candidateLow > 0 && candidateLow < windowMinLow) {
+        windowMinLow = candidateLow;
+      }
     }
     const sigma = Math.sqrt(sumSq / safePeriod);
+    const up = mid + safeStdDev * sigma;
+    const rawDn = mid - safeStdDev * sigma;
+
+    let dn: number | undefined = rawDn;
+    if (guardLower) {
+      // Relative positive floor prevents near-zero DN from pulling log10 Y-axis down by decades
+      const minSafeRatio = isLogScale ? 0.35 : 0.15;
+      const minSafeFloor =
+        Number.isFinite(windowMinLow) && windowMinLow > 0 ? windowMinLow * minSafeRatio : 0;
+      if (!Number.isFinite(rawDn) || rawDn <= 0 || rawDn < minSafeFloor) {
+        dn = undefined;
+      }
+    }
+
     result[i] = {
-      up: mid + safeStdDev * sigma,
+      up,
       mid,
-      dn: mid - safeStdDev * sigma,
+      ...(dn !== undefined ? { dn } : {}),
     };
   }
 
@@ -437,10 +473,26 @@ export function registerCustomIndicators(): void {
         },
       },
     ],
+    shouldUpdate: (prev, current) => {
+      const prevExt = prev.extendData as BollExtendData | undefined;
+      const currExt = current.extendData as BollExtendData | undefined;
+      const calc =
+        JSON.stringify(prev.calcParams) !== JSON.stringify(current.calcParams) ||
+        Boolean(prevExt?.logScale) !== Boolean(currExt?.logScale) ||
+        prevExt?.interval !== currExt?.interval;
+      return { calc, draw: true };
+    },
     calc: (dataList, indicator) => {
       const period = Number(indicator.calcParams[0] ?? 20);
       const stdDev = Number(indicator.calcParams[1] ?? 2);
-      return calculateBollingerBands(dataList, period, stdDev);
+      const ext =
+        indicator.extendData && typeof indicator.extendData === 'object'
+          ? indicator.extendData
+          : undefined;
+      return calculateBollingerBands(dataList, period, stdDev, {
+        guardLogScale: Boolean(ext?.logScale),
+        interval: ext?.interval,
+      });
     },
     draw: ({ ctx, chart, indicator, xAxis, yAxis }) => {
       if (!indicator.visible) return false;

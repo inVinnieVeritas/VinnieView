@@ -222,15 +222,15 @@ export function TopBar({
           )}
         </button>
 
-        <div className="mx-0.5 hidden h-4 w-px bg-[#2a2e39] md:block" aria-hidden="true" />
+        <div className="mx-0.5 hidden h-4 w-px bg-[#2a2e39] lg:block" aria-hidden="true" />
 
-        {/* Portfolio Toggle (Desktop — mobile uses bottom tab bar) */}
+        {/* Portfolio Toggle (Desktop >= 1024px — narrow/mobile uses bottom tab bar) */}
         <button
           type="button"
           data-testid="portfolio-toggle-btn"
           aria-pressed={portfolioOpen}
           onClick={onTogglePortfolio}
-          className={`hidden h-7 items-center gap-1.5 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 md:flex ${
+          className={`hidden h-7 items-center gap-1.5 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 lg:flex ${
             portfolioOpen
               ? 'bg-[#2962ff]/20 text-[#5b8cff]'
               : 'text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white'
@@ -245,7 +245,7 @@ export function TopBar({
           )}
         </button>
 
-        {/* Price Alerts Drawer Toggle (Desktop — mobile uses bottom tab bar) */}
+        {/* Price Alerts Drawer Toggle (Desktop >= 1024px — narrow/mobile uses bottom tab bar) */}
         <button
           type="button"
           data-testid="alerts-toggle-btn"
@@ -253,7 +253,7 @@ export function TopBar({
           aria-label={`Price Alerts (${activeAlertsCount} active)`}
           aria-pressed={alertsOpen}
           onClick={onToggleAlerts}
-          className={`relative hidden h-7 items-center gap-1 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 md:flex ${
+          className={`relative hidden h-7 items-center gap-1 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 lg:flex ${
             alertsOpen
               ? 'bg-[#2962ff]/20 text-[#5b8cff]'
               : 'text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white'
@@ -402,14 +402,14 @@ export function TopBar({
           <Settings className="h-4 w-4" />
         </button>
 
-        {/* Watchlist / Right Panel Toggle (Desktop — mobile uses bottom tab bar) */}
+        {/* Watchlist / Right Panel Toggle (Desktop >= 1024px — narrow/mobile uses bottom tab bar) */}
         <button
           type="button"
           onClick={onToggleWatchlist}
           title={watchlistOpen ? 'Hide Sidebar' : 'Show Sidebar'}
           aria-label={watchlistOpen ? 'Hide Sidebar' : 'Show Sidebar'}
           aria-pressed={watchlistOpen}
-          className={`hidden h-7 w-7 items-center justify-center rounded transition-colors shrink-0 md:flex ${
+          className={`hidden h-7 w-7 items-center justify-center rounded transition-colors shrink-0 lg:flex ${
             watchlistOpen
               ? 'bg-[#2962ff]/20 text-[#5b8cff]'
               : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'

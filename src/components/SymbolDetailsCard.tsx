@@ -1,23 +1,54 @@
-import React, { useState } from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
-import type { MarketPair, StockSearchResult, TickerQuote } from '../types/trading';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ChevronDown, ChevronUp, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import type {
+  MarketPair,
+  StockSearchResult,
+  TickerQuote,
+} from '../types/trading';
 import {
-  formatPercent,
   formatPrice,
   formatSymbolDisplay,
-  formatVolume,
   getCurrencySymbol,
-  getSymbolChainBadge,
-  getSymbolVenueLabel,
+  getSymbolSourceLabel,
+  isDexSymbol,
   isFuturesSymbol,
+  isOkxSymbol,
   isStockSymbol,
 } from '../utils/market';
+import {
+  computePerformanceGrid,
+  computeSeasonalsSeries,
+  computeSupportResistanceLevels,
+  computeTechnicalsSummary,
+  computeVolumeVs30dAvg,
+  formatCompactUsd,
+  formatRelativeAge,
+  loadCachedKeyFacts,
+  saveCachedKeyFacts,
+  type CachedKeyFacts,
+  type DailyCandle,
+} from '../utils/tickerDetails';
 import { AssetIcon } from './AssetIcon';
+import { SeasonalsOverlayChart, TechnicalsGauge } from './TickerDetailsCharts';
 
 export interface ActiveBarsSummary {
   high: number;
   low: number;
   volume: number;
+}
+
+interface TickerKeyStatsResponse {
+  symbol: string;
+  name?: string;
+  exchange?: string;
+  currency?: string;
+  volume24h: number | null;
+  dollarVolume24h: number | null;
+  volumeIsShares: boolean;
+  marketCap: number | null;
+  fdv: number | null;
+  volumeToMarketCap: number | null;
+  updatedAt: number;
 }
 
 interface SymbolDetailsCardProps {
@@ -26,93 +57,395 @@ interface SymbolDetailsCardProps {
   stockInfo?: StockSearchResult;
   quote?: TickerQuote;
   fallbackRange?: ActiveBarsSummary | null;
-  pricePrecision: number;
+  pricePrecision?: number;
+  expanded?: boolean;
+  mobileFullScreen?: boolean;
+  onToggleExpanded?: () => void;
 }
 
-export function SymbolDetailsCard({
+const CLIENT_CACHE_TTL_MS = 10 * 60 * 1000;
+const dailyHistoryClientCache = new Map<string, { bars: DailyCandle[]; fetchedAt: number }>();
+const tickerStatsClientCache = new Map<
+  string,
+  { stats: TickerKeyStatsResponse; fetchedAt: number }
+>();
+
+function formatCompactUnits(value: number | null | undefined): string {
+  if (value === undefined || value === null || !Number.isFinite(value) || value < 0) return '—';
+  if (value >= 1e12) return `${(value / 1e12).toFixed(2)}T`;
+  if (value >= 1e9) return `${(value / 1e9).toFixed(2)}B`;
+  if (value >= 1e6) return `${(value / 1e6).toFixed(2)}M`;
+  if (value >= 1e3) return `${(value / 1e3).toFixed(1)}K`;
+  return value.toFixed(value >= 100 ? 0 : 2);
+}
+
+function getFallbackAssetName(
+  symbol: string,
+  pair?: MarketPair,
+  stockInfo?: StockSearchResult,
+  stats?: TickerKeyStatsResponse | null
+): string {
+  if (stats?.name) return stats.name;
+  if (stockInfo?.name) return stockInfo.name;
+  if (pair?.name) return pair.name;
+  if (isDexSymbol(symbol)) {
+    return `${formatSymbolDisplay(symbol)} Pool`;
+  }
+  if (isOkxSymbol(symbol)) {
+    return `${formatSymbolDisplay(symbol)} Spot`;
+  }
+  if (!isStockSymbol(symbol)) {
+    return `${formatSymbolDisplay(symbol)} Spot`;
+  }
+  return formatSymbolDisplay(symbol);
+}
+
+export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
   symbol,
   pair,
   stockInfo,
   quote,
   fallbackRange,
-  pricePrecision,
-}: SymbolDetailsCardProps) {
-  const [expanded, setExpanded] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
-  );
+  pricePrecision = 2,
+  expanded: controlledExpanded,
+  mobileFullScreen = false,
+  onToggleExpanded,
+}) => {
+  const [internalExpanded, setInternalExpanded] = useState(true);
+  const expanded = controlledExpanded !== undefined ? controlledExpanded : internalExpanded;
+  const handleToggle = useCallback(() => {
+    if (onToggleExpanded) {
+      onToggleExpanded();
+    } else {
+      setInternalExpanded((prev) => !prev);
+    }
+  }, [onToggleExpanded]);
 
-  const isStock = isStockSymbol(symbol);
+  const [dailyBars, setDailyBars] = useState<DailyCandle[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [stats, setStats] = useState<TickerKeyStatsResponse | null>(null);
+  const [statsLoading, setStatsLoading] = useState(false);
+
+  // Strictly opt-in Key Facts state (NEVER auto-fetched!)
+  const [keyFacts, setKeyFacts] = useState<CachedKeyFacts | null>(() => loadCachedKeyFacts(symbol));
+  const [keyFactsLoading, setKeyFactsLoading] = useState(false);
+  const [keyFactsError, setKeyFactsError] = useState<string | null>(null);
+  const [relativeNow, setRelativeNow] = useState(() => Date.now());
+
+  const cacheKey = symbol.trim().toUpperCase();
+
+  // Sync cached Key Facts from localStorage on ticker switch (0 API calls)
+  useEffect(() => {
+    setKeyFacts(loadCachedKeyFacts(symbol));
+    setKeyFactsError(null);
+    setKeyFactsLoading(false);
+    setRelativeNow(Date.now());
+  }, [symbol]);
+
+  // Periodically tick relative timestamp label while a cached Key Facts card is visible
+  useEffect(() => {
+    if (!keyFacts) return;
+    const timer = window.setInterval(() => setRelativeNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [keyFacts]);
+
+  // Fetch daily candles (for 30d avg volume, Performance Grid, 3Y Seasonals, Technicals Gauge)
+  useEffect(() => {
+    if (!symbol) return;
+    const cached = dailyHistoryClientCache.get(cacheKey);
+    const now = Date.now();
+    if (cached && now - cached.fetchedAt < CLIENT_CACHE_TTL_MS) {
+      setDailyBars(cached.bars);
+      setHistoryLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setDailyBars([]);
+    setHistoryLoading(true);
+
+    fetch(`/api/ticker/daily-history?symbol=${encodeURIComponent(symbol)}`)
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((payload: { bars?: DailyCandle[] }) => {
+        if (cancelled) return;
+        const bars = Array.isArray(payload.bars) ? payload.bars : [];
+        dailyHistoryClientCache.set(cacheKey, { bars, fetchedAt: Date.now() });
+        setDailyBars(bars);
+      })
+      .catch(() => {
+        if (!cancelled) setDailyBars([]);
+      })
+      .finally(() => {
+        if (!cancelled) setHistoryLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol, cacheKey]);
+
+  // Fetch Key Stats (10m server + client cache; CoinGecko / DexScreener / Yahoo metadata)
+  useEffect(() => {
+    if (!symbol) return;
+    const cached = tickerStatsClientCache.get(cacheKey);
+    const now = Date.now();
+    if (cached && now - cached.fetchedAt < CLIENT_CACHE_TTL_MS) {
+      setStats(cached.stats);
+      setStatsLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setStats(null);
+    setStatsLoading(true);
+
+    fetch(`/api/ticker/stats?symbol=${encodeURIComponent(symbol)}`)
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((payload: TickerKeyStatsResponse) => {
+        if (cancelled) return;
+        tickerStatsClientCache.set(cacheKey, { stats: payload, fetchedAt: Date.now() });
+        setStats(payload);
+      })
+      .catch(() => {
+        if (!cancelled) setStats(null);
+      })
+      .finally(() => {
+        if (!cancelled) setStatsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol, cacheKey]);
+
+  const assetType: 'crypto' | 'stock' = isStockSymbol(symbol) ? 'stock' : 'crypto';
+  const isFuture = isFuturesSymbol(symbol);
   const displaySymbol = formatSymbolDisplay(symbol);
-  const venueLabel = getSymbolVenueLabel(symbol);
-  const chainBadge = getSymbolChainBadge(symbol);
+  const sourceLabel = stats?.exchange ?? stockInfo?.exchange ?? getSymbolSourceLabel(symbol);
+  const assetName = getFallbackAssetName(symbol, pair, stockInfo, stats);
+  const currencyPrefix = getCurrencySymbol(stats?.currency ?? pair?.currency ?? quote?.currency);
 
-  const livePrice = quote?.price ?? pair?.priceUsd;
-  const changePct = quote?.changePct ?? pair?.change24h;
-  const priceDelta =
-    quote?.change24h !== undefined
-      ? quote.change24h
-      : livePrice !== undefined && changePct !== undefined && Number.isFinite(changePct)
-        ? livePrice - livePrice / (1 + changePct / 100)
+  const livePrice =
+    quote?.price && Number.isFinite(quote.price) && quote.price > 0
+      ? quote.price
+      : pair?.priceUsd && Number.isFinite(pair.priceUsd) && pair.priceUsd > 0
+        ? pair.priceUsd
+        : dailyBars.length > 0
+          ? dailyBars[dailyBars.length - 1].close
+          : undefined;
+
+  const quoteChangePct =
+    quote?.changePct !== undefined && Number.isFinite(quote.changePct)
+      ? quote.changePct
+      : quote?.change24h !== undefined && Number.isFinite(quote.change24h)
+        ? quote.change24h
+        : pair?.change24h !== undefined && Number.isFinite(pair.change24h)
+          ? pair.change24h
+          : undefined;
+
+  const changePct =
+    quoteChangePct !== undefined
+      ? quoteChangePct
+      : dailyBars.length >= 2 && livePrice !== undefined
+        ? ((livePrice - dailyBars[dailyBars.length - 2].close) /
+            dailyBars[dailyBars.length - 2].close) *
+          100
         : undefined;
 
+  const changeAbs = useMemo(() => {
+    if (livePrice === undefined || changePct === undefined) return undefined;
+    const denom = 1 + changePct / 100;
+    if (denom <= 0) return undefined;
+    const prev = livePrice / denom;
+    return livePrice - prev;
+  }, [livePrice, changePct]);
+
   const isUp = (changePct ?? 0) >= 0;
-  const currencyPrefix = isStock
-    ? getCurrencySymbol(quote?.currency)
-    : pair?.quote === 'EUR'
-      ? '€'
-      : '$';
 
-  const high24h = quote?.high24h ?? pair?.high24h ?? fallbackRange?.high;
-  const low24h = quote?.low24h ?? pair?.low24h ?? fallbackRange?.low;
-  const volume24h = quote?.volume24h ?? pair?.volume24hUsd ?? fallbackRange?.volume;
+  // For the 24h Volume vs 30d Average bar, keep units consistent with daily candle volume
+  // (daily candles use base volume for Binance/OKX/Yahoo and USD volume for DEX)
+  const rawCandleVol24h = useMemo(() => {
+    if (isDexSymbol(symbol)) {
+      return stats?.volume24h ?? quote?.volume24h ?? fallbackRange?.volume ?? null;
+    }
+    if (assetType === 'stock') {
+      return stats?.volume24h ?? quote?.volume24h ?? fallbackRange?.volume ?? null;
+    }
+    // For Binance/OKX, daily kline `volume` is base-asset volume; use latest daily bar volume
+    // (or quoteVolume / price approximation if live quote volume is quote-denominated)
+    if (dailyBars.length > 0 && dailyBars[dailyBars.length - 1].volume > 0) {
+      return dailyBars[dailyBars.length - 1].volume;
+    }
+    if (quote?.volume24h && livePrice && livePrice > 0) {
+      return quote.volume24h / livePrice;
+    }
+    return fallbackRange?.volume ?? null;
+  }, [symbol, assetType, stats?.volume24h, quote?.volume24h, fallbackRange?.volume, dailyBars, livePrice]);
 
-  const hasValidRange =
-    typeof high24h === 'number' &&
-    typeof low24h === 'number' &&
-    Number.isFinite(high24h) &&
-    Number.isFinite(low24h) &&
-    high24h > low24h;
+  // All 4 quantitative sections computed 100% locally ($0 extra API calls)
+  const volumeComparison = useMemo(
+    () => computeVolumeVs30dAvg(dailyBars, rawCandleVol24h),
+    [dailyBars, rawCandleVol24h]
+  );
 
-  const rangePositionPct =
-    hasValidRange && typeof livePrice === 'number' && Number.isFinite(livePrice)
-      ? Math.max(0, Math.min(100, ((livePrice - low24h!) / (high24h! - low24h!)) * 100))
-      : 50;
+  const performanceTiles = useMemo(
+    () => computePerformanceGrid(dailyBars, livePrice),
+    [dailyBars, livePrice]
+  );
 
-  const subtitle = isStock
-    ? stockInfo?.name ||
-      quote?.name ||
-      stockInfo?.exchange ||
-      (isFuturesSymbol(symbol) ? 'Continuous Futures' : 'Equity')
-    : chainBadge
-      ? `${chainBadge}${pair?.dexId ? ` · ${pair.dexId}` : ' · On-Chain Pool'}`
-      : pair?.base && pair?.quote
-        ? `${pair.base} / ${pair.quote}`
-        : `${venueLabel} Spot`;
+  const seasonalsData = useMemo(
+    () => computeSeasonalsSeries(dailyBars, livePrice, 3),
+    [dailyBars, livePrice]
+  );
+
+  const technicalsSummary = useMemo(
+    () => computeTechnicalsSummary(dailyBars, livePrice),
+    [dailyBars, livePrice]
+  );
+
+  const supportResistance = useMemo(
+    () => computeSupportResistanceLevels(dailyBars, livePrice),
+    [dailyBars, livePrice]
+  );
+
+  // Key Stats rows (gracefully hiding unavailable fields like FDV on equities)
+  const effectiveVolume24hUsd =
+    stats?.dollarVolume24h ??
+    (assetType === 'crypto' ? (quote?.volume24h ?? null) : null);
+
+  const effectiveVolumeDisplay = useMemo(() => {
+    if (stats?.volumeIsShares && stats.volume24h !== null) {
+      return `${formatCompactUnits(stats.volume24h)} sh`;
+    }
+    if (effectiveVolume24hUsd !== null && effectiveVolume24hUsd > 0) {
+      return formatCompactUsd(effectiveVolume24hUsd, currencyPrefix);
+    }
+    if (volumeComparison.currentVolume !== null && volumeComparison.currentVolume > 0) {
+      return isDexSymbol(symbol)
+        ? formatCompactUsd(volumeComparison.currentVolume, currencyPrefix)
+        : formatCompactUnits(volumeComparison.currentVolume);
+    }
+    return null;
+  }, [stats, effectiveVolume24hUsd, currencyPrefix, volumeComparison.currentVolume, symbol]);
+
+  const effectiveMarketCap = stats?.marketCap ?? null;
+  const effectiveFdv = assetType === 'stock' ? null : (stats?.fdv ?? null);
+  const effectiveVolToMcap = stats?.volumeToMarketCap ?? null;
+
+  // Strictly opt-in Gemini Key Facts trigger (button click ONLY)
+  const handleGenerateKeyFacts = useCallback(async () => {
+    if (!livePrice || !Number.isFinite(livePrice) || livePrice <= 0) {
+      setKeyFactsError('Waiting for live price data.');
+      return;
+    }
+    setKeyFactsLoading(true);
+    setKeyFactsError(null);
+    const targetSymbol = symbol;
+
+    try {
+      const response = await fetch('/api/ticker/key-facts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: targetSymbol,
+          assetName,
+          price: livePrice,
+          changePct: changePct ?? 0,
+          supportLevels: supportResistance.supportLevels,
+          resistanceLevels: supportResistance.resistanceLevels,
+          high52w: supportResistance.high52w,
+          low52w: supportResistance.low52w,
+          technicalsRating:
+            technicalsSummary.evaluatedCount > 0 ? technicalsSummary.rating : null,
+          rsi14: technicalsSummary.rsi14,
+          volumeRatio: volumeComparison.ratio,
+        }),
+      });
+      const data = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        summary?: string;
+        generatedAt?: number;
+        model?: string;
+        error?: string;
+      } | null;
+
+      if (!response.ok || !data?.ok || !data.summary) {
+        setKeyFactsError(data?.error ?? 'Unable to generate Key Facts right now.');
+        return;
+      }
+
+      const saved = saveCachedKeyFacts(
+        targetSymbol,
+        data.summary,
+        data.generatedAt ?? Date.now(),
+        data.model
+      );
+      setKeyFacts(saved);
+      setRelativeNow(Date.now());
+    } catch {
+      setKeyFactsError('Network error while generating Key Facts.');
+    } finally {
+      setKeyFactsLoading(false);
+    }
+  }, [
+    symbol,
+    assetName,
+    livePrice,
+    changePct,
+    supportResistance,
+    technicalsSummary,
+    volumeComparison.ratio,
+  ]);
+
+  const volUnitSuffix =
+    isDexSymbol(symbol) ? '' : assetType === 'stock' ? '' : '';
+
+  const formatVolumeBarValue = (val: number | null) => {
+    if (val === null) return '—';
+    return isDexSymbol(symbol)
+      ? formatCompactUsd(val, currencyPrefix)
+      : `${formatCompactUnits(val)}${volUnitSuffix}`;
+  };
 
   return (
     <section
-      aria-label="Symbol Details"
+      aria-label="Ticker details"
       data-testid="symbol-details-card"
-      className="shrink-0 border-t border-[#2a2e39] bg-[#131722]"
+      className={
+        mobileFullScreen
+          ? 'shrink-0 border-t border-[#2a2e39] bg-[#131722]'
+          : expanded
+            ? 'flex min-h-0 flex-[1_1_58%] flex-col overflow-hidden border-t border-[#2a2e39] bg-[#131722]'
+            : 'shrink-0 border-t border-[#2a2e39] bg-[#131722]'
+      }
     >
-      {/* Collapsible Header Bar */}
+      {/* Sticky Drawer Collapse Toggle Bar */}
       <button
         type="button"
-        data-testid="symbol-details-toggle"
+        onClick={handleToggle}
         aria-expanded={expanded}
-        onClick={() => setExpanded((prev) => !prev)}
-        className="flex w-full items-center justify-between px-3 py-2 text-left hover:bg-[#1e222d]/60 transition-colors"
+        data-testid="symbol-details-toggle"
+        className="flex w-full shrink-0 items-center justify-between gap-2 border-b border-[#1e222d] px-2.5 py-1.5 text-left transition-colors hover:bg-[#1e222d]"
       >
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="text-[11px] font-semibold tracking-wide text-[#868993] uppercase">
-            Details
-          </span>
-          <span className="truncate font-mono text-[11px] font-medium text-[#d1d4dc]">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <AssetIcon
+            symbol={symbol}
+            assetType={assetType}
+            logoUrl={pair?.logoUrl}
+            size={16}
+          />
+          <span className="truncate font-mono text-[11px] font-semibold text-white">
             {displaySymbol}
           </span>
+          <span className="shrink-0 text-[10px] text-[#787b86]">Details</span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          <span className="font-mono text-[10px] text-[#787b86]">{venueLabel}</span>
+          {!expanded && livePrice !== undefined && (
+            <span className="font-mono text-[10.5px] font-medium text-[#d1d4dc] tabular-nums">
+              {currencyPrefix}
+              {formatPrice(livePrice, pricePrecision)}
+            </span>
+          )}
           {expanded ? (
             <ChevronDown className="h-3.5 w-3.5 text-[#787b86]" />
           ) : (
@@ -121,122 +454,306 @@ export function SymbolDetailsCard({
         </div>
       </button>
 
+      {/* Scrollable Stacked Drawer Body */}
       {expanded && (
-        <div className="border-t border-[#1e222d] px-3 py-2.5 space-y-2.5">
-          {/* Identity Row */}
-          <div className="flex items-center gap-2.5">
-            <AssetIcon
-              symbol={symbol}
-              assetType={isStock ? 'stock' : 'crypto'}
-              logoUrl={pair?.logoUrl}
-              size={28}
-            />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-1.5">
-                <span className="truncate font-mono text-xs font-semibold text-white">
+        <div
+          data-testid="ticker-details-scroll"
+          className={
+            mobileFullScreen
+              ? 'space-y-2.5 px-3 py-3 pb-5'
+              : 'flex-1 space-y-2.5 overflow-y-auto px-2.5 py-2.5'
+          }
+        >
+          {/* 1. Header & 24h Volume vs 30d Average Bar */}
+          <div
+            data-testid="ticker-details-header"
+            className="rounded border border-[#2a2e39] bg-[#0b0e11] p-2.5"
+          >
+            <div className="flex items-start gap-2">
+              <AssetIcon
+                symbol={symbol}
+                assetType={assetType}
+                logoUrl={pair?.logoUrl}
+                size={24}
+              />
+              <div className="min-w-0 flex-1">
+                <div className="truncate font-mono text-[12px] font-semibold leading-tight text-white">
                   {displaySymbol}
-                </span>
+                </div>
+                <div className="truncate text-[10.5px] leading-tight text-[#b2b5be]" title={assetName}>
+                  {assetName}
+                </div>
+                <div className="mt-0.5 truncate font-mono text-[9.5px] uppercase tracking-wider text-[#787b86]">
+                  {isFuture ? `FUTURES · ${sourceLabel}` : sourceLabel}
+                </div>
+              </div>
+            </div>
+
+            {/* Price & 24h Change ($ and %) */}
+            <div className="mt-2.5 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 border-t border-[#1e222d] pt-2 font-mono tabular-nums">
+              <span className="text-[15px] font-semibold leading-none text-white">
+                {livePrice !== undefined
+                  ? `${currencyPrefix}${formatPrice(livePrice, pricePrecision)}`
+                  : '—'}
+              </span>
+              {changePct !== undefined && (
                 <span
-                  className={`shrink-0 font-mono text-[10px] font-medium ${
-                    venueLabel === 'OKX'
-                      ? 'text-[#f59e0b]'
-                      : venueLabel === 'Binance'
-                        ? 'text-[#eab308]'
-                        : 'text-[#5b8cff]'
+                  className={`text-[10.5px] font-medium leading-none ${
+                    isUp ? 'text-[#089981]' : 'text-[#f23645]'
                   }`}
                 >
-                  {venueLabel}
+                  {changeAbs !== undefined && (
+                    <>
+                      {changeAbs >= 0 ? '+' : '-'}
+                      {currencyPrefix}
+                      {formatPrice(Math.abs(changeAbs), pricePrecision)}{' '}
+                    </>
+                  )}
+                  ({isUp ? '+' : ''}
+                  {changePct.toFixed(2)}%)
+                </span>
+              )}
+            </div>
+
+            {/* 24h Volume vs 30-Day Average Bar */}
+            <div className="mt-2.5 border-t border-[#1e222d] pt-2">
+              <div className="mb-1 flex items-center justify-between text-[9.5px] text-[#787b86]">
+                <span>24h Vol vs 30d Avg</span>
+                <span
+                  className={`font-mono font-semibold tabular-nums ${
+                    volumeComparison.ratio !== null && volumeComparison.ratio >= 1
+                      ? 'text-[#089981]'
+                      : 'text-[#b2b5be]'
+                  }`}
+                >
+                  {volumeComparison.ratio !== null
+                    ? `${volumeComparison.ratio.toFixed(2)}×`
+                    : historyLoading
+                      ? '...'
+                      : '—'}
                 </span>
               </div>
-              <div className="truncate text-[11px] text-[#787b86]">{subtitle}</div>
+              <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-[#1e222d]">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    volumeComparison.ratio !== null && volumeComparison.ratio >= 1
+                      ? 'bg-[#089981]'
+                      : 'bg-[#2962ff]'
+                  }`}
+                  style={{ width: `${volumeComparison.barPct}%` }}
+                />
+                {/* 1.0x Average Reference Tick at 50% */}
+                <div
+                  className="pointer-events-none absolute top-0 bottom-0 left-1/2 w-[1px] bg-[#787b86]/70"
+                  title="30-day average (1.0×)"
+                  aria-hidden="true"
+                />
+              </div>
+              <div className="mt-1 flex items-center justify-between font-mono text-[9.5px] text-[#787b86] tabular-nums">
+                <span>Now {formatVolumeBarValue(volumeComparison.currentVolume)}</span>
+                <span>Avg {formatVolumeBarValue(volumeComparison.avg30dVolume)}</span>
+              </div>
             </div>
           </div>
 
-          {/* Live Price & 24h Change */}
-          <div className="flex items-baseline justify-between gap-2 font-mono tabular-nums">
-            <span
-              data-testid="symbol-details-price"
-              className="text-base font-semibold tracking-tight text-white"
-            >
-              {livePrice !== undefined
-                ? `${currencyPrefix}${formatPrice(livePrice, pricePrecision)}`
-                : '—'}
-            </span>
-            <div
-              className={`text-right text-[11px] font-medium ${
-                changePct !== undefined
-                  ? isUp
-                    ? 'text-[#089981]'
-                    : 'text-[#f23645]'
-                  : 'text-[#5d606b]'
-              }`}
-            >
-              {priceDelta !== undefined && Number.isFinite(priceDelta) && (
-                <span className="mr-1">
-                  {priceDelta >= 0 ? '+' : '-'}
-                  {formatPrice(Math.abs(priceDelta), pricePrecision)}
-                </span>
-              )}
-              <span>({formatPercent(changePct)})</span>
-            </div>
-          </div>
-
-          {/* 24h / Day's Range Bar */}
-          <div>
-            <div className="flex items-center justify-between text-[10px] text-[#787b86]">
-              <span>{isStock ? "Day's Range" : '24h Range'}</span>
-              {hasValidRange && (
-                <span className="font-mono tabular-nums text-[#868993]">
-                  {Math.round(rangePositionPct)}%
-                </span>
-              )}
-            </div>
-            <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[#d1d4dc] tabular-nums">
-              <span>
-                {low24h !== undefined ? formatPrice(low24h, pricePrecision) : '—'}
+          {/* 2. Performance Grid (3x2 Local from Daily Candles) */}
+          <div
+            data-testid="ticker-performance-grid"
+            className="rounded border border-[#2a2e39] bg-[#0b0e11] p-2.5"
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[10.5px] font-semibold tracking-wide text-[#d1d4dc]">
+                Performance
               </span>
-              <span>
-                {high24h !== undefined ? formatPrice(high24h, pricePrecision) : '—'}
-              </span>
+              <span className="font-mono text-[9.5px] text-[#787b86]">1D Close</span>
             </div>
-            <div className="relative mt-1 h-1.5 w-full rounded-full bg-[#1e222d]">
-              {hasValidRange && (
-                <>
+            <div className="grid grid-cols-3 gap-1.5">
+              {performanceTiles.map((tile) => {
+                const val = tile.returnPct;
+                const pos = val !== null && val >= 0;
+                const neg = val !== null && val < 0;
+                return (
                   <div
-                    style={{ width: `${rangePositionPct}%` }}
-                    className={`h-full rounded-full ${isUp ? 'bg-[#089981]/60' : 'bg-[#f23645]/60'}`}
-                  />
-                  <span
-                    style={{ left: `${rangePositionPct}%` }}
-                    className={`absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[#131722] ${
-                      isUp ? 'bg-[#089981]' : 'bg-[#f23645]'
+                    key={tile.label}
+                    className={`rounded border px-1 py-1.5 text-center ${
+                      pos
+                        ? 'border-[#089981]/25 bg-[#089981]/10'
+                        : neg
+                          ? 'border-[#f23645]/25 bg-[#f23645]/10'
+                          : 'border-[#1e222d] bg-[#131722]'
                     }`}
+                  >
+                    <div className="font-mono text-[9px] font-medium uppercase tracking-wider text-[#868993]">
+                      {tile.label}
+                    </div>
+                    <div
+                      className={`mt-0.5 font-mono text-[10.5px] font-semibold tabular-nums ${
+                        pos ? 'text-[#089981]' : neg ? 'text-[#f23645]' : 'text-[#5d606b]'
+                      }`}
+                    >
+                      {val !== null
+                        ? `${val >= 0 ? '+' : ''}${Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(1)}%`
+                        : historyLoading
+                          ? '...'
+                          : 'N/A'}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 3. Technicals Gauge (Local 10 MAs + 5 Oscillators) */}
+          <div
+            data-testid="ticker-technicals-card"
+            className="rounded border border-[#2a2e39] bg-[#0b0e11] p-2.5"
+          >
+            <div className="mb-1 flex items-center justify-between">
+              <span className="text-[10.5px] font-semibold tracking-wide text-[#d1d4dc]">
+                Technicals
+              </span>
+              <span className="font-mono text-[9.5px] text-[#787b86]">1D · 15 Ind.</span>
+            </div>
+            <TechnicalsGauge summary={technicalsSummary} loading={historyLoading} />
+          </div>
+
+          {/* 4. Seasonals Overlay Chart (3-Year Local SVG) */}
+          <div
+            data-testid="ticker-seasonals-card"
+            className="rounded border border-[#2a2e39] bg-[#0b0e11] p-2.5"
+          >
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="text-[10.5px] font-semibold tracking-wide text-[#d1d4dc]">
+                Seasonals
+              </span>
+              <span className="font-mono text-[9.5px] text-[#787b86]">YTD %</span>
+            </div>
+            <SeasonalsOverlayChart data={seasonalsData} loading={historyLoading} />
+          </div>
+
+          {/* 5. Key Stats */}
+          <div
+            data-testid="ticker-key-stats-card"
+            className="rounded border border-[#2a2e39] bg-[#0b0e11] p-2.5"
+          >
+            <div className="mb-1.5 text-[10.5px] font-semibold tracking-wide text-[#d1d4dc]">
+              Key Stats
+            </div>
+
+            {statsLoading && !effectiveVolumeDisplay && effectiveMarketCap === null ? (
+              <div className="space-y-1.5 py-1">
+                <div className="h-3 w-full animate-pulse rounded bg-[#1e222d]" />
+                <div className="h-3 w-4/5 animate-pulse rounded bg-[#1e222d]" />
+              </div>
+            ) : (
+              <dl className="divide-y divide-[#1e222d] text-[10.5px]">
+                <div className="flex items-center justify-between gap-2 py-1 first:pt-0 last:pb-0">
+                  <dt className="text-[#787b86]">24h Volume</dt>
+                  <dd className="font-mono font-medium text-[#d1d4dc] tabular-nums">
+                    {effectiveVolumeDisplay ?? '—'}
+                  </dd>
+                </div>
+
+                {effectiveMarketCap !== null && (
+                  <div className="flex items-center justify-between gap-2 py-1 first:pt-0 last:pb-0">
+                    <dt className="text-[#787b86]">Market Cap</dt>
+                    <dd className="font-mono font-medium text-[#d1d4dc] tabular-nums">
+                      {formatCompactUsd(effectiveMarketCap, currencyPrefix)}
+                    </dd>
+                  </div>
+                )}
+
+                {effectiveFdv !== null && (
+                  <div className="flex items-center justify-between gap-2 py-1 first:pt-0 last:pb-0">
+                    <dt className="text-[#787b86]">FDV</dt>
+                    <dd className="font-mono font-medium text-[#d1d4dc] tabular-nums">
+                      {formatCompactUsd(effectiveFdv, currencyPrefix)}
+                    </dd>
+                  </div>
+                )}
+
+                {effectiveVolToMcap !== null && (
+                  <div className="flex items-center justify-between gap-2 py-1 first:pt-0 last:pb-0">
+                    <dt className="text-[#787b86]">Vol / MCap</dt>
+                    <dd className="font-mono font-medium text-[#d1d4dc] tabular-nums">
+                      {(effectiveVolToMcap * 100).toFixed(2)}%
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            )}
+          </div>
+
+          {/* 6. On-Demand "Key Facts" AI Card (Click-to-Load Only) */}
+          <div
+            data-testid="ticker-key-facts-card"
+            className="rounded border border-[#2a2e39] bg-[#0b0e11] p-2.5"
+          >
+            <div className="mb-1.5 flex items-center justify-between gap-1">
+              <div className="flex items-center gap-1.5">
+                <Sparkles className="h-3 w-3 text-[#5b8cff]" />
+                <span className="text-[10.5px] font-semibold tracking-wide text-[#d1d4dc]">
+                  Key Facts
+                </span>
+              </div>
+              {keyFacts && (
+                <button
+                  type="button"
+                  onClick={handleGenerateKeyFacts}
+                  disabled={keyFactsLoading}
+                  aria-label="Refresh Key Facts"
+                  title="Refresh Key Facts"
+                  data-testid="key-facts-refresh-btn"
+                  className="rounded p-0.5 text-[#787b86] transition-colors hover:bg-[#1e222d] hover:text-white disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${keyFactsLoading ? 'animate-spin text-[#5b8cff]' : ''}`}
                   />
-                </>
+                </button>
               )}
             </div>
-          </div>
 
-          {/* 24h Volume & Optional Liquidity */}
-          <div className="flex items-center justify-between border-t border-[#1e222d] pt-2 text-[11px]">
-            <span className="text-[#787b86]">{isStock ? 'Day Volume' : '24h Volume'}</span>
-            <span className="font-mono font-medium text-[#d1d4dc] tabular-nums">
-              {volume24h !== undefined && Number.isFinite(volume24h) && volume24h > 0
-                ? formatVolume(volume24h)
-                : '—'}
-            </span>
-          </div>
+            {keyFacts ? (
+              <div>
+                <p className="text-[11px] leading-[1.45] text-[#c7cad3]">{keyFacts.summary}</p>
+                <div className="mt-1.5 flex items-center justify-between font-mono text-[9.5px] text-[#787b86]">
+                  <span>{formatRelativeAge(keyFacts.generatedAt, relativeNow)}</span>
+                  {keyFactsLoading && <span className="text-[#5b8cff]">Refreshing...</span>}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <p className="text-[10.5px] leading-snug text-[#787b86]">
+                  On-demand 3-sentence brief on S/R zones, momentum, and near-term risk.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleGenerateKeyFacts}
+                  disabled={keyFactsLoading}
+                  data-testid="generate-key-facts-btn"
+                  className="flex w-full items-center justify-center gap-1.5 rounded border border-[#2962ff]/50 bg-[#2962ff]/15 px-2.5 py-1.5 text-[11px] font-medium text-[#5b8cff] transition-colors hover:bg-[#2962ff]/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {keyFactsLoading ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>Generating...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3 w-3" />
+                      <span>Generate Key Facts</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
 
-          {pair?.liquidityUsd !== undefined && pair.liquidityUsd > 0 && (
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="text-[#787b86]">Pool Liquidity</span>
-              <span className="font-mono font-medium text-[#d1d4dc] tabular-nums">
-                ${formatVolume(pair.liquidityUsd)}
-              </span>
-            </div>
-          )}
+            {keyFactsError && (
+              <p className="mt-1.5 text-[10px] leading-snug text-[#f23645]">{keyFactsError}</p>
+            )}
+          </div>
         </div>
       )}
     </section>
   );
-}
+};

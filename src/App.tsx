@@ -149,7 +149,7 @@ function VinnieViewApp() {
   const [drawingsRevision, setDrawingsRevision] = useState(0);
 
   const [isMobileViewport, setIsMobileViewport] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false
   );
   const [mobileTab, setMobileTab] = useState<MobileTabId>('chart');
 
@@ -221,12 +221,21 @@ function VinnieViewApp() {
   const cloudReadyUidRef = useRef<string | null>(null);
   cloudReadyUidRef.current = cloudReadyUid;
 
-  // Responsive viewport listener (< 768px mobile layout vs >= 768px desktop layout)
+  // Responsive viewport listener (< 1024px narrow/mobile bottom-nav layout vs >= 1024px desktop layout)
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mq = window.matchMedia('(max-width: 767px)');
-    const handleChange = () => setIsMobileViewport(mq.matches);
-    handleChange();
+    const mq = window.matchMedia('(max-width: 1023px)');
+    let prevNarrow = mq.matches;
+    const handleChange = () => {
+      const isNarrow = mq.matches;
+      setIsMobileViewport(isNarrow);
+      // Keep right sidebar open by default whenever entering desktop (>= 1024px)
+      if (prevNarrow && !isNarrow) {
+        setWatchlistOpen(true);
+      }
+      prevNarrow = isNarrow;
+    };
+    setIsMobileViewport(mq.matches);
     mq.addEventListener('change', handleChange);
     return () => mq.removeEventListener('change', handleChange);
   }, []);

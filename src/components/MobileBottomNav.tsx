@@ -29,7 +29,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   return (
     <nav
       aria-label="Mobile navigation"
-      className="md:hidden shrink-0 border-t border-[#2a2e39] bg-[#131722] pb-[env(safe-area-inset-bottom)]"
+      className="lg:hidden shrink-0 border-t border-[#2a2e39] bg-[#131722] pb-[env(safe-area-inset-bottom)]"
     >
       <div className="grid h-14 grid-cols-4">
         {tabs.map((tab) => {

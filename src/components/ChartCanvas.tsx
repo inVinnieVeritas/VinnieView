@@ -529,12 +529,16 @@ function buildChartStyles(
           weight: indicatorFontWeight,
           family: indicatorFontFamily,
           color: '#787b86',
+          marginTop: 4,
+          marginBottom: 4,
         },
         legend: {
           size: typo.fontSize,
           weight: indicatorFontWeight,
           family: indicatorFontFamily,
           color: '#d1d4dc',
+          marginTop: 4,
+          marginBottom: 4,
         },
       },
     },
@@ -1306,6 +1310,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       });
     }, []);
 
+    const computeDefaultRightOffsetPx = (barSpace: number): number =>
+      Math.max(12, Math.min(24, Math.round(barSpace * 1.5)));
+
     const applyAutoFit = useCallback((loadedBarCount: number, scrollDurationMs = 0) => {
       const chart = chartRef.current;
       if (!chart || loadedBarCount <= 0) return;
@@ -1317,8 +1324,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           : containerRef.current?.clientWidth || 800;
 
       const barSpace = computeAutoFitBarSpace(paneWidth, loadedBarCount);
+      const rightOffsetPx = computeDefaultRightOffsetPx(barSpace);
       chart.setBarSpace(barSpace);
-      chart.setOffsetRightDistance(60);
+      chart.setOffsetRightDistance(rightOffsetPx);
       chart.scrollToRealTime(scrollDurationMs);
     }, []);
 
@@ -1334,8 +1342,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             : containerRef.current?.clientWidth || 800;
 
         const barSpace = computeQuickRangeBarSpace(bars, range, paneWidth);
+        const rightOffsetPx = computeDefaultRightOffsetPx(barSpace);
         chart.setBarSpace(barSpace);
-        chart.setOffsetRightDistance(60);
+        chart.setOffsetRightDistance(rightOffsetPx);
         chart.scrollToRealTime(scrollDurationMs);
       },
       []
@@ -1376,13 +1385,15 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       if (!chart) return;
       pendingRangeZoomRef.current = null;
       setActiveRangeId(null);
-      applyCandleYAxis(chart);
       const currentCount = chart.getDataList().length;
       if (currentCount > 0) {
-        applyAutoFit(currentCount, 200);
+        applyAutoFit(currentCount, 0);
       } else {
-        chart.scrollToRealTime(200);
+        chart.setOffsetRightDistance(computeDefaultRightOffsetPx(10));
+        chart.scrollToRealTime(0);
       }
+      // Re-run Y-axis auto-scale AFTER fitting visible bars so price range snaps tightly
+      applyCandleYAxis(chart);
     }, [applyAutoFit, applyCandleYAxis]);
 
     const handleCanvasDoubleClick = useCallback(
@@ -1788,6 +1799,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         volumePrecision,
       });
       chart.setPeriod(intervalToPeriod(interval));
+      chart.setOffsetRightDistance(computeDefaultRightOffsetPx(10));
       applyCandleYAxis(chart, display.priceScale);
 
       const stopDexPoll = () => {
@@ -2423,6 +2435,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           showFill: bollStyle.showFill,
           fillColor: bollStyle.fillColor,
           fillOpacity: bollStyle.fillOpacity,
+          logScale: !percentageScale && display.priceScale === 'logarithm',
+          interval,
         }
       );
       syncOverlayIndicator('vwap', 'ind_vwap', 'VWAP', indicators.vwap.enabled, [], 'VWAP', [
@@ -2495,7 +2509,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           ],
         }
       );
-    }, [indicators]);
+    }, [indicators, display.priceScale, percentageScale, interval]);
 
     // Update indicator visibility instantaneously without recreating panes
     useEffect(() => {

@@ -125,6 +125,7 @@ export function WatchlistSidebar({
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [flagFilter, setFlagFilter] = useState<'all' | WatchlistFlagColor>('all');
   const [flagPopover, setFlagPopover] = useState<FlagPopoverState | null>(null);
+  const [detailsExpanded, setDetailsExpanded] = useState(true);
   const flagPopoverRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -312,21 +313,12 @@ export function WatchlistSidebar({
 
   return (
     <>
-      {/* Tablet Overlay Backdrop (desktop uses inline sidebar; mobile full-screen tab needs no backdrop) */}
-      {!mobileFullScreen && (
-        <div
-          className="fixed inset-x-0 top-10 bottom-0 z-30 hidden bg-black/50 md:block lg:hidden"
-          onClick={onClose}
-          aria-hidden="true"
-        />
-      )}
-
       <aside
         aria-label="Watchlist and Portfolio Sidebar"
         className={
           mobileFullScreen
-            ? 'flex min-h-0 flex-1 w-full flex-col bg-[#131722] select-none'
-            : 'fixed top-10 right-0 bottom-0 z-40 hidden w-64 flex-col border-l border-[#2a2e39] bg-[#131722] md:flex lg:static lg:z-10 lg:w-56 shrink-0 select-none'
+            ? 'flex min-h-0 flex-1 w-full flex-col overflow-y-auto bg-[#131722] select-none'
+            : 'hidden lg:flex lg:static lg:z-10 lg:w-60 shrink-0 flex-col border-l border-[#2a2e39] bg-[#131722] select-none'
         }
       >
         {/* Header with Watchlist | Portfolio Tabs */}
@@ -377,7 +369,17 @@ export function WatchlistSidebar({
         </div>
 
         {sidebarTab === 'watchlist' ? (
-          <>
+          <div
+            className={
+              mobileFullScreen
+                ? detailsExpanded
+                  ? 'flex max-h-[42vh] shrink-0 flex-col overflow-hidden'
+                  : 'flex min-h-0 flex-1 flex-col overflow-hidden'
+                : detailsExpanded
+                  ? 'flex min-h-[150px] flex-[1_1_42%] flex-col overflow-hidden'
+                  : 'flex min-h-0 flex-1 flex-col overflow-hidden'
+            }
+          >
             {/* Add Pair / Stock / CA Search */}
             <div className="relative border-b border-[#2a2e39] p-2">
               <div className="relative flex items-center">
@@ -945,10 +947,20 @@ export function WatchlistSidebar({
                 })}
               </div>
             )}
-          </>
+          </div>
         ) : (
           /* Compact Portfolio Tab inside Right Sidebar */
-          <div className="flex min-h-0 flex-1 flex-col">
+          <div
+            className={
+              mobileFullScreen
+                ? detailsExpanded
+                  ? 'flex max-h-[42vh] shrink-0 flex-col overflow-hidden'
+                  : 'flex min-h-0 flex-1 flex-col overflow-hidden'
+                : detailsExpanded
+                  ? 'flex min-h-[150px] flex-[1_1_42%] flex-col overflow-hidden'
+                  : 'flex min-h-0 flex-1 flex-col overflow-hidden'
+            }
+          >
             <div className="border-b border-[#2a2e39] bg-[#0b0e11]/70 px-3 py-2.5">
               <div className="text-[11px] text-[#787b86]">Total Value</div>
               <div className="mt-0.5 font-mono text-sm font-semibold text-white tabular-nums">
@@ -1058,7 +1070,7 @@ export function WatchlistSidebar({
           </div>
         )}
 
-        {/* Collapsible Bottom-Right Symbol Details Card */}
+        {/* Scrollable Ticker Details Drawer (Desktop right sidebar & Mobile/Narrow Watchlist tab) */}
         <SymbolDetailsCard
           symbol={activeSymbol}
           pair={pairMap.get(activeSymbol)}
@@ -1066,6 +1078,9 @@ export function WatchlistSidebar({
           quote={quotes[activeSymbol]}
           fallbackRange={activeBarsSummary}
           pricePrecision={activePricePrecision}
+          expanded={detailsExpanded}
+          mobileFullScreen={mobileFullScreen}
+          onToggleExpanded={() => setDetailsExpanded((prev) => !prev)}
         />
       </aside>
     </>

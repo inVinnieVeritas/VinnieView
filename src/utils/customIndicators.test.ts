@@ -143,6 +143,51 @@ test('calculateBollingerBands computes accurate SMA mid and stdDev bands', () =>
   assert.ok((result[4].dn ?? 0) < (result[4].mid ?? 0));
 });
 
+test('calculateBollingerBands omits negative or near-zero DN on 1M / log scale to prevent candle squashing', () => {
+  // Rapid parabolic monthly growth where mid - 2*sigma goes negative or near zero
+  const closes = [
+    1000, 1200, 1500, 2000, 3000, 5000, 8000, 12000, 20000, 35000,
+    55000, 75000, 95000, 100000, 105000, 110000, 112000, 115000, 118000, 120000,
+  ];
+  const bars = closes.map((close, idx) => ({
+    timestamp: Date.UTC(2024, idx, 1),
+    open: close * 0.95,
+    high: close * 1.05,
+    low: close * 0.9,
+    close,
+    volume: 1000,
+  }));
+
+  const unguarded = calculateBollingerBands(bars, 20, 2);
+  assert.ok((unguarded[19].dn ?? 0) < 0);
+
+  const guardedLog = calculateBollingerBands(bars, 20, 2, {
+    guardLogScale: true,
+    interval: '1M',
+  });
+  assert.ok((guardedLog[19].up ?? 0) > 0);
+  assert.ok((guardedLog[19].mid ?? 0) > 0);
+  assert.equal(guardedLog[19].dn, undefined);
+
+  // Calm series where DN stays safely above the candle floor still renders normally on 1M + log
+  const calmBars = Array.from({ length: 20 }, (_, idx) => {
+    const close = 100 + (idx % 2 === 0 ? 2 : -2);
+    return {
+      timestamp: Date.UTC(2024, idx, 1),
+      open: close,
+      high: close + 1,
+      low: close - 1,
+      close,
+      volume: 500,
+    };
+  });
+  const guardedCalm = calculateBollingerBands(calmBars, 20, 2, {
+    guardLogScale: true,
+    interval: '1M',
+  });
+  assert.ok(typeof guardedCalm[19].dn === 'number' && guardedCalm[19].dn > 90);
+});
+
 test('calculateVwap resets per UTC day on intraday bars and runs cumulatively on daily bars', () => {
   const day1 = Date.UTC(2026, 0, 1, 0, 0, 0);
   const day2 = Date.UTC(2026, 0, 2, 0, 0, 0);
