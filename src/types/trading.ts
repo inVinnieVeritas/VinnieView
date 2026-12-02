@@ -397,9 +397,12 @@ export type MarketBriefDayOfWeek =
 
 export type MarketBriefProximityPct = 2 | 3 | 5;
 
+export type MarketBriefDepth = 'basic' | 'detailed';
+
 export interface MarketBriefSettings {
   cadence: MarketBriefCadence;
   dayOfWeek: MarketBriefDayOfWeek;
+  depth: MarketBriefDepth;
   includePortfolioPnl: boolean;
   includeWatchlistMovers: boolean;
   includeApproachingAlerts: boolean;

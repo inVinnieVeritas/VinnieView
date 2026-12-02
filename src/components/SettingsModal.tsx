@@ -19,6 +19,7 @@ import type {
   DisplayRowDensity,
   MarketBriefCadence,
   MarketBriefDayOfWeek,
+  MarketBriefDepth,
   MarketBriefProximityPct,
   MarketBriefSettings,
   PortfolioHolding,
@@ -645,6 +646,45 @@ export function SettingsModal({
                 </div>
               )}
 
+              {/* Brief Depth selector */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-[#868993]">Brief Depth</span>
+                  <div
+                    role="group"
+                    aria-label="Market brief depth"
+                    className="flex items-center gap-1 rounded border border-[#2a2e39] bg-[#131722] p-0.5"
+                  >
+                    {(
+                      [
+                        { id: 'basic', label: 'Basic' },
+                        { id: 'detailed', label: 'Detailed' },
+                      ] as Array<{ id: MarketBriefDepth; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`brief-depth-${opt.id}`}
+                        aria-pressed={marketBrief.depth === opt.id}
+                        onClick={() => handleBriefFieldUpdate({ depth: opt.id })}
+                        className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                          marketBrief.depth === opt.id
+                            ? 'bg-[#2962ff]/25 text-[#5b8cff]'
+                            : 'text-[#868993] hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="text-[10px] text-[#5d606b]">
+                  {marketBrief.depth === 'detailed'
+                    ? 'Itemized holdings, full watchlist RSI(14) & EMA 50/200 roundup, and 4–5 bullet AI analysis.'
+                    : 'Compact summary: top movers, portfolio totals, approaching alerts, and 3-bullet AI recap.'}
+                </div>
+              </div>
+
               {/* Digest section toggles */}
               <div className="space-y-2.5 border-t border-[#1e222d] pt-2.5">
                 {/* Portfolio P&L */}
@@ -652,7 +692,9 @@ export function SettingsModal({
                   <div className="min-w-0">
                     <div className="text-xs text-[#d1d4dc]">Portfolio P&amp;L</div>
                     <div className="text-[10px] text-[#5d606b]">
-                      Total value, unrealized gain/loss, top winner &amp; loser
+                      {marketBrief.depth === 'detailed'
+                        ? 'Total value, unrealized P&L, plus itemized holding breakdown'
+                        : 'Total value, unrealized gain/loss, top winner & loser'}
                     </div>
                   </div>
                   <button
@@ -681,10 +723,15 @@ export function SettingsModal({
                 {/* Watchlist Movers */}
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-xs text-[#d1d4dc]">Watchlist Movers</div>
+                    <div className="text-xs text-[#d1d4dc]">
+                      {marketBrief.depth === 'detailed'
+                        ? 'Watchlist Technical Roundup'
+                        : 'Watchlist Movers'}
+                    </div>
                     <div className="text-[10px] text-[#5d606b]">
-                      Top gainers &amp; losers (
-                      {marketBrief.cadence === 'daily' ? '24h change' : '7d / 1W change'})
+                      {marketBrief.depth === 'detailed'
+                        ? `All symbols grouped by asset class with ${marketBrief.cadence === 'daily' ? '24h' : '7d'} %, RSI(14), and EMA 50/200`
+                        : `Top gainers & losers (${marketBrief.cadence === 'daily' ? '24h change' : '7d / 1W change'})`}
                     </div>
                   </div>
                   <button
@@ -783,7 +830,9 @@ export function SettingsModal({
                       <span>AI Market Recap</span>
                     </div>
                     <div className="text-[10px] text-[#5d606b]">
-                      3 concise cross-asset theme bullets from live run data
+                      {marketBrief.depth === 'detailed'
+                        ? '4–5 technical bullets: sector rotation, RSI extremes & EMA levels'
+                        : '3 concise cross-asset theme bullets from live run data'}
                     </div>
                   </div>
                   <button

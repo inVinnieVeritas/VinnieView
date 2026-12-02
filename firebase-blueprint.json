@@ -50,7 +50,7 @@
         },
         "marketBrief": {
           "type": "object",
-          "description": "Optional Scheduled Market Brief preferences ({ cadence: 'off' | 'daily' | 'weekly', dayOfWeek, includePortfolioPnl, includeWatchlistMovers, includeApproachingAlerts, approachingThresholdPct: 2 | 3 | 5, includeAiRecap })."
+          "description": "Optional Scheduled Market Brief preferences ({ cadence: 'off' | 'daily' | 'weekly', dayOfWeek, depth: 'basic' | 'detailed', includePortfolioPnl, includeWatchlistMovers, includeApproachingAlerts, approachingThresholdPct: 2 | 3 | 5, includeAiRecap })."
         },
         "createdAt": {
           "type": "string",
@@ -275,7 +275,7 @@
       "properties": {
         "settings": {
           "type": "object",
-          "description": "Scheduled market brief preferences (cadence, dayOfWeek, enabled sections, approachingThresholdPct)."
+          "description": "Scheduled market brief preferences (cadence, dayOfWeek, depth, enabled sections, approachingThresholdPct)."
         },
         "watchlist": {
           "type": "array",

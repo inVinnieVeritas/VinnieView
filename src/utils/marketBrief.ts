@@ -1,6 +1,7 @@
 import type {
   MarketBriefCadence,
   MarketBriefDayOfWeek,
+  MarketBriefDepth,
   MarketBriefProximityPct,
   MarketBriefSettings,
 } from '../types/trading.ts';
@@ -9,6 +10,8 @@ import {
   formatTelegramPrice,
   formatTelegramSymbolLabel,
   formatTimeframeBadge,
+  getLatestEmaValue,
+  resolveServerAlertSource,
   type CronAlertCondition,
   type CronAlertTimeframe,
   type CronAlertTriggerOn,
@@ -30,6 +33,7 @@ export const MARKET_BRIEF_DAYS: readonly { value: MarketBriefDayOfWeek; label: s
 export const MARKET_BRIEF_PROXIMITY_OPTIONS: readonly MarketBriefProximityPct[] = [2, 3, 5] as const;
 
 const VALID_CADENCES = new Set<MarketBriefCadence>(['off', 'daily', 'weekly']);
+const VALID_DEPTHS = new Set<MarketBriefDepth>(['basic', 'detailed']);
 const VALID_DAYS = new Set<MarketBriefDayOfWeek>([
   'monday',
   'tuesday',
@@ -44,6 +48,7 @@ const VALID_PROXIMITY = new Set<MarketBriefProximityPct>([2, 3, 5]);
 export const DEFAULT_MARKET_BRIEF_SETTINGS: MarketBriefSettings = {
   cadence: 'off',
   dayOfWeek: 'saturday',
+  depth: 'basic',
   includePortfolioPnl: true,
   includeWatchlistMovers: true,
   includeApproachingAlerts: true,
@@ -72,6 +77,11 @@ export function sanitizeMarketBriefSettings(raw: unknown): MarketBriefSettings {
     ? (rawDay as MarketBriefDayOfWeek)
     : defaults.dayOfWeek;
 
+  const rawDepth = typeof obj.depth === 'string' ? obj.depth.trim().toLowerCase() : '';
+  const depth: MarketBriefDepth = VALID_DEPTHS.has(rawDepth as MarketBriefDepth)
+    ? (rawDepth as MarketBriefDepth)
+    : defaults.depth;
+
   const rawThreshold = Number(obj.approachingThresholdPct);
   const approachingThresholdPct: MarketBriefProximityPct = VALID_PROXIMITY.has(
     rawThreshold as MarketBriefProximityPct
@@ -82,6 +92,7 @@ export function sanitizeMarketBriefSettings(raw: unknown): MarketBriefSettings {
   return {
     cadence,
     dayOfWeek,
+    depth,
     includePortfolioPnl:
       typeof obj.includePortfolioPnl === 'boolean'
         ? obj.includePortfolioPnl
@@ -152,6 +163,120 @@ export interface BriefDailyBar {
 }
 
 /**
+ * Standard Wilder-smoothed RSI (default period 14), matching TradingView & klinecharts.
+ */
+export function computeWilderRsi(closes: readonly number[], period = 14): number | null {
+  const n = Math.trunc(period);
+  if (!Number.isFinite(n) || n < 2 || closes.length < n + 1) return null;
+
+  const valid = closes.filter((c) => Number.isFinite(c) && c > 0);
+  if (valid.length < n + 1) return null;
+
+  let gainSum = 0;
+  let lossSum = 0;
+  for (let i = 1; i <= n; i++) {
+    const diff = valid[i] - valid[i - 1];
+    if (diff > 0) gainSum += diff;
+    else if (diff < 0) lossSum += -diff;
+  }
+
+  let avgGain = gainSum / n;
+  let avgLoss = lossSum / n;
+
+  for (let i = n + 1; i < valid.length; i++) {
+    const diff = valid[i] - valid[i - 1];
+    const gain = diff > 0 ? diff : 0;
+    const loss = diff < 0 ? -diff : 0;
+    avgGain = (avgGain * (n - 1) + gain) / n;
+    avgLoss = (avgLoss * (n - 1) + loss) / n;
+  }
+
+  if (avgLoss === 0) {
+    return avgGain === 0 ? 50 : 100;
+  }
+  const rs = avgGain / avgLoss;
+  return 100 - 100 / (1 + rs);
+}
+
+export function getLatestRsiValue(
+  bars: readonly BriefDailyBar[],
+  period = 14,
+  livePrice?: number | null
+): number | null {
+  if (!Array.isArray(bars) || bars.length < period + 1) return null;
+  const closes = bars.map((b) => b.close);
+  if (
+    typeof livePrice === 'number' &&
+    Number.isFinite(livePrice) &&
+    livePrice > 0 &&
+    closes.length > 0
+  ) {
+    closes[closes.length - 1] = livePrice;
+  }
+  return computeWilderRsi(closes, period);
+}
+
+export type BriefAssetClass = 'crypto' | 'stocks';
+
+export function classifyBriefAssetClass(symbol: string): BriefAssetClass {
+  const source = resolveServerAlertSource(symbol);
+  return source === 'yahoo' ? 'stocks' : 'crypto';
+}
+
+export interface BriefSymbolTechnicals {
+  rsi14: number | null;
+  ema50: number | null;
+  ema200: number | null;
+  distEma50Pct: number | null;
+  distEma200Pct: number | null;
+  emaTrendBadge: string | null;
+}
+
+export function computeBriefSymbolTechnicals(
+  bars: readonly BriefDailyBar[],
+  livePrice?: number | null
+): BriefSymbolTechnicals {
+  const validBars = Array.isArray(bars)
+    ? bars.filter((b) => Number.isFinite(b.timestamp) && Number.isFinite(b.close) && b.close > 0)
+    : [];
+  const price =
+    typeof livePrice === 'number' && Number.isFinite(livePrice) && livePrice > 0
+      ? livePrice
+      : validBars.length > 0
+        ? validBars[validBars.length - 1].close
+        : null;
+
+  const rsi14 = getLatestRsiValue(validBars, 14, price);
+  const ema50 = getLatestEmaValue(validBars, 50, price);
+  const ema200 = getLatestEmaValue(validBars, 200, price);
+
+  const distEma50Pct =
+    price !== null && ema50 !== null && ema50 > 0 ? ((price - ema50) / ema50) * 100 : null;
+  const distEma200Pct =
+    price !== null && ema200 !== null && ema200 > 0 ? ((price - ema200) / ema200) * 100 : null;
+
+  let emaTrendBadge: string | null = null;
+  if (price !== null) {
+    if (ema50 !== null && ema200 !== null) {
+      if (price >= ema50 && price >= ema200) emaTrendBadge = '>EMA50/200';
+      else if (price <= ema50 && price <= ema200) emaTrendBadge = '<EMA50/200';
+      else emaTrendBadge = 'Between 50/200';
+    } else if (ema50 !== null) {
+      emaTrendBadge = price >= ema50 ? '>EMA50' : '<EMA50';
+    }
+  }
+
+  return {
+    rsi14,
+    ema50,
+    ema200,
+    distEma50Pct,
+    distEma200Pct,
+    emaTrendBadge,
+  };
+}
+
+/**
  * Computes percentage change over `lookbackDays` (e.g. 7d / 1W) from daily bars
  * plus optional live price, anchored to the bar closest to `latestTimestamp - lookbackDays * 86400s`.
  */
@@ -199,11 +324,13 @@ export interface BriefPortfolioHoldingInput {
 export interface BriefPortfolioHoldingResult {
   symbol: string;
   label: string;
+  assetClass: BriefAssetClass;
   valueUsd: number;
   costBasisUsd: number;
   unrealizedPnlUsd: number;
   unrealizedPnlPct: number;
   livePrice: number;
+  technicals?: BriefSymbolTechnicals | null;
 }
 
 export interface BriefPortfolioSummary {
@@ -221,7 +348,8 @@ export interface BriefPortfolioSummary {
 export function computePortfolioBriefSummary(
   holdings: readonly BriefPortfolioHoldingInput[],
   livePrices: ReadonlyMap<string, number>,
-  fxRatesToUsd: ReadonlyMap<string, number>
+  fxRatesToUsd: ReadonlyMap<string, number>,
+  technicalsBySymbol?: ReadonlyMap<string, BriefSymbolTechnicals>
 ): BriefPortfolioSummary {
   let totalValueUsd = 0;
   let totalCostBasisUsd = 0;
@@ -251,11 +379,15 @@ export function computePortfolioBriefSummary(
     valued.push({
       symbol: h.symbol,
       label: formatTelegramSymbolLabel(h.symbol),
+      assetClass: h.assetType === 'stock' ? 'stocks' : classifyBriefAssetClass(h.symbol),
       valueUsd,
       costBasisUsd,
       unrealizedPnlUsd,
       unrealizedPnlPct,
       livePrice,
+      ...(technicalsBySymbol?.has(h.symbol)
+        ? { technicals: technicalsBySymbol.get(h.symbol) ?? null }
+        : {}),
     });
   }
 
@@ -288,8 +420,10 @@ export function computePortfolioBriefSummary(
 export interface BriefWatchlistQuote {
   symbol: string;
   label: string;
+  assetClass?: BriefAssetClass;
   price: number;
   changePct: number;
+  technicals?: BriefSymbolTechnicals | null;
 }
 
 export interface BriefWatchlistMovers {
@@ -359,7 +493,9 @@ export function computeApproachingAlerts(
   thresholdPct: number
 ): BriefApproachingAlert[] {
   const safeThreshold =
-    Number.isFinite(thresholdPct) && thresholdPct > 0 ? thresholdPct : DEFAULT_MARKET_BRIEF_SETTINGS.approachingThresholdPct;
+    Number.isFinite(thresholdPct) && thresholdPct > 0
+      ? thresholdPct
+      : DEFAULT_MARKET_BRIEF_SETTINGS.approachingThresholdPct;
   const results: BriefApproachingAlert[] = [];
 
   for (const alert of alerts) {
@@ -372,7 +508,8 @@ export function computeApproachingAlerts(
       continue;
     }
 
-    const isEma = alert.alertType === 'ema' && typeof alert.emaPeriod === 'number' && !!alert.emaTimeframe;
+    const isEma =
+      alert.alertType === 'ema' && typeof alert.emaPeriod === 'number' && !!alert.emaTimeframe;
     const referencePrice = isEma ? emaValuesByAlertId.get(alert.id) : alert.targetPrice;
 
     if (
@@ -413,6 +550,7 @@ export function computeApproachingAlerts(
 
 export interface MarketBriefPayload {
   cadence: 'daily' | 'weekly';
+  depth?: MarketBriefDepth;
   dateLabel: string;
   periodLabel: '24h' | '7d';
   portfolio?: BriefPortfolioSummary | null;
@@ -427,19 +565,40 @@ export interface MarketBriefPayload {
 export const PRIMARY_BRIEF_GEMINI_MODEL = 'gemini-4-hydrogen';
 export const FALLBACK_BRIEF_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
+function serializeTechnicalsForPrompt(tech?: BriefSymbolTechnicals | null) {
+  if (!tech) return undefined;
+  return {
+    rsi14: tech.rsi14 !== null ? Number(tech.rsi14.toFixed(1)) : null,
+    ema50: tech.ema50 !== null ? Number(tech.ema50.toPrecision(6)) : null,
+    ema200: tech.ema200 !== null ? Number(tech.ema200.toPrecision(6)) : null,
+    distEma50Pct: tech.distEma50Pct !== null ? Number(tech.distEma50Pct.toFixed(2)) : null,
+    distEma200Pct: tech.distEma200Pct !== null ? Number(tech.distEma200Pct.toFixed(2)) : null,
+    emaTrend: tech.emaTrendBadge,
+  };
+}
+
 export function buildAiMarketRecapPrompt(data: MarketBriefPayload): string {
+  const depth: MarketBriefDepth = data.depth === 'detailed' ? 'detailed' : 'basic';
   const quotes = data.watchlistQuotesSnapshot ?? [];
   const advancers = quotes.filter((q) => q.changePct > 0).length;
   const decliners = quotes.filter((q) => q.changePct < 0).length;
 
+  const cryptoQuotes = quotes.filter((q) => (q.assetClass ?? classifyBriefAssetClass(q.symbol)) === 'crypto');
+  const stockQuotes = quotes.filter((q) => (q.assetClass ?? classifyBriefAssetClass(q.symbol)) === 'stocks');
+
   const groundedJson = {
     cadence: data.cadence,
+    depth,
     period: data.periodLabel,
     dateBrussels: data.dateLabel,
     breadth: {
       trackedCount: quotes.length,
       advancers,
       decliners,
+      cryptoAdvancers: cryptoQuotes.filter((q) => q.changePct > 0).length,
+      cryptoTotal: cryptoQuotes.length,
+      stocksAdvancers: stockQuotes.filter((q) => q.changePct > 0).length,
+      stocksTotal: stockQuotes.length,
     },
     portfolioContext: data.portfolio
       ? {
@@ -451,6 +610,16 @@ export function buildAiMarketRecapPrompt(data: MarketBriefPayload): string {
                 : 'flat',
           topWinnerSymbol: data.portfolio.topWinner?.label ?? null,
           topLoserSymbol: data.portfolio.topLoser?.label ?? null,
+          ...(depth === 'detailed'
+            ? {
+                holdingsTechnicals: data.portfolio.holdings.slice(0, 25).map((h) => ({
+                  symbol: h.label,
+                  assetClass: h.assetClass,
+                  price: h.livePrice,
+                  ...(serializeTechnicalsForPrompt(h.technicals) ?? {}),
+                })),
+              }
+            : {}),
         }
       : null,
     watchlistMovers: data.watchlistMovers
@@ -458,22 +627,26 @@ export function buildAiMarketRecapPrompt(data: MarketBriefPayload): string {
           period: data.watchlistMovers.periodLabel,
           gainers: data.watchlistMovers.gainers.map((g) => ({
             symbol: g.label,
+            assetClass: g.assetClass ?? classifyBriefAssetClass(g.symbol),
             price: g.price,
             changePct: Number(g.changePct.toFixed(2)),
           })),
           losers: data.watchlistMovers.losers.map((l) => ({
             symbol: l.label,
+            assetClass: l.assetClass ?? classifyBriefAssetClass(l.symbol),
             price: l.price,
             changePct: Number(l.changePct.toFixed(2)),
           })),
         }
       : null,
-    watchlistQuotes: quotes.slice(0, 30).map((q) => ({
+    watchlistQuotes: quotes.slice(0, depth === 'detailed' ? 50 : 30).map((q) => ({
       symbol: q.label,
+      assetClass: q.assetClass ?? classifyBriefAssetClass(q.symbol),
       price: q.price,
       changePct: Number(q.changePct.toFixed(2)),
+      ...(depth === 'detailed' ? serializeTechnicalsForPrompt(q.technicals) : {}),
     })),
-    approachingAlerts: (data.approachingAlerts ?? []).slice(0, 10).map((a) => ({
+    approachingAlerts: (data.approachingAlerts ?? []).slice(0, 12).map((a) => ({
       symbol: a.label,
       type: a.alertType,
       condition: a.condition,
@@ -484,6 +657,27 @@ export function buildAiMarketRecapPrompt(data: MarketBriefPayload): string {
     })),
   };
 
+  if (depth === 'detailed') {
+    return [
+      'You are a concise cross-asset technical analyst writing the closing AI Market Recap for a detailed personal Telegram digest.',
+      'The message ABOVE your recap already lists portfolio balances, itemized holding P&L, full watchlist technicals (price, change, RSI, EMA trend), and approaching alerts.',
+      'Write strictly 4 to 5 concise bullet points (each starting with "- ") covering:',
+      '1) Cross-asset sector rotation and divergence (e.g., crypto vs. quantum/tech equities, indices, or commodities/futures).',
+      '2) Overbought or oversold RSI(14) setups and momentum extremes across the tracked tickers.',
+      '3) Key EMA 50 / EMA 200 trend positioning, crossovers, or imminent retests (using distEma50Pct / distEma200Pct).',
+      '4) Risk tone, market breadth, and the highest-conviction technical or alert levels to watch next.',
+      'Rules:',
+      '- NEVER repeat raw portfolio dollar balances or mechanically restate the full table of individual percentage moves already printed above.',
+      '- Always use standard "$" and "%" symbols when referencing price levels, distances, or thresholds (e.g., "$95,000", "2.1%", never words like "dollars" or "percent" and no LaTeX).',
+      '- Ground every observation strictly in LIVE_MARKET_JSON below. Never invent news events or external facts.',
+      '- Keep each bullet under 28 words, plain text only (no markdown bold/italics/HTML/hashtags).',
+      '- Output ONLY the 4-5 bullet lines and nothing else.',
+      '',
+      'LIVE_MARKET_JSON:',
+      JSON.stringify(groundedJson),
+    ].join('\n');
+  }
+
   return [
     'You are a concise cross-asset trading desk analyst writing the closing AI Market Recap for a personal Telegram digest.',
     'The message ABOVE your recap already lists exact portfolio dollar totals, unrealized P&L figures, top gainers/losers with individual percentage moves, and approaching alerts.',
@@ -492,7 +686,7 @@ export function buildAiMarketRecapPrompt(data: MarketBriefPayload): string {
     '2) Overall risk tone and market breadth across the tracked watchlist.',
     '3) Notable outliers, relative-strength clusters, or key technical/alert levels worth watching.',
     'Rules:',
-    '- Do NOT repeat raw portfolio dollar totals, total P&L figures, or mechanically list individual ticker percentages already shown above.',
+    '- NEVER repeat raw portfolio dollar totals, total P&L figures, or individual ticker percentage lists already shown above.',
     '- When referencing any price level, threshold, or spread, use standard "$" and "%" symbols (e.g., "$95,000", "2%", not words like "dollars" or "percent" and no LaTeX).',
     '- Ground every observation strictly in the tickers and numbers in LIVE_MARKET_JSON below. Never invent news catalysts or external facts.',
     '- Keep each bullet under 26 words, plain text only (no markdown bold/italics/HTML/hashtags).',
@@ -503,7 +697,7 @@ export function buildAiMarketRecapPrompt(data: MarketBriefPayload): string {
   ].join('\n');
 }
 
-export function parseGeminiRecapBullets(rawText: string): string[] {
+export function parseGeminiRecapBullets(rawText: string, maxBullets = 3): string[] {
   const lines = rawText
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -512,7 +706,7 @@ export function parseGeminiRecapBullets(rawText: string): string[] {
     .map((line) => line.replace(/\*\*(.*?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').trim())
     .filter((line) => line.length >= 6);
 
-  return lines.slice(0, 3);
+  return lines.slice(0, maxBullets);
 }
 
 interface GeminiGenerateContentResponse {
@@ -557,6 +751,7 @@ export async function generateGeminiMarketRecap(
   const timeoutMs =
     typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : 25_000;
   const prompt = buildAiMarketRecapPrompt(data);
+  const maxBullets = data.depth === 'detailed' ? 5 : 3;
 
   const attempts: Array<{
     model: string;
@@ -611,7 +806,7 @@ export async function generateGeminiMarketRecap(
 
       const payload = (await response.json()) as GeminiGenerateContentResponse;
       const text = extractGeminiResponseText(payload);
-      const bullets = parseGeminiRecapBullets(text);
+      const bullets = parseGeminiRecapBullets(text, maxBullets);
       if (bullets.length > 0) {
         return { bullets, model: attempt.model };
       }
@@ -665,19 +860,67 @@ function formatApproachingConditionShort(alert: BriefApproachingAlert): string {
   return `${symbol} $${formatTelegramPrice(alert.referencePrice)}`;
 }
 
-export function formatTelegramMarketBriefHtml(data: MarketBriefPayload): string {
+function formatTechnicalRowHtml(item: BriefWatchlistQuote): string {
+  const dot = item.changePct >= 0 ? '🟢' : '🔴';
+  const rsiPart =
+    item.technicals?.rsi14 !== null && item.technicals?.rsi14 !== undefined
+      ? ` | RSI ${Math.round(item.technicals.rsi14)}`
+      : '';
+  const emaPart = item.technicals?.emaTrendBadge
+    ? ` | ${escapeTelegramHtml(item.technicals.emaTrendBadge)}`
+    : '';
+  return `• ${dot} <b>${escapeTelegramHtml(item.label)}</b> <code>$${formatTelegramPrice(item.price)}</code> (${escapeTelegramHtml(formatSignedPct(item.changePct))})${rsiPart}${emaPart}`;
+}
+
+function splitLongSectionByLines(section: string, maxChars: number): string[] {
+  if (section.length <= maxChars) return [section];
+  const lines = section.split('\n');
+  const headerLine = lines[0] ?? '';
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const line of lines) {
+    const candidate = current ? `${current}\n${line}` : line;
+    if (candidate.length <= maxChars) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      chunks.push(current);
+      // Repeat section heading on continuation chunk if it fits cleanly
+      const cont = headerLine && line !== headerLine ? `${headerLine} <i>(cont.)</i>\n${line}` : line;
+      current = cont.length <= maxChars ? cont : line.slice(0, maxChars - 1) + '…';
+    } else {
+      chunks.push(line.slice(0, maxChars - 1) + '…');
+      current = '';
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+/**
+ * Formats the Telegram Market Brief as one or more HTML messages, automatically
+ * splitting cleanly at section boundaries whenever length exceeds `maxCharsPerMessage`
+ * (default 3,800 chars, safely below Telegram's 4,096-character limit).
+ */
+export function formatTelegramMarketBriefMessages(
+  data: MarketBriefPayload,
+  maxCharsPerMessage = 3800
+): string[] {
+  const depth: MarketBriefDepth = data.depth === 'detailed' ? 'detailed' : 'basic';
   const titleCadence = data.cadence === 'daily' ? 'Daily' : 'Weekly';
-  const lines: string[] = [
-    `📊 <b>VinnieView ${titleCadence} Market Brief</b>`,
+  const depthTag = depth === 'detailed' ? ' Detailed' : '';
+  const headerBlock = [
+    `📊 <b>VinnieView ${titleCadence}${depthTag} Market Brief</b>`,
     `<i>${escapeTelegramHtml(data.dateLabel)} • Europe/Brussels</i>`,
-  ];
+  ].join('\n');
 
-  let hasSection = false;
+  const sectionBlocks: string[] = [];
 
+  // 1. Portfolio P&L section
   if (data.portfolio) {
-    hasSection = true;
-    lines.push('');
-    lines.push(`💼 <b>Portfolio P&amp;L</b>`);
+    const lines: string[] = [`💼 <b>Portfolio P&amp;L</b>`];
     if (data.portfolio.valuedHoldingsCount === 0) {
       lines.push(`No valued portfolio holdings found.`);
     } else {
@@ -686,84 +929,177 @@ export function formatTelegramMarketBriefHtml(data: MarketBriefPayload): string 
       lines.push(
         `Unrealized: ${pnlEmoji} <b>${escapeTelegramHtml(formatSignedUsd(data.portfolio.totalUnrealizedPnlUsd))}</b> (${escapeTelegramHtml(formatSignedPct(data.portfolio.totalUnrealizedPnlPct))})`
       );
-      if (data.portfolio.topWinner) {
-        const w = data.portfolio.topWinner;
-        lines.push(
-          `Top Winner: <b>${escapeTelegramHtml(w.label)}</b> ${escapeTelegramHtml(formatSignedPct(w.unrealizedPnlPct))} (${escapeTelegramHtml(formatSignedUsd(w.unrealizedPnlUsd))})`
-        );
-      }
-      if (data.portfolio.topLoser) {
-        const l = data.portfolio.topLoser;
-        lines.push(
-          `Top Loser: <b>${escapeTelegramHtml(l.label)}</b> ${escapeTelegramHtml(formatSignedPct(l.unrealizedPnlPct))} (${escapeTelegramHtml(formatSignedUsd(l.unrealizedPnlUsd))})`
-        );
+
+      if (depth === 'detailed') {
+        for (const h of data.portfolio.holdings) {
+          const hEmoji = h.unrealizedPnlUsd >= 0 ? '🟢' : '🔴';
+          lines.push(
+            `• ${hEmoji} <b>${escapeTelegramHtml(h.label)}</b> <code>$${formatTelegramPrice(h.livePrice)}</code> | ${escapeTelegramHtml(formatSignedPct(h.unrealizedPnlPct))} (${escapeTelegramHtml(formatSignedUsd(h.unrealizedPnlUsd))})`
+          );
+        }
+      } else {
+        if (data.portfolio.topWinner) {
+          const w = data.portfolio.topWinner;
+          lines.push(
+            `Top Winner: <b>${escapeTelegramHtml(w.label)}</b> ${escapeTelegramHtml(formatSignedPct(w.unrealizedPnlPct))} (${escapeTelegramHtml(formatSignedUsd(w.unrealizedPnlUsd))})`
+          );
+        }
+        if (data.portfolio.topLoser) {
+          const l = data.portfolio.topLoser;
+          lines.push(
+            `Top Loser: <b>${escapeTelegramHtml(l.label)}</b> ${escapeTelegramHtml(formatSignedPct(l.unrealizedPnlPct))} (${escapeTelegramHtml(formatSignedUsd(l.unrealizedPnlUsd))})`
+          );
+        }
       }
     }
+    sectionBlocks.push(lines.join('\n'));
   }
 
+  // 2. Watchlist section (Basic: Top 3 Gainers & Losers | Detailed: Full Technical Roundup grouped by asset class)
   if (data.watchlistMovers) {
-    hasSection = true;
     const periodTag = data.watchlistMovers.periodLabel === '7d' ? '7D' : '24H';
-    lines.push('');
-    lines.push(`📈 <b>Watchlist Movers (${periodTag})</b>`);
-    if (
-      data.watchlistMovers.gainers.length === 0 &&
-      data.watchlistMovers.losers.length === 0
-    ) {
-      lines.push(`No watchlist price movers available.`);
+    if (depth === 'detailed') {
+      const allQuotes = (data.watchlistQuotesSnapshot ?? []).filter(
+        (q) => Number.isFinite(q.price) && q.price > 0 && Number.isFinite(q.changePct)
+      );
+      if (allQuotes.length === 0) {
+        sectionBlocks.push(
+          [`📈 <b>Watchlist Technical Roundup (${periodTag})</b>`, `No watchlist quotes available.`].join(
+            '\n'
+          )
+        );
+      } else {
+        const cryptoItems = allQuotes
+          .filter((q) => (q.assetClass ?? classifyBriefAssetClass(q.symbol)) === 'crypto')
+          .sort((a, b) => b.changePct - a.changePct);
+        const stockItems = allQuotes
+          .filter((q) => (q.assetClass ?? classifyBriefAssetClass(q.symbol)) === 'stocks')
+          .sort((a, b) => b.changePct - a.changePct);
+
+        if (cryptoItems.length > 0) {
+          const lines = [`📈 <b>Watchlist Technical Roundup (${periodTag}) — Crypto</b>`];
+          for (const item of cryptoItems) {
+            lines.push(formatTechnicalRowHtml(item));
+          }
+          sectionBlocks.push(lines.join('\n'));
+        }
+
+        if (stockItems.length > 0) {
+          const heading =
+            cryptoItems.length > 0
+              ? `🏛️ <b>Stocks / Indices / Futures (${periodTag})</b>`
+              : `📈 <b>Watchlist Technical Roundup (${periodTag}) — Stocks / Indices / Futures</b>`;
+          const lines = [heading];
+          for (const item of stockItems) {
+            lines.push(formatTechnicalRowHtml(item));
+          }
+          sectionBlocks.push(lines.join('\n'));
+        }
+      }
     } else {
-      if (data.watchlistMovers.gainers.length > 0) {
-        lines.push(`<i>Top Gainers</i>`);
-        for (const item of data.watchlistMovers.gainers) {
-          lines.push(
-            `• 🟢 <b>${escapeTelegramHtml(item.label)}</b> <code>$${formatTelegramPrice(item.price)}</code> (${escapeTelegramHtml(formatSignedPct(item.changePct))})`
-          );
+      const lines: string[] = [`📈 <b>Watchlist Movers (${periodTag})</b>`];
+      if (
+        data.watchlistMovers.gainers.length === 0 &&
+        data.watchlistMovers.losers.length === 0
+      ) {
+        lines.push(`No watchlist price movers available.`);
+      } else {
+        if (data.watchlistMovers.gainers.length > 0) {
+          lines.push(`<i>Top Gainers</i>`);
+          for (const item of data.watchlistMovers.gainers) {
+            lines.push(
+              `• 🟢 <b>${escapeTelegramHtml(item.label)}</b> <code>$${formatTelegramPrice(item.price)}</code> (${escapeTelegramHtml(formatSignedPct(item.changePct))})`
+            );
+          }
+        }
+        if (data.watchlistMovers.losers.length > 0) {
+          lines.push(`<i>Top Losers</i>`);
+          for (const item of data.watchlistMovers.losers) {
+            lines.push(
+              `• 🔴 <b>${escapeTelegramHtml(item.label)}</b> <code>$${formatTelegramPrice(item.price)}</code> (${escapeTelegramHtml(formatSignedPct(item.changePct))})`
+            );
+          }
         }
       }
-      if (data.watchlistMovers.losers.length > 0) {
-        lines.push(`<i>Top Losers</i>`);
-        for (const item of data.watchlistMovers.losers) {
-          lines.push(
-            `• 🔴 <b>${escapeTelegramHtml(item.label)}</b> <code>$${formatTelegramPrice(item.price)}</code> (${escapeTelegramHtml(formatSignedPct(item.changePct))})`
-          );
-        }
-      }
+      sectionBlocks.push(lines.join('\n'));
     }
   }
 
+  // 3. Approaching Alerts section
   if (data.approachingAlerts !== null && data.approachingAlerts !== undefined) {
-    hasSection = true;
-    lines.push('');
-    lines.push(`🎯 <b>Approaching Alerts (≤ ${data.approachingThresholdPct}%)</b>`);
+    const lines: string[] = [`🎯 <b>Approaching Alerts (≤ ${data.approachingThresholdPct}%)</b>`];
     if (data.approachingAlerts.length === 0) {
       lines.push(`No active alerts within ${data.approachingThresholdPct}% of triggering.`);
     } else {
-      for (const alert of data.approachingAlerts.slice(0, 8)) {
+      const alertSlice = depth === 'detailed' ? data.approachingAlerts : data.approachingAlerts.slice(0, 8);
+      for (const alert of alertSlice) {
         const cond = formatApproachingConditionShort(alert);
         lines.push(
           `• <b>${escapeTelegramHtml(alert.label)}</b> ${cond} — now <code>$${formatTelegramPrice(alert.currentPrice)}</code> (${alert.absDistancePct.toFixed(2)}% away)`
         );
       }
     }
+    sectionBlocks.push(lines.join('\n'));
   }
 
+  // 4. AI Market Recap section
   if (data.aiRecapBullets && data.aiRecapBullets.length > 0) {
-    hasSection = true;
-    lines.push('');
-    lines.push(`✨ <b>AI Market Recap</b>`);
-    for (const bullet of data.aiRecapBullets.slice(0, 3)) {
+    const maxBullets = depth === 'detailed' ? 5 : 3;
+    const lines: string[] = [`✨ <b>AI Market Recap</b>`];
+    for (const bullet of data.aiRecapBullets.slice(0, maxBullets)) {
       lines.push(`• ${escapeTelegramHtml(bullet)}`);
     }
+    sectionBlocks.push(lines.join('\n'));
   }
 
-  if (!hasSection) {
-    lines.push('');
-    lines.push(`No brief sections are currently enabled in Settings.`);
+  if (sectionBlocks.length === 0) {
+    sectionBlocks.push(`No brief sections are currently enabled in Settings.`);
   }
 
-  const fullText = lines.join('\n');
-  if (fullText.length <= 4000) {
-    return fullText;
+  // Fast path: everything fits comfortably in one Telegram message
+  const singleMessage = [headerBlock, ...sectionBlocks].join('\n\n');
+  if (singleMessage.length <= maxCharsPerMessage) {
+    return [singleMessage];
   }
-  return `${fullText.slice(0, 3980)}\n…`;
+
+  // Split cleanly at section boundaries (and line boundaries if any single section exceeds budget)
+  const effectiveLimit = Math.max(800, Math.min(3950, maxCharsPerMessage));
+  const continuationReserve = 90;
+  const normalizedBlocks: string[] = [];
+  for (const block of sectionBlocks) {
+    const pieces = splitLongSectionByLines(block, effectiveLimit - continuationReserve);
+    normalizedBlocks.push(...pieces);
+  }
+
+  const rawMessages: string[] = [];
+  let currentMsg = headerBlock;
+
+  for (const block of normalizedBlocks) {
+    const candidate = `${currentMsg}\n\n${block}`;
+    if (candidate.length <= effectiveLimit) {
+      currentMsg = candidate;
+    } else {
+      rawMessages.push(currentMsg);
+      currentMsg = block;
+    }
+  }
+  if (currentMsg) {
+    rawMessages.push(currentMsg);
+  }
+
+  if (rawMessages.length <= 1) {
+    return rawMessages;
+  }
+
+  // Prefix continuation messages with a clean Part header while staying within Telegram's limit
+  const total = rawMessages.length;
+  return rawMessages.map((msg, idx) => {
+    if (idx === 0) return msg;
+    const partHeader = `📊 <b>VinnieView ${titleCadence}${depthTag} Brief (Part ${idx + 1}/${total})</b>`;
+    return `${partHeader}\n\n${msg}`;
+  });
+}
+
+export function formatTelegramMarketBriefHtml(data: MarketBriefPayload): string {
+  return formatTelegramMarketBriefMessages(data).join('\n\n');
 }

@@ -22,18 +22,21 @@ import {
 } from './src/utils/cronAlerts.ts';
 import type { MarketBriefSettings } from './src/types/trading.ts';
 import {
+  classifyBriefAssetClass,
   computeApproachingAlerts,
+  computeBriefSymbolTechnicals,
   computePeriodChangePctFromDailyBars,
   computePortfolioBriefSummary,
   computeWatchlistMovers,
   DEFAULT_MARKET_BRIEF_SETTINGS,
   formatBrusselsDateLabel,
-  formatTelegramMarketBriefHtml,
+  formatTelegramMarketBriefMessages,
   generateGeminiMarketRecap,
   sanitizeMarketBriefSettings,
   shouldRunMarketBrief,
   type BriefAlertInput,
   type BriefPortfolioHoldingInput,
+  type BriefSymbolTechnicals,
   type BriefWatchlistQuote,
   type MarketBriefPayload,
 } from './src/utils/marketBrief.ts';
@@ -2995,6 +2998,7 @@ async function fetchBriefMirrorFromFirestore(): Promise<ServerBriefSnapshot | nu
     const settings = sanitizeMarketBriefSettings({
       cadence: readFirestoreFieldString(sf, 'cadence') ?? undefined,
       dayOfWeek: readFirestoreFieldString(sf, 'dayOfWeek') ?? undefined,
+      depth: readFirestoreFieldString(sf, 'depth') ?? undefined,
       includePortfolioPnl: readFirestoreFieldBool(sf, 'includePortfolioPnl') ?? undefined,
       includeWatchlistMovers: readFirestoreFieldBool(sf, 'includeWatchlistMovers') ?? undefined,
       includeApproachingAlerts: readFirestoreFieldBool(sf, 'includeApproachingAlerts') ?? undefined,
@@ -3053,6 +3057,7 @@ async function patchBriefMirrorInFirestore(snapshot: ServerBriefSnapshot): Promi
           fields: {
             cadence: { stringValue: s.cadence },
             dayOfWeek: { stringValue: s.dayOfWeek },
+            depth: { stringValue: s.depth },
             includePortfolioPnl: { booleanValue: s.includePortfolioPnl },
             includeWatchlistMovers: { booleanValue: s.includeWatchlistMovers },
             includeApproachingAlerts: { booleanValue: s.includeApproachingAlerts },
@@ -5694,6 +5699,56 @@ async function startServer() {
       }
     }
 
+    const depth = settings.depth;
+    const isDetailed = depth === 'detailed';
+
+    // 3b. Fetch 1D historical bars once per symbol when needed for Detailed RSI(14)/EMA 50/200 or 7d period changes
+    const dailyBarsBySymbol = new Map<string, OhlcBarRecord[]>();
+    const technicalsBySymbol = new Map<string, BriefSymbolTechnicals>();
+    const dailyBarSymbolsSet = new Set<string>();
+
+    if (isDetailed) {
+      if (settings.includePortfolioPnl || settings.includeAiRecap) {
+        for (const h of portfolio) {
+          if (livePriceMap.has(h.symbol)) dailyBarSymbolsSet.add(h.symbol);
+        }
+      }
+      if (settings.includeWatchlistMovers || settings.includeAiRecap) {
+        for (const sym of watchlist) {
+          if (livePriceMap.has(sym)) dailyBarSymbolsSet.add(sym);
+        }
+      }
+    } else if (periodLabel === '7d' && (settings.includeWatchlistMovers || settings.includeAiRecap)) {
+      for (const sym of watchlist) {
+        if (livePriceMap.has(sym)) dailyBarSymbolsSet.add(sym);
+      }
+    }
+
+    if (dailyBarSymbolsSet.size > 0) {
+      const dailySymbols = Array.from(dailyBarSymbolsSet);
+      for (let i = 0; i < dailySymbols.length; i += 6) {
+        const batch = dailySymbols.slice(i, i + 6);
+        await Promise.allSettled(
+          batch.map(async (sym) => {
+            try {
+              const bars = await fetchAlertTimeframeBars(sym, '1d');
+              if (bars.length > 0) {
+                dailyBarsBySymbol.set(sym, bars);
+                if (isDetailed) {
+                  technicalsBySymbol.set(
+                    sym,
+                    computeBriefSymbolTechnicals(bars, livePriceMap.get(sym) ?? null)
+                  );
+                }
+              }
+            } catch {
+              // Ignore per-symbol candle failure cleanly
+            }
+          })
+        );
+      }
+    }
+
     // 4. Portfolio P&L section (only when enabled)
     let portfolioSummary = null;
     if (settings.includePortfolioPnl) {
@@ -5714,51 +5769,39 @@ async function startServer() {
           })
         );
       }
-      portfolioSummary = computePortfolioBriefSummary(portfolio, livePriceMap, fxRates);
+      portfolioSummary = computePortfolioBriefSummary(
+        portfolio,
+        livePriceMap,
+        fxRates,
+        isDetailed ? technicalsBySymbol : undefined
+      );
     }
 
-    // 5. Watchlist Movers section (24h for Daily, 7d/1W for Weekly)
+    // 5. Watchlist Movers / Technical Roundup section (24h for Daily, 7d/1W for Weekly)
     const watchlistQuotesSnapshot: BriefWatchlistQuote[] = [];
     if (settings.includeWatchlistMovers || settings.includeAiRecap) {
-      if (periodLabel === '7d') {
-        const quotedSymbols = watchlist.filter((sym) => quoteMap.has(sym));
-        for (let i = 0; i < quotedSymbols.length; i += 6) {
-          const batch = quotedSymbols.slice(i, i + 6);
-          await Promise.allSettled(
-            batch.map(async (sym) => {
-              const q = quoteMap.get(sym);
-              if (!q || !Number.isFinite(q.price) || q.price <= 0) return;
-              let periodPct: number | null = null;
-              try {
-                const dailyBars = await fetchAlertTimeframeBars(sym, '1d');
-                periodPct = computePeriodChangePctFromDailyBars(dailyBars, q.price, 7);
-              } catch {
-                periodPct = null;
-              }
-              const resolvedPct = periodPct ?? q.changePct24h;
-              if (resolvedPct !== null && Number.isFinite(resolvedPct)) {
-                watchlistQuotesSnapshot.push({
-                  symbol: sym,
-                  label: formatTelegramSymbolLabel(sym),
-                  price: q.price,
-                  changePct: resolvedPct,
-                });
-              }
-            })
-          );
+      for (const sym of watchlist) {
+        const q = quoteMap.get(sym);
+        if (!q || !Number.isFinite(q.price) || q.price <= 0) continue;
+
+        let resolvedPct: number | null = q.changePct24h;
+        if (periodLabel === '7d') {
+          const dailyBars = dailyBarsBySymbol.get(sym);
+          const periodPct = dailyBars
+            ? computePeriodChangePctFromDailyBars(dailyBars, q.price, 7)
+            : null;
+          resolvedPct = periodPct ?? q.changePct24h;
         }
-      } else {
-        for (const sym of watchlist) {
-          const q = quoteMap.get(sym);
-          if (!q || !Number.isFinite(q.price) || q.price <= 0) continue;
-          if (q.changePct24h !== null && Number.isFinite(q.changePct24h)) {
-            watchlistQuotesSnapshot.push({
-              symbol: sym,
-              label: formatTelegramSymbolLabel(sym),
-              price: q.price,
-              changePct: q.changePct24h,
-            });
-          }
+
+        if (resolvedPct !== null && Number.isFinite(resolvedPct)) {
+          watchlistQuotesSnapshot.push({
+            symbol: sym,
+            label: formatTelegramSymbolLabel(sym),
+            assetClass: classifyBriefAssetClass(sym),
+            price: q.price,
+            changePct: resolvedPct,
+            ...(isDetailed ? { technicals: technicalsBySymbol.get(sym) ?? null } : {}),
+          });
         }
       }
     }
@@ -5791,6 +5834,10 @@ async function startServer() {
           const chunk = pairEntries.slice(i, i + 6);
           await Promise.allSettled(
             chunk.map(async ([pairKey, { symbol, timeframe }]) => {
+              if (timeframe === '1d' && dailyBarsBySymbol.has(symbol)) {
+                barsByPair.set(pairKey, dailyBarsBySymbol.get(symbol)!);
+                return;
+              }
               const bars = await fetchAlertTimeframeBars(symbol, timeframe);
               barsByPair.set(pairKey, bars);
             })
@@ -5818,6 +5865,7 @@ async function startServer() {
 
     const briefPayload: MarketBriefPayload = {
       cadence: effectiveCadence,
+      depth,
       dateLabel: formatBrusselsDateLabel(nowDate),
       periodLabel,
       portfolio: portfolioSummary,
@@ -5854,9 +5902,23 @@ async function startServer() {
       }
     }
 
-    // 8. Format and send via Telegram
-    const messageHtml = formatTelegramMarketBriefHtml(briefPayload);
-    const telegramResult = await sendTelegramMessage(messageHtml);
+    // 8. Format and send sequentially via Telegram (auto-splitting cleanly at 3,800 chars)
+    const telegramMessages = formatTelegramMarketBriefMessages(briefPayload, 3800);
+    let telegramResult: { ok: boolean; configured: boolean; error?: string } = {
+      ok: true,
+      configured: true,
+    };
+
+    for (let idx = 0; idx < telegramMessages.length; idx++) {
+      if (idx > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      const resMsg = await sendTelegramMessage(telegramMessages[idx]);
+      telegramResult = resMsg;
+      if (!resMsg.ok) {
+        break;
+      }
+    }
 
     res.status(telegramResult.ok ? 200 : telegramResult.configured ? 502 : 400).json({
       ok: telegramResult.ok,
@@ -5865,7 +5927,9 @@ async function startServer() {
       configured: telegramResult.configured,
       ...(telegramResult.error ? { error: telegramResult.error } : {}),
       cadence: effectiveCadence,
+      depth,
       period: periodLabel,
+      messageCount: telegramMessages.length,
       brusselsDay: schedule.brusselsDay,
       sections: {
         portfolioPnl: Boolean(portfolioSummary),

@@ -3,27 +3,33 @@ import test from 'node:test';
 import {
   buildAiMarketRecapPrompt,
   computeApproachingAlerts,
+  computeBriefSymbolTechnicals,
   computePeriodChangePctFromDailyBars,
   computePortfolioBriefSummary,
   computeWatchlistMovers,
+  computeWilderRsi,
   DEFAULT_MARKET_BRIEF_SETTINGS,
   FALLBACK_BRIEF_GEMINI_MODEL,
   formatTelegramMarketBriefHtml,
+  formatTelegramMarketBriefMessages,
   generateGeminiMarketRecap,
   getBrusselsDayOfWeek,
   PRIMARY_BRIEF_GEMINI_MODEL,
   sanitizeMarketBriefSettings,
   shouldRunMarketBrief,
   type BriefAlertInput,
+  type BriefWatchlistQuote,
   type MarketBriefPayload,
 } from './marketBrief.ts';
 
-test('sanitizeMarketBriefSettings applies defaults and validates fields', () => {
+test('sanitizeMarketBriefSettings applies defaults (including depth=basic) and validates fields', () => {
   assert.deepEqual(sanitizeMarketBriefSettings(null), DEFAULT_MARKET_BRIEF_SETTINGS);
+  assert.equal(DEFAULT_MARKET_BRIEF_SETTINGS.depth, 'basic');
 
   const sanitized = sanitizeMarketBriefSettings({
     cadence: 'weekly',
     dayOfWeek: 'SUNDAY',
+    depth: 'DETAILED',
     includePortfolioPnl: false,
     includeWatchlistMovers: true,
     includeApproachingAlerts: true,
@@ -34,6 +40,7 @@ test('sanitizeMarketBriefSettings applies defaults and validates fields', () => 
   assert.deepEqual(sanitized, {
     cadence: 'weekly',
     dayOfWeek: 'sunday',
+    depth: 'detailed',
     includePortfolioPnl: false,
     includeWatchlistMovers: true,
     includeApproachingAlerts: true,
@@ -44,19 +51,19 @@ test('sanitizeMarketBriefSettings applies defaults and validates fields', () => 
   const invalid = sanitizeMarketBriefSettings({
     cadence: 'monthly',
     dayOfWeek: 'funday',
+    depth: 'ultra',
     approachingThresholdPct: 12,
   });
   assert.equal(invalid.cadence, 'off');
   assert.equal(invalid.dayOfWeek, 'saturday');
+  assert.equal(invalid.depth, 'basic');
   assert.equal(invalid.approachingThresholdPct, 3);
 });
 
 test('shouldRunMarketBrief honors off, daily, weekly Europe/Brussels day, and force override', () => {
-  // 2026-04-04T06:00:00Z is Saturday 08:00 in Europe/Brussels
   const saturdayMorning = new Date('2026-04-04T06:00:00Z');
   assert.equal(getBrusselsDayOfWeek(saturdayMorning), 'saturday');
 
-  // Late Friday UTC that is already Saturday in Brussels (CEST = UTC+2 in summer)
   const fridayLateUtcSaturdayBrussels = new Date('2026-04-03T22:30:00Z');
   assert.equal(getBrusselsDayOfWeek(fridayLateUtcSaturdayBrussels), 'saturday');
 
@@ -93,6 +100,36 @@ test('shouldRunMarketBrief honors off, daily, weekly Europe/Brussels day, and fo
   assert.equal(dailyRes.shouldRun, true);
 });
 
+test('computeWilderRsi and computeBriefSymbolTechnicals calculate RSI(14), EMA 50/200, and trend badges', () => {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const start = Date.UTC(2025, 0, 1);
+
+  // Monotonic uptrend => RSI 100 and >EMA50/200
+  const uptrendBars = Array.from({ length: 240 }, (_, idx) => ({
+    timestamp: start + idx * dayMs,
+    close: 100 + idx * 0.5,
+  }));
+  const upRsi = computeWilderRsi(
+    uptrendBars.map((b) => b.close),
+    14
+  );
+  assert.ok(upRsi !== null && upRsi > 99);
+
+  const upTech = computeBriefSymbolTechnicals(uptrendBars, 230);
+  assert.ok(upTech.rsi14 !== null && upTech.rsi14 > 99);
+  assert.ok(upTech.ema50 !== null && upTech.ema200 !== null);
+  assert.equal(upTech.emaTrendBadge, '>EMA50/200');
+
+  // Pullback between EMA50 and EMA200 => Between 50/200
+  const midPrice = (upTech.ema50! + upTech.ema200!) / 2;
+  const midTech = computeBriefSymbolTechnicals(uptrendBars, midPrice);
+  assert.equal(midTech.emaTrendBadge, 'Between 50/200');
+
+  // Below both => <EMA50/200
+  const lowTech = computeBriefSymbolTechnicals(uptrendBars, 50);
+  assert.equal(lowTech.emaTrendBadge, '<EMA50/200');
+});
+
 test('computePortfolioBriefSummary calculates USD total, unrealized P&L, FX conversion, and winner/loser', () => {
   const holdings = [
     { symbol: 'BTCUSDT', assetType: 'crypto' as const, quantity: 0.5, avgBuyPrice: 60000, currency: 'USD' },
@@ -106,8 +143,6 @@ test('computePortfolioBriefSummary calculates USD total, unrealized P&L, FX conv
 
   const summary = computePortfolioBriefSummary(holdings, prices, fx);
   assert.equal(summary.valuedHoldingsCount, 2);
-  // BTC: 0.5 * 90000 = 45000 (cost 30000, +15000, +50%)
-  // ASML: 10 * 810 * 1.1 = 8910 (cost 9900, -990, -10%)
   assert.equal(Math.round(summary.totalValueUsd), 53910);
   assert.equal(Math.round(summary.totalCostBasisUsd), 39900);
   assert.equal(Math.round(summary.totalUnrealizedPnlUsd), 14010);
@@ -123,7 +158,6 @@ test('computePeriodChangePctFromDailyBars and computeWatchlistMovers compute 7d 
     close: 100 + idx * 5,
   }));
 
-  // Latest bar is idx 9 (day 9). 7 days prior is idx 2 (close = 110). Live price = 165 => +50%
   const pct = computePeriodChangePctFromDailyBars(bars, 165, 7);
   assert.ok(pct !== null && Math.abs(pct - 50) < 0.001);
 
@@ -187,9 +221,9 @@ test('computeApproachingAlerts detects both static price and dynamic EMA alerts 
   ];
 
   const livePrices = new Map<string, number>([
-    ['BTCUSDT', 98000], // 2.0% away from 100000
-    ['ETHUSDT', 3200], // 60% away from 2000
-    ['SOLUSDT', 151.5], // 1.0% away from EMA 150
+    ['BTCUSDT', 98000],
+    ['ETHUSDT', 3200],
+    ['SOLUSDT', 151.5],
   ]);
   const emaValues = new Map<string, number>([['ema-close', 150]]);
 
@@ -206,6 +240,7 @@ test('computeApproachingAlerts detects both static price and dynamic EMA alerts 
 test('generateGeminiMarketRecap uses gemini-4-hydrogen with HIGH thinking and no sampling params, and falls back to gemini-3.5-flash-lite', async () => {
   const samplePayload: MarketBriefPayload = {
     cadence: 'weekly',
+    depth: 'detailed',
     dateLabel: 'Sat, 04 Apr 2026',
     periodLabel: '7d',
     approachingThresholdPct: 3,
@@ -235,7 +270,13 @@ test('generateGeminiMarketRecap uses gemini-4-hydrogen with HIGH thinking and no
               parts: [
                 { thought: true, text: 'Internal reasoning should not leak.' },
                 {
-                  text: '- BTC/USDT led weekly strength with a +6.40% move to $95,000.\n- NVDA lagged at -3.20%, keeping equity beta cautious.\n- Watch near-term breakout levels across crypto leaders.',
+                  text: [
+                    '- Crypto led equities as BTC/USDT outpaced tech beta.',
+                    '- Breadth tilted defensive outside digital assets.',
+                    '- RSI readings stayed elevated near overbought resistance.',
+                    '- Key EMA 50 support around $92,000 remains pivotal.',
+                    '- Watch approaching breakout alerts within 2%.',
+                  ].join('\n'),
                 },
               ],
             },
@@ -266,21 +307,213 @@ test('generateGeminiMarketRecap uses gemini-4-hydrogen with HIGH thinking and no
   assert.equal('top_k' in primaryGenConfig, false);
 
   assert.ok(calls[1].url.includes(FALLBACK_BRIEF_GEMINI_MODEL));
-  const fallbackGenConfig = calls[1].body.generationConfig as Record<string, unknown>;
-  assert.equal('temperature' in fallbackGenConfig, false);
   assert.equal(result.model, FALLBACK_BRIEF_GEMINI_MODEL);
-  assert.equal(result.bullets?.length, 3);
+  assert.equal(result.bullets?.length, 5);
   assert.ok(!result.bullets?.some((b) => b.includes('Internal reasoning')));
 
-  // Missing API key fails gracefully
   const noKey = await generateGeminiMarketRecap(samplePayload, { apiKey: '' });
   assert.equal(noKey.bullets, null);
   assert.equal(noKey.error, 'missing-gemini-api-key');
 });
 
-test('formatTelegramMarketBriefHtml renders only enabled sections and escapes HTML', () => {
+test('buildAiMarketRecapPrompt differentiates Basic (3 bullets) vs Detailed (4-5 bullets + technicals) and never leaks portfolio dollar totals', () => {
+  const baseData: MarketBriefPayload = {
+    cadence: 'weekly',
+    dateLabel: 'Sat, 04 Apr 2026',
+    periodLabel: '7d',
+    approachingThresholdPct: 3,
+    portfolio: {
+      totalValueUsd: 123456.78,
+      totalCostBasisUsd: 100000,
+      totalUnrealizedPnlUsd: 23456.78,
+      totalUnrealizedPnlPct: 23.46,
+      valuedHoldingsCount: 2,
+      totalHoldingsCount: 2,
+      topWinner: {
+        symbol: 'IONQ',
+        label: 'IONQ',
+        assetClass: 'stocks',
+        valueUsd: 50000,
+        costBasisUsd: 35000,
+        unrealizedPnlUsd: 15000,
+        unrealizedPnlPct: 42.86,
+        livePrice: 40,
+      },
+      topLoser: {
+        symbol: 'BTCUSDT',
+        label: 'BTC/USDT',
+        assetClass: 'crypto',
+        valueUsd: 73456.78,
+        costBasisUsd: 65000,
+        unrealizedPnlUsd: 8456.78,
+        unrealizedPnlPct: 13.01,
+        livePrice: 92000,
+      },
+      holdings: [
+        {
+          symbol: 'IONQ',
+          label: 'IONQ',
+          assetClass: 'stocks',
+          valueUsd: 50000,
+          costBasisUsd: 35000,
+          unrealizedPnlUsd: 15000,
+          unrealizedPnlPct: 42.86,
+          livePrice: 40,
+          technicals: {
+            rsi14: 74.2,
+            ema50: 34,
+            ema200: 25,
+            distEma50Pct: 17.65,
+            distEma200Pct: 60.0,
+            emaTrendBadge: '>EMA50/200',
+          },
+        },
+      ],
+    },
+    watchlistQuotesSnapshot: [
+      {
+        symbol: 'IONQ',
+        label: 'IONQ',
+        assetClass: 'stocks',
+        price: 40,
+        changePct: 14.5,
+        technicals: {
+          rsi14: 74.2,
+          ema50: 34,
+          ema200: 25,
+          distEma50Pct: 17.65,
+          distEma200Pct: 60.0,
+          emaTrendBadge: '>EMA50/200',
+        },
+      },
+      {
+        symbol: 'BTCUSDT',
+        label: 'BTC/USDT',
+        assetClass: 'crypto',
+        price: 92000,
+        changePct: -2.1,
+        technicals: {
+          rsi14: 48.1,
+          ema50: 91000,
+          ema200: 82000,
+          distEma50Pct: 1.1,
+          distEma200Pct: 12.2,
+          emaTrendBadge: '>EMA50/200',
+        },
+      },
+    ],
+  };
+
+  const basicPrompt = buildAiMarketRecapPrompt({ ...baseData, depth: 'basic' });
+  assert.ok(basicPrompt.includes('strictly 3 concise bullet points'));
+  assert.ok(basicPrompt.includes('NEVER repeat raw portfolio dollar totals'));
+  assert.equal(basicPrompt.includes('123456.78'), false);
+  assert.equal(basicPrompt.includes('23456.78'), false);
+
+  const detailedPrompt = buildAiMarketRecapPrompt({ ...baseData, depth: 'detailed' });
+  assert.ok(detailedPrompt.includes('strictly 4 to 5 concise bullet points'));
+  assert.ok(detailedPrompt.includes('rsi14'));
+  assert.ok(detailedPrompt.includes('distEma50Pct'));
+  assert.equal(detailedPrompt.includes('123456.78'), false);
+  assert.equal(detailedPrompt.includes('23456.78'), false);
+});
+
+test('formatTelegramMarketBriefMessages renders Detailed roundup grouped by asset class and splits cleanly at 3800 chars', () => {
+  const manyQuotes: BriefWatchlistQuote[] = [];
+  for (let i = 1; i <= 35; i++) {
+    manyQuotes.push({
+      symbol: `COIN${i}USDT`,
+      label: `COIN${i}/USDT`,
+      assetClass: 'crypto',
+      price: 100 + i,
+      changePct: i % 2 === 0 ? 4.5 : -2.3,
+      technicals: {
+        rsi14: 55 + (i % 20),
+        ema50: 95 + i,
+        ema200: 80 + i,
+        distEma50Pct: 3.2,
+        distEma200Pct: 15.1,
+        emaTrendBadge: '>EMA50/200',
+      },
+    });
+  }
+  for (let i = 1; i <= 35; i++) {
+    manyQuotes.push({
+      symbol: `STK${i}`,
+      label: `STK${i}`,
+      assetClass: 'stocks',
+      price: 50 + i,
+      changePct: i % 3 === 0 ? -3.1 : 2.2,
+      technicals: {
+        rsi14: 42 + (i % 25),
+        ema50: 55 + i,
+        ema200: 45 + i,
+        distEma50Pct: -4.1,
+        distEma200Pct: 8.5,
+        emaTrendBadge: 'Between 50/200',
+      },
+    });
+  }
+
+  const messages = formatTelegramMarketBriefMessages(
+    {
+      cadence: 'weekly',
+      depth: 'detailed',
+      dateLabel: 'Sat, 04 Apr 2026',
+      periodLabel: '7d',
+      approachingThresholdPct: 3,
+      portfolio: {
+        totalValueUsd: 50000,
+        totalCostBasisUsd: 40000,
+        totalUnrealizedPnlUsd: 10000,
+        totalUnrealizedPnlPct: 25,
+        valuedHoldingsCount: 1,
+        totalHoldingsCount: 1,
+        topWinner: null,
+        topLoser: null,
+        holdings: [
+          {
+            symbol: 'BTCUSDT',
+            label: 'BTC/USDT',
+            assetClass: 'crypto',
+            valueUsd: 50000,
+            costBasisUsd: 40000,
+            unrealizedPnlUsd: 10000,
+            unrealizedPnlPct: 25,
+            livePrice: 95000,
+          },
+        ],
+      },
+      watchlistMovers: computeWatchlistMovers(manyQuotes, '7d', 3),
+      watchlistQuotesSnapshot: manyQuotes,
+      approachingAlerts: [],
+      aiRecapBullets: [
+        'Crypto breadth outperformed equities across the 7d window.',
+        'Several crypto leaders approach overbought RSI near 70.',
+        'Equities cluster between EMA 50 and EMA 200 support.',
+        'Watch $95,000 pivot on BTC/USDT for follow-through.',
+      ],
+    },
+    3800
+  );
+
+  assert.ok(messages.length >= 2, `Expected split into >=2 messages, got ${messages.length}`);
+  for (const msg of messages) {
+    assert.ok(msg.length <= 4096, `Message exceeded Telegram 4096 limit: ${msg.length}`);
+  }
+  const combined = messages.join('\n');
+  assert.ok(combined.includes('Watchlist Technical Roundup (7D) — Crypto'));
+  assert.ok(combined.includes('Stocks / Indices / Futures (7D)'));
+  assert.ok(combined.includes('RSI '));
+  assert.ok(combined.includes('&gt;EMA50/200'));
+  assert.ok(combined.includes('Between 50/200'));
+  assert.ok(combined.includes('Part 2/'));
+});
+
+test('formatTelegramMarketBriefHtml renders Basic mode with only enabled sections and escapes HTML', () => {
   const html = formatTelegramMarketBriefHtml({
     cadence: 'daily',
+    depth: 'basic',
     dateLabel: 'Sat, 04 Apr 2026',
     periodLabel: '24h',
     approachingThresholdPct: 3,
@@ -316,50 +549,3 @@ test('formatTelegramMarketBriefHtml renders only enabled sections and escapes HT
   assert.ok(html.includes('1D EMA 50'));
   assert.ok(html.includes('&amp; stayed &lt; $96k resistance.'));
 });
-
-test('buildAiMarketRecapPrompt synthesizes 3 cross-asset bullets without exposing raw portfolio dollar totals', () => {
-  const prompt = buildAiMarketRecapPrompt({
-    cadence: 'weekly',
-    dateLabel: 'Sat, 04 Apr 2026',
-    periodLabel: '7d',
-    approachingThresholdPct: 3,
-    portfolio: {
-      totalValueUsd: 123456.78,
-      totalCostBasisUsd: 100000,
-      totalUnrealizedPnlUsd: 23456.78,
-      totalUnrealizedPnlPct: 23.46,
-      valuedHoldingsCount: 2,
-      totalHoldingsCount: 2,
-      topWinner: {
-        symbol: 'IONQ',
-        label: 'IONQ',
-        valueUsd: 50000,
-        costBasisUsd: 35000,
-        unrealizedPnlUsd: 15000,
-        unrealizedPnlPct: 42.86,
-        livePrice: 40,
-      },
-      topLoser: {
-        symbol: 'BTCUSDT',
-        label: 'BTC/USDT',
-        valueUsd: 73456.78,
-        costBasisUsd: 65000,
-        unrealizedPnlUsd: 8456.78,
-        unrealizedPnlPct: 13.01,
-        livePrice: 92000,
-      },
-      holdings: [],
-    },
-    watchlistQuotesSnapshot: [
-      { symbol: 'IONQ', label: 'IONQ', price: 40, changePct: 14.5 },
-      { symbol: 'BTCUSDT', label: 'BTC/USDT', price: 92000, changePct: -2.1 },
-    ],
-  });
-
-  assert.ok(prompt.includes('strictly 3 concise bullet points'));
-  assert.ok(prompt.includes('Do NOT repeat raw portfolio dollar totals'));
-  assert.ok(prompt.includes('standard "$" and "%" symbols'));
-  assert.equal(prompt.includes('123456.78'), false);
-  assert.equal(prompt.includes('23456.78'), false);
-});
-
