@@ -16,6 +16,11 @@ import {
   formatVolume,
   getDefaultCurrencyForSymbol,
   inferPricePrecision,
+  isDexSymbol,
+  isKrakenSymbol,
+  isKucoinSymbol,
+  isOkxSymbol,
+  isStockSymbol,
   shortenAddress,
 } from '../utils/market';
 import {
@@ -83,6 +88,31 @@ const POPULAR_STOCK_PICKS: StockSearchResult[] = [
   },
 ];
 
+type AssetPickerTab = 'crypto' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'stock';
+
+function inferAssetTabForHolding(holding?: PortfolioHolding): AssetPickerTab {
+  if (!holding) return 'crypto';
+  if (holding.assetType === 'stock' || isStockSymbol(holding.symbol)) return 'stock';
+  if (isDexSymbol(holding.symbol)) return 'dex';
+  if (isKrakenSymbol(holding.symbol)) return 'kraken';
+  if (isKucoinSymbol(holding.symbol)) return 'kucoin';
+  if (isOkxSymbol(holding.symbol)) return 'okx';
+  return 'crypto';
+}
+
+function getModalSessionKey(modal: PortfolioModalState): string | null {
+  switch (modal.kind) {
+    case 'none':
+      return null;
+    case 'addTransaction':
+      return `addTransaction:${modal.prefillHolding?.id ?? 'new'}`;
+    case 'editTransaction':
+      return `editTransaction:${modal.holding.id}:${modal.transaction.id}`;
+    case 'editHolding':
+      return `editHolding:${modal.holding.id}`;
+  }
+}
+
 function toDateTimeLocalString(tsMs: number): string {
   const date = tsMs > 0 ? new Date(tsMs) : new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -104,9 +134,7 @@ export function PortfolioTransactionModal({
   onUpdateHolding,
 }: PortfolioTransactionModalProps) {
   const [assetSearch, setAssetSearch] = useState('');
-  const [assetTab, setAssetTab] = useState<'crypto' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'stock'>(
-    'crypto'
-  );
+  const [assetTab, setAssetTab] = useState<AssetPickerTab>('crypto');
   const [pickedAsset, setPickedAsset] = useState<PickedAsset | null>(null);
   const [stockResults, setStockResults] = useState<StockSearchResult[]>([]);
   const [dexResults, setDexResults] = useState<MarketPair[]>([]);
@@ -122,24 +150,48 @@ export function PortfolioTransactionModal({
   const [formError, setFormError] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const quotesRef = useRef(quotes);
+  quotesRef.current = quotes;
+  const dexPairsRef = useRef(dexPairs);
+  dexPairsRef.current = dexPairs;
+  const modalRef = useRef(modal);
+  modalRef.current = modal;
+  const lastInitializedSessionRef = useRef<string | null>(null);
 
-  // Sync form defaults whenever modal opens or changes target
+  const modalSessionKey = getModalSessionKey(modal);
+
+  // Initialize form defaults STRICTLY ONCE when the modal transitions from closed -> open
+  // or when the target holding/transaction ID explicitly changes.
+  // Never re-run on live quote ticks, dexPairs updates, or background Firestore snapshots.
   useEffect(() => {
-    if (modal.kind === 'none') return;
+    if (!modalSessionKey) {
+      lastInitializedSessionRef.current = null;
+      return;
+    }
+    if (lastInitializedSessionRef.current === modalSessionKey) {
+      return;
+    }
+    lastInitializedSessionRef.current = modalSessionKey;
+
+    const currentModal = modalRef.current;
+    const latestQuotes = quotesRef.current;
+    const latestDexPairs = dexPairsRef.current;
+    let focusTimer: number | null = null;
+
     setFormError(null);
     setAssetSearch('');
-    setAssetTab('crypto');
 
-    if (modal.kind === 'addTransaction') {
-      if (modal.prefillHolding) {
-        const h = modal.prefillHolding;
-        const live = quotes[h.symbol]?.price;
+    if (currentModal.kind === 'addTransaction') {
+      if (currentModal.prefillHolding) {
+        const h = currentModal.prefillHolding;
+        const live = latestQuotes[h.symbol]?.price;
+        setAssetTab(inferAssetTabForHolding(h));
         setPickedAsset({
           symbol: h.symbol,
           assetType: h.assetType,
           currency: h.currency,
           label: formatSymbolDisplay(h.symbol),
-          pairMeta: dexPairs[h.symbol],
+          pairMeta: latestDexPairs[h.symbol],
         });
         setTxType('buy');
         setQtyInput('');
@@ -151,6 +203,7 @@ export function PortfolioTransactionModal({
         setCurrencyInput(h.currency);
         setNotesInput('');
       } else {
+        setAssetTab('crypto');
         setPickedAsset(null);
         setTxType('buy');
         setQtyInput('');
@@ -159,16 +212,19 @@ export function PortfolioTransactionModal({
         setDateInput(toDateTimeLocalString(Date.now()));
         setCurrencyInput('USD');
         setNotesInput('');
-        window.setTimeout(() => searchInputRef.current?.focus(), 40);
+        if (typeof window !== 'undefined' && window.innerWidth >= 768) {
+          focusTimer = window.setTimeout(() => searchInputRef.current?.focus(), 40);
+        }
       }
-    } else if (modal.kind === 'editTransaction') {
-      const { holding, transaction } = modal;
+    } else if (currentModal.kind === 'editTransaction') {
+      const { holding, transaction } = currentModal;
+      setAssetTab(inferAssetTabForHolding(holding));
       setPickedAsset({
         symbol: holding.symbol,
         assetType: holding.assetType,
         currency: holding.currency,
         label: formatSymbolDisplay(holding.symbol),
-        pairMeta: dexPairs[holding.symbol],
+        pairMeta: latestDexPairs[holding.symbol],
       });
       setTxType(transaction.type);
       setQtyInput(String(transaction.quantity));
@@ -177,21 +233,28 @@ export function PortfolioTransactionModal({
       setDateInput(toDateTimeLocalString(transaction.date > 0 ? transaction.date : Date.now()));
       setCurrencyInput(holding.currency);
       setNotesInput(transaction.notes ?? '');
-    } else if (modal.kind === 'editHolding') {
-      const h = modal.holding;
+    } else if (currentModal.kind === 'editHolding') {
+      const h = currentModal.holding;
+      setAssetTab(inferAssetTabForHolding(h));
       setPickedAsset({
         symbol: h.symbol,
         assetType: h.assetType,
         currency: h.currency,
         label: formatSymbolDisplay(h.symbol),
-        pairMeta: dexPairs[h.symbol],
+        pairMeta: latestDexPairs[h.symbol],
       });
       setQtyInput(String(h.quantity));
       setPriceInput(String(h.avgBuyPrice));
       setCurrencyInput(h.currency);
       setNotesInput(h.notes ?? '');
     }
-  }, [modal, quotes, dexPairs]);
+
+    return () => {
+      if (focusTimer !== null) {
+        window.clearTimeout(focusTimer);
+      }
+    };
+  }, [modalSessionKey]);
 
   // Remote search for Stocks/ETFs or DEX when choosing an asset
   useEffect(() => {

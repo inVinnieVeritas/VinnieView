@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Loader2, Plus, Search, X } from 'lucide-react';
+import { ArrowLeftRight, Check, Loader2, Plus, Search, X } from 'lucide-react';
 import type { MarketPair, StockSearchResult, TickerQuote } from '../types/trading';
 import {
   formatPercent,
@@ -12,9 +12,16 @@ import {
   mergeStockAndFuturesResults,
   shortenAddress,
 } from '../utils/market';
+import {
+  buildRatioSymbol,
+  inferRatioPricePrecision,
+  parseRatioSearchExpression,
+  parseRatioSymbol,
+  POPULAR_RATIO_PRESETS,
+} from '../utils/ratio';
 import { AssetIcon } from './AssetIcon';
 
-type SearchTab = 'ALL' | 'BINANCE' | 'KRAKEN' | 'KUCOIN' | 'OKX' | 'DEX' | 'STOCK';
+type SearchTab = 'ALL' | 'BINANCE' | 'KRAKEN' | 'KUCOIN' | 'OKX' | 'DEX' | 'STOCK' | 'RATIO';
 type DexNetworkFilter = 'all' | 'eth' | 'base' | 'arbitrum' | 'bsc' | 'solana';
 
 const DEX_MIN_LIQUIDITY_USD = 50_000;
@@ -94,18 +101,35 @@ export function SymbolSearchModal({
   const [stockResults, setStockResults] = useState<StockSearchResult[]>([]);
   const [stockLoading, setStockLoading] = useState(false);
   const [stockError, setStockError] = useState<string | null>(null);
+  const [ratioLegA, setRatioLegA] = useState('BTCUSDT');
+  const [ratioLegB, setRatioLegB] = useState('NVDA');
   const inputRef = useRef<HTMLInputElement>(null);
+  const wasOpenRef = useRef(false);
+  const activeSymbolRef = useRef(activeSymbol);
+  activeSymbolRef.current = activeSymbol;
 
   useEffect(() => {
-    if (isOpen) {
-      setQuery('');
-      setDexNetwork('all');
-      setDexResults([]);
-      setDexError(null);
-      setStockResults([]);
-      setStockError(null);
-      window.setTimeout(() => inputRef.current?.focus(), 30);
+    const justOpened = isOpen && !wasOpenRef.current;
+    wasOpenRef.current = isOpen;
+    if (!justOpened) return;
+
+    setQuery('');
+    setDexNetwork('all');
+    setDexResults([]);
+    setDexError(null);
+    setStockResults([]);
+    setStockError(null);
+    const currentActive = activeSymbolRef.current;
+    const parsedActive = parseRatioSymbol(currentActive);
+    if (parsedActive) {
+      setRatioLegA(parsedActive.numerator);
+      setRatioLegB(parsedActive.denominator);
+    } else {
+      setRatioLegA(currentActive || 'BTCUSDT');
+      setRatioLegB(currentActive === 'NVDA' ? 'SPY' : 'NVDA');
     }
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 30);
+    return () => window.clearTimeout(timer);
   }, [isOpen]);
 
   useEffect(() => {
@@ -119,6 +143,20 @@ export function SymbolSearchModal({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen, onClose]);
+
+  const knownBinanceBases = useMemo(() => new Set(pairs.map((p) => p.base)), [pairs]);
+  const parsedRatioQuery = useMemo(
+    () => parseRatioSearchExpression(query, knownBinanceBases),
+    [query, knownBinanceBases]
+  );
+  const builderRatioSymbol = useMemo(
+    () => buildRatioSymbol(ratioLegA, ratioLegB, knownBinanceBases),
+    [ratioLegA, ratioLegB, knownBinanceBases]
+  );
+  const builderParsedRatio = useMemo(
+    () => (builderRatioSymbol ? parseRatioSymbol(builderRatioSymbol) : null),
+    [builderRatioSymbol]
+  );
 
   const queryIsAddress = useMemo(() => isContractAddressQuery(query), [query]);
   const queryIsExplicitDex = useMemo(() => isExplicitDexOrAddressQuery(query), [query]);
@@ -142,8 +180,12 @@ export function SymbolSearchModal({
       return;
     }
 
-    // Skip Yahoo search if the query looks like a blockchain contract address or explicit DEX query
-    if (queryIsExplicitDex || (trimmed.length > 24 && /^[a-zA-Z0-9]+$/.test(trimmed))) {
+    // Skip Yahoo search if the query is a ratio expression or blockchain contract address
+    if (
+      parsedRatioQuery !== null ||
+      queryIsExplicitDex ||
+      (trimmed.length > 24 && /^[a-zA-Z0-9]+$/.test(trimmed))
+    ) {
       setStockResults([]);
       setStockLoading(false);
       setStockError(null);
@@ -179,7 +221,7 @@ export function SymbolSearchModal({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [isOpen, query, activeTab, queryIsExplicitDex]);
+  }, [isOpen, query, activeTab, queryIsExplicitDex, parsedRatioQuery]);
 
   const watchlistSet = useMemo(() => new Set(watchlist), [watchlist]);
 
@@ -273,6 +315,7 @@ export function SymbolSearchModal({
   const shouldFetchDex = useMemo(() => {
     const trimmed = query.trim();
     if (trimmed.length < 2) return false;
+    if (parsedRatioQuery !== null) return false;
     if (activeTab === 'DEX') return true;
     if (activeTab !== 'ALL') return false;
     if (queryIsExplicitDex) return true;
@@ -282,6 +325,7 @@ export function SymbolSearchModal({
   }, [
     query,
     activeTab,
+    parsedRatioQuery,
     queryIsExplicitDex,
     queryIsFutures,
     loadingPairs,
@@ -359,17 +403,32 @@ export function SymbolSearchModal({
     !queryIsFutures;
   const showStockSection =
     activeTab === 'STOCK' ||
-    (activeTab === 'ALL' && query.trim().length >= 1 && !queryIsExplicitDex);
+    (activeTab === 'ALL' && query.trim().length >= 1 && !queryIsExplicitDex && parsedRatioQuery === null);
   const showDexSection = shouldFetchDex;
   const showChainSelector = activeTab === 'DEX' || queryIsExplicitDex;
 
+  const filteredRatioPresets = useMemo(() => {
+    const q = query.trim().toUpperCase().replace(/\s+/g, '');
+    if (!q) return POPULAR_RATIO_PRESETS;
+    return POPULAR_RATIO_PRESETS.filter(
+      (p) =>
+        p.label.replace(/\s+/g, '').toUpperCase().includes(q) ||
+        p.subtitle.toUpperCase().includes(q) ||
+        p.numerator.includes(q) ||
+        p.denominator.includes(q)
+    );
+  }, [query]);
+
   const totalCount =
-    (showBinanceSection ? filteredBinance.length : 0) +
-    (showKrakenSection ? filteredKraken.length : 0) +
-    (showKucoinSection ? filteredKucoin.length : 0) +
-    (showOkxSection ? filteredOkx.length : 0) +
-    (showStockSection ? mergedStockResults.length : 0) +
-    (showDexSection ? dexResults.length : 0);
+    activeTab === 'RATIO'
+      ? filteredRatioPresets.length + (parsedRatioQuery ? 1 : 0)
+      : (parsedRatioQuery ? 1 : 0) +
+        (showBinanceSection ? filteredBinance.length : 0) +
+        (showKrakenSection ? filteredKraken.length : 0) +
+        (showKucoinSection ? filteredKucoin.length : 0) +
+        (showOkxSection ? filteredOkx.length : 0) +
+        (showStockSection ? mergedStockResults.length : 0) +
+        (showDexSection ? dexResults.length : 0);
 
   if (!isOpen) return null;
 
@@ -411,6 +470,12 @@ export function SymbolSearchModal({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
+                if (e.key === 'Enter' && parsedRatioQuery) {
+                  e.preventDefault();
+                  onSelectSymbol(parsedRatioQuery.canonical);
+                  onClose();
+                  return;
+                }
                 if (e.key === 'Enter' && queryIsFutures && mergedStockResults.length > 0) {
                   e.preventDefault();
                   const top = mergedStockResults[0];
@@ -418,7 +483,7 @@ export function SymbolSearchModal({
                   onClose();
                 }
               }}
-              placeholder="Search ticker (BTC, XMR, AAPL, ES1!) or paste EVM (0x...) / Solana contract address..."
+              placeholder="Search ticker (BTC, NVDA, ES1!), ratio (BTC / NVDA), or paste contract address..."
               className="w-full rounded border border-[#2a2e39] bg-[#0b0e11] py-2 pl-9 pr-3 text-sm text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
             />
           </div>
@@ -438,6 +503,7 @@ export function SymbolSearchModal({
                   { id: 'OKX', label: 'OKX' },
                   { id: 'DEX', label: 'On-Chain DEX' },
                   { id: 'STOCK', label: 'Stocks & Futures' },
+                  { id: 'RATIO', label: 'Compare / Ratio' },
                 ] as const
               ).map((tab) => (
                 <button
@@ -487,7 +553,253 @@ export function SymbolSearchModal({
 
         {/* Results */}
         <div className="flex-1 overflow-y-auto">
-          {activeTab === 'DEX' && query.trim().length < 2 ? (
+          {/* Direct Ratio Expression Match (e.g. BTC / NVDA) */}
+          {parsedRatioQuery && (
+            <div className="border-b border-[#2a2e39] bg-[#161b26]" data-testid="ratio-expression-match">
+              <div className="flex items-center justify-between border-b border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#5b8cff] uppercase">
+                <span>Ratio Chart Expression</span>
+                <span className="font-mono text-[10px] text-[#787b86] normal-case">
+                  Press Enter to open
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectSymbol(parsedRatioQuery.canonical);
+                    onClose();
+                  }}
+                  className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                >
+                  <AssetIcon symbol={parsedRatioQuery.canonical} size={24} />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs font-semibold text-white">
+                        {parsedRatioQuery.displayLabel}
+                      </span>
+                      <span className="font-mono text-[10px] font-semibold text-[#5b8cff]">
+                        RATIO
+                      </span>
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#868993]">
+                      {formatSymbolDisplay(parsedRatioQuery.numerator)} divided by{' '}
+                      {formatSymbolDisplay(parsedRatioQuery.denominator)}
+                    </div>
+                  </div>
+                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    title="Invert ratio (B / A)"
+                    onClick={() =>
+                      setQuery(`${parsedRatioQuery.denominator} / ${parsedRatioQuery.numerator}`)
+                    }
+                    className="rounded border border-[#2a2e39] px-2 py-1 text-[11px] text-[#868993] hover:bg-[#1e222d] hover:text-white"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectSymbol(parsedRatioQuery.canonical);
+                      onClose();
+                    }}
+                    className="rounded bg-[#2962ff] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#1e53e5]"
+                  >
+                    Open Ratio
+                  </button>
+                  <button
+                    type="button"
+                    disabled={watchlistSet.has(parsedRatioQuery.canonical)}
+                    aria-label={
+                      watchlistSet.has(parsedRatioQuery.canonical)
+                        ? `${parsedRatioQuery.displayLabel} already in watchlist`
+                        : `Add ${parsedRatioQuery.displayLabel} to watchlist`
+                    }
+                    onClick={() => onAddToWatchlist(parsedRatioQuery.canonical)}
+                    className={`flex h-7 w-7 items-center justify-center rounded border border-[#2a2e39] transition-colors ${
+                      watchlistSet.has(parsedRatioQuery.canonical)
+                        ? 'text-[#089981]'
+                        : 'text-[#868993] hover:bg-[#2a2e39] hover:text-white'
+                    }`}
+                  >
+                    {watchlistSet.has(parsedRatioQuery.canonical) ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'RATIO' ? (
+            <div data-testid="ratio-builder-tab">
+              {/* Interactive Ratio Builder */}
+              <div className="border-b border-[#2a2e39] bg-[#0b0e11]/50 p-4">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[11px] font-semibold tracking-wider text-[#868993] uppercase">
+                    Build Custom Ratio Chart (Asset A / Asset B)
+                  </span>
+                  <span className="text-[11px] text-[#5d606b]">
+                    Crypto, Stocks, ETFs &amp; Futures
+                  </span>
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <input
+                    type="text"
+                    value={ratioLegA}
+                    onChange={(e) => setRatioLegA(e.target.value)}
+                    placeholder="Asset A (e.g. BTC, BTCUSDT)"
+                    aria-label="Ratio numerator asset"
+                    className="flex-1 rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 py-1.5 font-mono text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    title="Swap assets"
+                    onClick={() => {
+                      const prevA = ratioLegA;
+                      setRatioLegA(ratioLegB);
+                      setRatioLegB(prevA);
+                    }}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded border border-[#2a2e39] bg-[#131722] text-[#868993] hover:bg-[#1e222d] hover:text-white"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                  </button>
+                  <input
+                    type="text"
+                    value={ratioLegB}
+                    onChange={(e) => setRatioLegB(e.target.value)}
+                    placeholder="Asset B (e.g. NVDA, SPY, GC1!)"
+                    aria-label="Ratio denominator asset"
+                    className="flex-1 rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 py-1.5 font-mono text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
+                  />
+                </div>
+
+                {builderParsedRatio ? (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded border border-[#2a2e39] bg-[#131722] px-3 py-2">
+                    <div className="flex items-center gap-2.5">
+                      <AssetIcon symbol={builderParsedRatio.canonical} size={22} />
+                      <span className="font-mono text-xs font-semibold text-white">
+                        {builderParsedRatio.displayLabel}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectSymbol(builderParsedRatio.canonical);
+                          onClose();
+                        }}
+                        className="rounded bg-[#2962ff] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#1e53e5]"
+                      >
+                        Open Ratio Chart
+                      </button>
+                      <button
+                        type="button"
+                        disabled={watchlistSet.has(builderParsedRatio.canonical)}
+                        onClick={() => onAddToWatchlist(builderParsedRatio.canonical)}
+                        className={`rounded border border-[#2a2e39] px-2.5 py-1 text-xs font-medium transition-colors ${
+                          watchlistSet.has(builderParsedRatio.canonical)
+                            ? 'text-[#089981]'
+                            : 'text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white'
+                        }`}
+                      >
+                        {watchlistSet.has(builderParsedRatio.canonical)
+                          ? 'In Watchlist'
+                          : '+ Watchlist'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="mt-2 text-[11px] text-[#787b86]">
+                    Enter two distinct valid tickers (for example <span className="font-mono text-[#d1d4dc]">BTC</span> and{' '}
+                    <span className="font-mono text-[#d1d4dc]">NVDA</span>).
+                  </p>
+                )}
+              </div>
+
+              {/* Popular Ratio Presets */}
+              <div className="border-b border-[#1e222d] bg-[#0b0e11]/70 px-4 py-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+                Popular Cross-Asset Ratios
+              </div>
+              <ul className="divide-y divide-[#1e222d]">
+                {filteredRatioPresets.map((preset) => {
+                  const quote = quotes[preset.symbol];
+                  const inWatchlist = watchlistSet.has(preset.symbol);
+                  const isSelected = preset.symbol === activeSymbol;
+                  const isUp = (quote?.changePct ?? 0) >= 0;
+
+                  return (
+                    <li
+                      key={preset.symbol}
+                      className={`flex items-center justify-between px-4 py-2 transition-colors ${
+                        isSelected ? 'bg-[#2962ff]/12' : 'hover:bg-[#1e222d]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectSymbol(preset.symbol);
+                          onClose();
+                        }}
+                        className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-3 text-left"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <AssetIcon symbol={preset.symbol} size={22} />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-xs font-semibold text-white">
+                                {preset.label}
+                              </span>
+                              <span className="font-mono text-[10px] font-semibold text-[#5b8cff]">
+                                RATIO
+                              </span>
+                            </div>
+                            <div className="truncate text-[11px] text-[#868993]">
+                              {preset.subtitle}
+                            </div>
+                          </div>
+                        </div>
+                        {quote && (
+                          <div className="flex shrink-0 items-center gap-3 font-mono text-xs tabular-nums">
+                            <span className="text-[#d1d4dc]">
+                              {formatPrice(quote.price, inferRatioPricePrecision(quote.price))}
+                            </span>
+                            <span className={isUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+                              {formatPercent(quote.changePct)}
+                            </span>
+                          </div>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={inWatchlist}
+                        aria-label={
+                          inWatchlist
+                            ? `${preset.label} already in watchlist`
+                            : `Add ${preset.label} to watchlist`
+                        }
+                        onClick={() => onAddToWatchlist(preset.symbol)}
+                        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors ${
+                          inWatchlist
+                            ? 'text-[#089981]'
+                            : 'text-[#868993] hover:bg-[#2a2e39] hover:text-white'
+                        }`}
+                      >
+                        {inWatchlist ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : (
+                          <Plus className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ) : activeTab === 'DEX' && query.trim().length < 2 ? (
             <div className="p-6 text-center text-xs text-[#868993]">
               Paste an EVM contract address (<span className="font-mono text-[#d1d4dc]">0x...</span>),
               a Solana mint address, or type any token symbol to find verified on-chain DEX pools
@@ -499,7 +811,8 @@ export function SymbolSearchModal({
             kucoinPairs.length === 0 &&
             okxPairs.length === 0 &&
             !showStockSection &&
-            !showDexSection ? (
+            !showDexSection &&
+            !parsedRatioQuery ? (
             <div className="p-6 text-center text-xs text-[#868993]">
               Loading Binance, Kraken, KuCoin &amp; OKX spot pairs...
             </div>

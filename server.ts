@@ -20,7 +20,18 @@ import {
   type CronAlertTriggerOn,
   type CronAlertType,
 } from './src/utils/cronAlerts.ts';
-import type { MarketBriefSettings } from './src/types/trading.ts';
+import type { MarketBriefSettings, TickerQuote, TimeframeInterval } from './src/types/trading.ts';
+import {
+  computeUtcDailyChange,
+  extractTodayUtcDayOpen,
+  getUtcDayKey,
+} from './src/utils/market.ts';
+import {
+  alignAndBuildRatioBars,
+  computeRatioQuote,
+  inferRatioPrecisionFromBars,
+  parseRatioSymbol,
+} from './src/utils/ratio.ts';
 import {
   classifyBriefAssetClass,
   computeApproachingAlerts,
@@ -272,6 +283,8 @@ interface MarketPairRecord {
   volume24hUsd?: number;
   priceUsd?: number;
   change24h?: number;
+  utcDayOpen?: number;
+  utcDayKey?: string;
   high24h?: number;
   low24h?: number;
   logoUrl?: string;
@@ -290,6 +303,9 @@ interface DexQuoteRecord {
   symbol: string;
   price: number;
   changePct: number;
+  priceChange?: number;
+  utcDayOpen?: number;
+  utcDayKey?: string;
   volume24h?: number;
   updatedAt: number;
 }
@@ -397,6 +413,7 @@ interface OkxInstrumentRaw {
 interface OkxTickerRaw {
   instId?: string;
   last?: string;
+  sodUtc0?: string;
   open24h?: string;
   high24h?: string;
   low24h?: string;
@@ -436,9 +453,42 @@ interface GeckoPoolItemRaw {
 interface TickerSnapshot {
   price: number;
   change24h: number;
+  priceChange?: number;
+  utcDayOpen?: number;
+  utcDayKey?: string;
   high24h?: number;
   low24h?: number;
   volume24h?: number;
+}
+
+const BINANCE_TRADING_DAY_CACHE_TTL_MS = 10 * 1000; // 10 seconds
+const BINANCE_CATALOG_TRADING_DAY_TTL_MS = 60 * 1000; // 60 seconds
+const UTC_DAY_OPEN_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (always invalidated on new UTC date)
+
+const binanceTradingDayCache = new Map<string, { snap: TickerSnapshot; cachedAt: number }>();
+let binanceCatalogTradingDayCache: {
+  bySymbol: Map<string, TickerSnapshot>;
+  utcDayKey: string;
+  cachedAt: number;
+} | null = null;
+const utcDayOpenCache = new Map<string, { open: number; cachedAt: number }>();
+
+function getCachedUtcDayOpen(symbol: string, todayKey: string, nowMs: number): number | null {
+  const key = `${symbol}:${todayKey}`;
+  const cached = utcDayOpenCache.get(key);
+  if (cached && nowMs - cached.cachedAt < UTC_DAY_OPEN_CACHE_TTL_MS && cached.open > 0) {
+    return cached.open;
+  }
+  return null;
+}
+
+function setCachedUtcDayOpen(symbol: string, todayKey: string, open: number, nowMs: number): void {
+  if (!Number.isFinite(open) || open <= 0) return;
+  if (utcDayOpenCache.size > 600) {
+    const oldestKey = utcDayOpenCache.keys().next().value;
+    if (oldestKey) utcDayOpenCache.delete(oldestKey);
+  }
+  utcDayOpenCache.set(`${symbol}:${todayKey}`, { open, cachedAt: nowMs });
 }
 
 let pairsCache: {
@@ -663,6 +713,200 @@ async function getBinanceTickerSnapshots(): Promise<Map<string, TickerSnapshot>>
   }
 }
 
+interface BinanceTradingDayRaw {
+  symbol?: string;
+  priceChange?: string;
+  priceChangePercent?: string;
+  openPrice?: string;
+  highPrice?: string;
+  lowPrice?: string;
+  lastPrice?: string;
+  volume?: string;
+  openTime?: number;
+}
+
+/**
+ * Fetches TradingView-style 00:00 UTC daily session stats for specific Binance Spot symbols
+ * using Binance's GET /api/v3/ticker/tradingDay (chunked up to 100 symbols per request),
+ * with an automatic 1D kline open fallback if any requested symbol is missing.
+ */
+async function getBinanceTradingDaySnapshots(
+  symbols: readonly string[]
+): Promise<Map<string, TickerSnapshot>> {
+  const now = Date.now();
+  const todayKey = getUtcDayKey(now);
+  const result = new Map<string, TickerSnapshot>();
+  const normalizedList = Array.from(
+    new Set(
+      symbols
+        .map((s) => normalizeBinanceSymbolServer(s))
+        .filter((s): s is string => s !== null)
+    )
+  );
+  if (normalizedList.length === 0) return result;
+
+  const missing: string[] = [];
+  for (const sym of normalizedList) {
+    const cached = binanceTradingDayCache.get(sym);
+    if (
+      cached &&
+      now - cached.cachedAt < BINANCE_TRADING_DAY_CACHE_TTL_MS &&
+      cached.snap.utcDayKey === todayKey
+    ) {
+      result.set(sym, cached.snap);
+    } else {
+      missing.push(sym);
+    }
+  }
+
+  if (missing.length === 0) return result;
+
+  // Pre-filter against the cached Binance Spot catalog when available so a single unmapped
+  // or delisted ticker (e.g. DCTRUSDT) never causes Binance's batch /ticker/tradingDay endpoint
+  // to reject the entire chunk with HTTP 400 (-1121 Invalid symbol).
+  let queryableMissing = missing;
+  try {
+    const pairsCatalog = await getBinancePairs();
+    if (pairsCatalog.bySymbol.size > 0) {
+      queryableMissing = missing.filter((sym) => pairsCatalog.bySymbol.has(sym));
+    }
+  } catch {
+    // If the pairs catalog is temporarily unavailable, proceed with batch + per-symbol fallback
+  }
+
+  if (queryableMissing.length === 0) return result;
+
+  // Query GET /api/v3/ticker/tradingDay in chunks of up to 100 symbols (Binance API limit)
+  for (let i = 0; i < queryableMissing.length; i += 100) {
+    const chunk = queryableMissing.slice(i, i + 100);
+    const url = new URL(`${BINANCE_BASE_URL}/ticker/tradingDay`);
+    if (chunk.length === 1) {
+      url.searchParams.set('symbol', chunk[0]);
+    } else {
+      url.searchParams.set('symbols', JSON.stringify(chunk));
+    }
+    url.searchParams.set('timeZone', '0');
+    url.searchParams.set('type', 'FULL');
+
+    try {
+      const { status, data } = await fetchJsonWithTimeout(url.toString(), 8000);
+      if (status === 200 && data) {
+        const rows: BinanceTradingDayRaw[] = Array.isArray(data)
+          ? (data as BinanceTradingDayRaw[])
+          : typeof data === 'object'
+            ? [data as BinanceTradingDayRaw]
+            : [];
+        for (const row of rows) {
+          try {
+            const sym = typeof row?.symbol === 'string' ? row.symbol.toUpperCase() : '';
+            const price = Number(row?.lastPrice);
+            const open = Number(row?.openPrice);
+            if (!sym || !Number.isFinite(price) || price <= 0) continue;
+            const computed =
+              Number.isFinite(open) && open > 0 ? computeUtcDailyChange(price, open) : null;
+            const rawPriceChange = Number(row?.priceChange);
+            const rawChangePct = Number(row?.priceChangePercent);
+            const priceChange = Number.isFinite(rawPriceChange)
+              ? rawPriceChange
+              : computed?.priceChange;
+            const changePct = Number.isFinite(rawChangePct)
+              ? rawChangePct
+              : (computed?.changePct ?? 0);
+            const high24h = Number(row?.highPrice);
+            const low24h = Number(row?.lowPrice);
+            const volume24h = Number(row?.volume);
+            const snap: TickerSnapshot = {
+              price,
+              change24h: Number.isFinite(changePct) ? changePct : 0,
+              ...(priceChange !== undefined && Number.isFinite(priceChange) ? { priceChange } : {}),
+              ...(Number.isFinite(open) && open > 0 ? { utcDayOpen: open, utcDayKey: todayKey } : {}),
+              high24h: Number.isFinite(high24h) && high24h > 0 ? high24h : undefined,
+              low24h: Number.isFinite(low24h) && low24h > 0 ? low24h : undefined,
+              volume24h: Number.isFinite(volume24h) && volume24h >= 0 ? volume24h : undefined,
+            };
+            result.set(sym, snap);
+            if (binanceTradingDayCache.size > 600) {
+              const oldestKey = binanceTradingDayCache.keys().next().value;
+              if (oldestKey) binanceTradingDayCache.delete(oldestKey);
+            }
+            binanceTradingDayCache.set(sym, { snap, cachedAt: now });
+          } catch {
+            // Isolate individual malformed rows without dropping sibling symbols
+          }
+        }
+      }
+    } catch {
+      // Fall through to per-symbol 1D kline fallback for any unresolved symbols
+    }
+  }
+
+  // Fallback: compute per-symbol from current 1D (UTC) candle open if tradingDay missed any symbol
+  const stillMissing = queryableMissing.filter((sym) => !result.has(sym));
+  if (stillMissing.length > 0) {
+    const FALLBACK_CONCURRENCY = 6;
+    for (let i = 0; i < stillMissing.length; i += FALLBACK_CONCURRENCY) {
+      const batch = stillMissing.slice(i, i + FALLBACK_CONCURRENCY);
+      await Promise.allSettled(
+        batch.map(async (sym) => {
+          try {
+            const klineUrl = `${BINANCE_BASE_URL}/klines?symbol=${encodeURIComponent(sym)}&interval=1d&limit=1`;
+            const { status, data } = await fetchJsonWithTimeout(klineUrl, 6000);
+            if (status !== 200 || !Array.isArray(data) || data.length === 0) return;
+            const row = data[0];
+            if (!Array.isArray(row) || row.length < 6) return;
+            const ts = Number(row[0]);
+            const open = Number(row[1]);
+            const high = Number(row[2]);
+            const low = Number(row[3]);
+            const close = Number(row[4]);
+            const volume = Number(row[5]);
+            if (!Number.isFinite(close) || close <= 0 || !Number.isFinite(open) || open <= 0) return;
+            const daily = computeUtcDailyChange(close, open);
+            const barDayKey = Number.isFinite(ts) ? getUtcDayKey(ts) : todayKey;
+            const snap: TickerSnapshot = {
+              price: close,
+              change24h: daily ? daily.changePct : 0,
+              ...(daily ? { priceChange: daily.priceChange } : {}),
+              utcDayOpen: open,
+              utcDayKey: barDayKey,
+              high24h: Number.isFinite(high) && high > 0 ? high : undefined,
+              low24h: Number.isFinite(low) && low > 0 ? low : undefined,
+              volume24h: Number.isFinite(volume) && volume >= 0 ? volume : undefined,
+            };
+            result.set(sym, snap);
+            binanceTradingDayCache.set(sym, { snap, cachedAt: now });
+          } catch {
+            // Isolate individual symbol kline failures cleanly
+          }
+        })
+      );
+    }
+  }
+
+  return result;
+}
+
+async function getBinanceCatalogTradingDaySnapshots(
+  pairs: readonly MarketPairRecord[]
+): Promise<Map<string, TickerSnapshot>> {
+  const now = Date.now();
+  const todayKey = getUtcDayKey(now);
+  if (
+    binanceCatalogTradingDayCache &&
+    binanceCatalogTradingDayCache.utcDayKey === todayKey &&
+    now - binanceCatalogTradingDayCache.cachedAt < BINANCE_CATALOG_TRADING_DAY_TTL_MS
+  ) {
+    return binanceCatalogTradingDayCache.bySymbol;
+  }
+
+  const topSymbols = pairs.slice(0, 100).map((p) => p.symbol);
+  const bySymbol = await getBinanceTradingDaySnapshots(topSymbols);
+  if (bySymbol.size > 0) {
+    binanceCatalogTradingDayCache = { bySymbol, utcDayKey: todayKey, cachedAt: now };
+  }
+  return bySymbol;
+}
+
 async function getOkxPairs(forceRefresh = false): Promise<{
   pairs: MarketPairRecord[];
   byInstId: Map<string, MarketPairRecord>;
@@ -754,20 +998,25 @@ async function getOkxTickerSnapshots(): Promise<Map<string, TickerSnapshot>> {
       return okxTickersCache?.byInstId ?? new Map();
     }
 
+    const todayKey = getUtcDayKey(now);
     const byInstId = new Map<string, TickerSnapshot>();
     for (const row of payload.data) {
       const instId = typeof row?.instId === 'string' ? row.instId.trim().toUpperCase() : '';
       const price = Number(row?.last);
+      const sodUtc0 = Number(row?.sodUtc0);
       const open24h = Number(row?.open24h);
       const high24h = Number(row?.high24h);
       const low24h = Number(row?.low24h);
       const volume24h = Number(row?.vol24h);
       if (!instId || !Number.isFinite(price) || price <= 0) continue;
-      const change24h =
-        Number.isFinite(open24h) && open24h > 0 ? ((price - open24h) / open24h) * 100 : 0;
+      const hasUtcOpen = Number.isFinite(sodUtc0) && sodUtc0 > 0;
+      const refOpen = hasUtcOpen ? sodUtc0 : Number.isFinite(open24h) && open24h > 0 ? open24h : NaN;
+      const daily = Number.isFinite(refOpen) ? computeUtcDailyChange(price, refOpen) : null;
       byInstId.set(instId, {
         price,
-        change24h: Number.isFinite(change24h) ? change24h : 0,
+        change24h: daily ? daily.changePct : 0,
+        ...(daily ? { priceChange: daily.priceChange } : {}),
+        ...(hasUtcOpen ? { utcDayOpen: sodUtc0, utcDayKey: todayKey } : {}),
         high24h: Number.isFinite(high24h) && high24h > 0 ? high24h : undefined,
         low24h: Number.isFinite(low24h) && low24h > 0 ? low24h : undefined,
         volume24h: Number.isFinite(volume24h) && volume24h >= 0 ? volume24h : undefined,
@@ -966,26 +1215,30 @@ async function getKrakenTickerSnapshots(): Promise<
       return krakenTickersCache?.byPairId ?? new Map();
     }
 
+    const todayKey = getUtcDayKey(now);
     const byPairId = new Map<string, TickerSnapshot & { quoteVolume24h?: number }>();
     for (const [key, row] of Object.entries(payload.result)) {
       const meta = pairsData.byUpstreamKey.get(key.toUpperCase());
       if (!meta || !row) continue;
       const price = Number(row.c?.[0]);
-      const open24h = Number(row.o);
+      // Kraken Ticker `o` is today's 00:00 UTC session opening price
+      const utcOpen = Number(row.o);
       const high24h = Number(row.h?.[1] ?? row.h?.[0]);
       const low24h = Number(row.l?.[1] ?? row.l?.[0]);
       const volume24h = Number(row.v?.[1] ?? row.v?.[0]);
       const vwap24h = Number(row.p?.[1] ?? row.p?.[0]);
       if (!Number.isFinite(price) || price <= 0) continue;
-      const change24h =
-        Number.isFinite(open24h) && open24h > 0 ? ((price - open24h) / open24h) * 100 : 0;
+      const hasUtcOpen = Number.isFinite(utcOpen) && utcOpen > 0;
+      const daily = hasUtcOpen ? computeUtcDailyChange(price, utcOpen) : null;
       const quoteVolume24h =
         Number.isFinite(volume24h) && volume24h >= 0
           ? volume24h * (Number.isFinite(vwap24h) && vwap24h > 0 ? vwap24h : price)
           : undefined;
       byPairId.set(meta.pair.instId!, {
         price,
-        change24h: Number.isFinite(change24h) ? change24h : 0,
+        change24h: daily ? daily.changePct : 0,
+        ...(daily ? { priceChange: daily.priceChange } : {}),
+        ...(hasUtcOpen ? { utcDayOpen: utcOpen, utcDayKey: todayKey } : {}),
         high24h: Number.isFinite(high24h) && high24h > 0 ? high24h : undefined,
         low24h: Number.isFinite(low24h) && low24h > 0 ? low24h : undefined,
         volume24h: Number.isFinite(volume24h) && volume24h >= 0 ? volume24h : undefined,
@@ -1242,6 +1495,67 @@ async function getKucoinTickerSnapshots(): Promise<
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function getKucoinUtcDayOpen(instId: string, nowMs = Date.now()): Promise<number | null> {
+  const canonical = `KUCOIN:${instId}`;
+  const todayKey = getUtcDayKey(nowMs);
+  const cached = getCachedUtcDayOpen(canonical, todayKey, nowMs);
+  if (cached !== null) return cached;
+
+  try {
+    const res = await fetchKucoinKlinesServer(instId, '1d');
+    const open = extractTodayUtcDayOpen(res.bars, nowMs);
+    if (open !== null) {
+      setCachedUtcDayOpen(canonical, todayKey, open, nowMs);
+      return open;
+    }
+  } catch {
+    // Graceful fallback to KuCoin 24h changeRate when 1D candle is unavailable
+  }
+  return null;
+}
+
+async function getDexUtcDayOpen(
+  symbol: string,
+  network: DexNetwork,
+  poolAddress: string,
+  nowMs = Date.now()
+): Promise<number | null> {
+  const todayKey = getUtcDayKey(nowMs);
+  const cached = getCachedUtcDayOpen(symbol, todayKey, nowMs);
+  if (cached !== null) return cached;
+
+  try {
+    const netCfg = DEX_NETWORK_CONFIG[network];
+    const url = new URL(
+      `${GECKOTERMINAL_BASE_URL}/networks/${netCfg.gtSlug}/pools/${encodeURIComponent(poolAddress)}/ohlcv/day`
+    );
+    url.searchParams.set('aggregate', '1');
+    url.searchParams.set('limit', '2');
+    url.searchParams.set('currency', 'usd');
+    url.searchParams.set('token', 'base');
+    const { status, data } = await fetchJsonWithTimeout(
+      url.toString(),
+      6000,
+      'application/json;version=20230302'
+    );
+    if (status === 200 && data && typeof data === 'object') {
+      const rows = (data as { data?: { attributes?: { ohlcv_list?: unknown[] } } }).data
+        ?.attributes?.ohlcv_list;
+      if (Array.isArray(rows) && rows.length > 0) {
+        const bars = normalizeGeckoTerminalRows(rows);
+        const open = extractTodayUtcDayOpen(bars, nowMs);
+        if (open !== null) {
+          setCachedUtcDayOpen(symbol, todayKey, open, nowMs);
+          return open;
+        }
+      }
+    }
+  } catch {
+    // Graceful fallback to DexScreener/GeckoTerminal 24h change when 1D candle is unavailable
+  }
+  return null;
 }
 
 function normalizeKucoinCandleRows(rows: unknown[]): OhlcBarRecord[] {
@@ -2273,7 +2587,15 @@ async function fetchYahooStockQuote(symbol: string): Promise<StockQuoteRecord | 
   }
 
   const url = `${YAHOO_CHART_BASE_URL}/${encodeURIComponent(yahooSymbol)}?interval=1d&range=5d`;
-  const { status, data } = await fetchYahooJson(url, 8000);
+  let status = 0;
+  let data: unknown = null;
+  try {
+    const res = await fetchYahooJson(url, 8000);
+    status = res.status;
+    data = res.data;
+  } catch {
+    return null;
+  }
   if (status !== 200 || !data || typeof data !== 'object') return null;
 
   const payload = data as YahooChartResponseRaw;
@@ -3836,10 +4158,12 @@ async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<stri
   const okxSymbols: string[] = [];
   const dexSymbols: string[] = [];
   const yahooSymbols: string[] = [];
+  const ratioSymbols: string[] = [];
 
   for (const sym of uniqueSymbols) {
     const source = resolveServerAlertSource(sym);
-    if (source === 'binance') binanceSymbols.push(sym);
+    if (source === 'ratio') ratioSymbols.push(sym);
+    else if (source === 'binance') binanceSymbols.push(sym);
     else if (source === 'kraken') krakenSymbols.push(sym);
     else if (source === 'kucoin') kucoinSymbols.push(sym);
     else if (source === 'okx') okxSymbols.push(sym);
@@ -3849,56 +4173,74 @@ async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<stri
 
   const tasks: Promise<void>[] = [];
 
-  // 1. Binance (single 24hr snapshot + per-symbol fallback for slash/unlisted pairs)
-  if (binanceSymbols.length > 0) {
+  if (ratioSymbols.length > 0) {
     tasks.push(
       (async () => {
-        let snapshots = new Map<string, TickerSnapshot>();
-        try {
-          snapshots = await getBinanceTickerSnapshots();
-        } catch {
-          // Fall through to targeted 24hr endpoint
-        }
-        const missing: Array<{ original: string; normalized: string }> = [];
-        for (const sym of binanceSymbols) {
-          const normalized = normalizeBinanceSymbolServer(sym);
-          if (!normalized) continue;
-          const snap = snapshots.get(normalized);
-          if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+        const ratioQuotes = await fetchRatioQuotesServer(ratioSymbols);
+        for (const [sym, q] of Object.entries(ratioQuotes)) {
+          if (q && Number.isFinite(q.price) && q.price > 0) {
             quotes.set(sym, {
-              price: snap.price,
-              changePct24h: Number.isFinite(snap.change24h) ? snap.change24h : null,
+              price: q.price,
+              changePct24h: Number.isFinite(q.changePct) ? q.changePct : null,
             });
-          } else {
-            missing.push({ original: sym, normalized });
           }
-        }
-        if (missing.length > 0) {
-          await Promise.allSettled(
-            missing.slice(0, 12).map(async ({ original, normalized }) => {
-              const { status, data } = await fetchJsonWithTimeout(
-                `${BINANCE_BASE_URL}/ticker/24hr?symbol=${encodeURIComponent(normalized)}`,
-                6000
-              );
-              if (status === 200 && data && typeof data === 'object') {
-                const raw = data as { lastPrice?: string; priceChangePercent?: string };
-                const p = Number(raw.lastPrice);
-                const ch = Number(raw.priceChangePercent);
-                if (Number.isFinite(p) && p > 0) {
-                  quotes.set(original, {
-                    price: p,
-                    changePct24h: Number.isFinite(ch) ? ch : null,
-                  });
-                }
-              }
-            })
-          );
         }
       })()
     );
   }
 
-  // 2a. Kraken Spot
+  // 1. Binance (TradingView-style 00:00 UTC tradingDay snapshot + 24hr fallback)
+  if (binanceSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        const normalizedPairs = binanceSymbols
+          .map((original) => ({ original, normalized: normalizeBinanceSymbolServer(original) }))
+          .filter((item): item is { original: string; normalized: string } => item.normalized !== null);
+
+        let tradingDaySnapshots = new Map<string, TickerSnapshot>();
+        try {
+          tradingDaySnapshots = await getBinanceTradingDaySnapshots(
+            normalizedPairs.map((p) => p.normalized)
+          );
+        } catch {
+          // Fall through to 24hr snapshot fallback
+        }
+
+        const missing: Array<{ original: string; normalized: string }> = [];
+        for (const { original, normalized } of normalizedPairs) {
+          const snap = tradingDaySnapshots.get(normalized);
+          if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+            quotes.set(original, {
+              price: snap.price,
+              changePct24h: Number.isFinite(snap.change24h) ? snap.change24h : null,
+            });
+          } else {
+            missing.push({ original, normalized });
+          }
+        }
+
+        if (missing.length > 0) {
+          let fallbackSnapshots = new Map<string, TickerSnapshot>();
+          try {
+            fallbackSnapshots = await getBinanceTickerSnapshots();
+          } catch {
+            // ignore
+          }
+          for (const { original, normalized } of missing) {
+            const snap = fallbackSnapshots.get(normalized);
+            if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+              quotes.set(original, {
+                price: snap.price,
+                changePct24h: Number.isFinite(snap.change24h) ? snap.change24h : null,
+              });
+            }
+          }
+        }
+      })()
+    );
+  }
+
+  // 2a. Kraken Spot (uses today's 00:00 UTC open `o` and last price `c[0]`)
   if (krakenSymbols.length > 0) {
     tasks.push(
       (async () => {
@@ -3922,23 +4264,32 @@ async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<stri
     );
   }
 
-  // 2b. KuCoin Spot
+  // 2b. KuCoin Spot (uses today's 1D UTC candle open when available, fallback to 24h changeRate)
   if (kucoinSymbols.length > 0) {
     tasks.push(
       (async () => {
         try {
+          const nowMs = Date.now();
           const snapshots = await getKucoinTickerSnapshots();
-          for (const sym of kucoinSymbols) {
-            const match = KUCOIN_SYMBOL_REGEX.exec(sym.trim().toUpperCase());
-            if (!match) continue;
-            const snap = snapshots.get(match[1]);
-            if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+          await Promise.allSettled(
+            kucoinSymbols.map(async (sym) => {
+              const match = KUCOIN_SYMBOL_REGEX.exec(sym.trim().toUpperCase());
+              if (!match) return;
+              const instId = match[1];
+              const snap = snapshots.get(instId);
+              if (!snap || !Number.isFinite(snap.price) || snap.price <= 0) return;
+              const utcOpen = await getKucoinUtcDayOpen(instId, nowMs);
+              const daily = utcOpen !== null ? computeUtcDailyChange(snap.price, utcOpen) : null;
               quotes.set(sym, {
                 price: snap.price,
-                changePct24h: Number.isFinite(snap.change24h) ? snap.change24h : null,
+                changePct24h: daily
+                  ? daily.changePct
+                  : Number.isFinite(snap.change24h)
+                    ? snap.change24h
+                    : null,
               });
-            }
-          }
+            })
+          );
         } catch {
           // Ignore transient KuCoin error
         }
@@ -3946,7 +4297,7 @@ async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<stri
     );
   }
 
-  // 2c. OKX
+  // 2c. OKX (uses sodUtc0 00:00 UTC open when available, fallback to open24h)
   if (okxSymbols.length > 0) {
     tasks.push(
       (async () => {
@@ -3970,7 +4321,7 @@ async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<stri
     );
   }
 
-  // 3. DEX (DexScreener batched by chain + GeckoTerminal pool fallback)
+  // 3. DEX (DexScreener/GeckoTerminal live price + cached 1D UTC candle open when available)
   if (dexSymbols.length > 0) {
     tasks.push(
       (async () => {
@@ -4020,17 +4371,24 @@ async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<stri
                 byPoolLower.set(p.pairAddress.toLowerCase(), p);
               }
             }
-            for (const item of items) {
-              const matched = byPoolLower.get(item.poolAddress.toLowerCase());
-              const price = Number(matched?.priceUsd);
-              const ch24 = Number(matched?.priceChange?.h24);
-              if (Number.isFinite(price) && price > 0) {
+            await Promise.allSettled(
+              items.map(async (item) => {
+                const matched = byPoolLower.get(item.poolAddress.toLowerCase());
+                const price = Number(matched?.priceUsd);
+                const ch24 = Number(matched?.priceChange?.h24);
+                if (!Number.isFinite(price) || price <= 0) return;
+                const utcOpen = await getDexUtcDayOpen(item.symbol, item.network, item.poolAddress, now);
+                const daily = utcOpen !== null ? computeUtcDailyChange(price, utcOpen) : null;
                 quotes.set(item.symbol, {
                   price,
-                  changePct24h: Number.isFinite(ch24) ? ch24 : null,
+                  changePct24h: daily
+                    ? daily.changePct
+                    : Number.isFinite(ch24)
+                      ? ch24
+                      : null,
                 });
-              }
-            }
+              })
+            );
           })
         );
 
@@ -4051,12 +4409,17 @@ async function fetchMarketBriefQuotes(uniqueSymbols: string[]): Promise<Map<stri
               const pool = (data as { data?: GeckoPoolItemRaw }).data;
               const price = Number(pool?.attributes?.base_token_price_usd);
               const ch24 = Number(pool?.attributes?.price_change_percentage?.h24);
-              if (Number.isFinite(price) && price > 0) {
-                quotes.set(item.symbol, {
-                  price,
-                  changePct24h: Number.isFinite(ch24) ? ch24 : null,
-                });
-              }
+              if (!Number.isFinite(price) || price <= 0) return;
+              const utcOpen = await getDexUtcDayOpen(item.symbol, item.network, item.poolAddress, now);
+              const daily = utcOpen !== null ? computeUtcDailyChange(price, utcOpen) : null;
+              quotes.set(item.symbol, {
+                price,
+                changePct24h: daily
+                  ? daily.changePct
+                  : Number.isFinite(ch24)
+                    ? ch24
+                    : null,
+              });
             })
           );
         }
@@ -4114,10 +4477,12 @@ async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<stri
   const okxSymbols: string[] = [];
   const dexSymbols: string[] = [];
   const yahooSymbols: string[] = [];
+  const ratioSymbols: string[] = [];
 
   for (const sym of uniqueSymbols) {
     const source = resolveServerAlertSource(sym);
-    if (source === 'binance') binanceSymbols.push(sym);
+    if (source === 'ratio') ratioSymbols.push(sym);
+    else if (source === 'binance') binanceSymbols.push(sym);
     else if (source === 'kraken') krakenSymbols.push(sym);
     else if (source === 'kucoin') kucoinSymbols.push(sym);
     else if (source === 'okx') okxSymbols.push(sym);
@@ -4126,6 +4491,19 @@ async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<stri
   }
 
   const tasks: Promise<void>[] = [];
+
+  if (ratioSymbols.length > 0) {
+    tasks.push(
+      (async () => {
+        const ratioQuotes = await fetchRatioQuotesServer(ratioSymbols);
+        for (const [sym, q] of Object.entries(ratioQuotes)) {
+          if (q && Number.isFinite(q.price) && q.price > 0) {
+            prices.set(sym, q.price);
+          }
+        }
+      })()
+    );
+  }
 
   // 1. Binance (1 snapshot fetch for all Binance alerts + targeted fallback for slash/new pairs)
   if (binanceSymbols.length > 0) {
@@ -4376,7 +4754,16 @@ async function fetchAlertTimeframeBars(
   const source = resolveServerAlertSource(symbol);
 
   try {
-    if (source === 'dex') {
+    if (source === 'ratio') {
+      const parsedRatio = parseRatioSymbol(symbol);
+      if (parsedRatio) {
+        const [resA, resB] = await Promise.all([
+          fetchCachedLegBars(parsedRatio.numerator, timeframe as TimeframeInterval),
+          fetchCachedLegBars(parsedRatio.denominator, timeframe as TimeframeInterval),
+        ]);
+        bars = alignAndBuildRatioBars(resA.bars, resB.bars, timeframe as TimeframeInterval);
+      }
+    } else if (source === 'dex') {
       const dexMatch = DEX_SYMBOL_REGEX.exec(symbol);
       if (dexMatch) {
         const network = dexMatch[1] as DexNetwork;
@@ -4449,6 +4836,379 @@ async function fetchAlertTimeframeBars(
     alertCandleCache.set(cacheKey, { bars, cachedAt: now, ttlMs });
   }
   return bars;
+}
+
+const RATIO_LEG_KLINES_LATEST_TTL_MS = 45 * 1000;
+const RATIO_LEG_KLINES_HISTORY_TTL_MS = 5 * 60 * 1000;
+const RATIO_LEG_QUOTE_TTL_MS = 12 * 1000;
+
+interface CachedLegBarsEntry {
+  bars: OhlcBarRecord[];
+  hasMore: boolean;
+  cachedAt: number;
+  ttlMs: number;
+}
+
+const ratioLegKlinesCache = new Map<string, CachedLegBarsEntry>();
+const ratioLegKlinesInFlight = new Map<
+  string,
+  Promise<{ bars: OhlcBarRecord[]; hasMore: boolean }>
+>();
+const ratioLegQuoteCache = new Map<string, { quote: TickerQuote | null; cachedAt: number }>();
+const ratioLegQuoteInFlight = new Map<string, Promise<TickerQuote | null>>();
+
+async function fetchUncachedLegBars(
+  symbol: string,
+  interval: TimeframeInterval,
+  endTimeMs?: number
+): Promise<{ bars: OhlcBarRecord[]; hasMore: boolean }> {
+  const source = resolveServerAlertSource(symbol);
+
+  if (source === 'dex') {
+    const dexMatch = DEX_SYMBOL_REGEX.exec(symbol);
+    if (!dexMatch) return { bars: [], hasMore: false };
+    const network = dexMatch[1] as DexNetwork;
+    const poolAddress = dexMatch[3];
+    const res = await fetchDexKlines(network, poolAddress, interval, endTimeMs);
+    return { bars: res.bars, hasMore: res.bars.length > 0 };
+  }
+
+  if (source === 'kraken') {
+    const krakenMatch = KRAKEN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+    if (!krakenMatch) return { bars: [], hasMore: false };
+    const res = await fetchKrakenKlinesServer(krakenMatch[1], interval);
+    const filteredBars =
+      endTimeMs !== undefined ? res.bars.filter((b) => b.timestamp < endTimeMs) : res.bars;
+    return { bars: filteredBars, hasMore: false };
+  }
+
+  if (source === 'kucoin') {
+    const kucoinMatch = KUCOIN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+    if (!kucoinMatch) return { bars: [], hasMore: false };
+    const res = await fetchKucoinKlinesServer(kucoinMatch[1], interval, endTimeMs);
+    return { bars: res.bars, hasMore: res.hasMore };
+  }
+
+  if (source === 'okx') {
+    const okxMatch = OKX_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+    const mappedBar = OKX_BAR_MAP[interval];
+    if (!okxMatch || !mappedBar) return { bars: [], hasMore: false };
+    const instId = okxMatch[1];
+    const endpoint = endTimeMs !== undefined ? 'history-candles' : 'candles';
+    const url = new URL(`${OKX_BASE_URL}/market/${endpoint}`);
+    url.searchParams.set('instId', instId);
+    url.searchParams.set('bar', mappedBar);
+    url.searchParams.set('limit', '300');
+    if (endTimeMs !== undefined) {
+      url.searchParams.set('after', String(Math.trunc(endTimeMs)));
+    }
+    const { status, data } = await fetchJsonWithTimeout(url.toString(), 10000);
+    if (status === 200 && data && typeof data === 'object') {
+      const payload = data as { code?: string; data?: unknown[] };
+      if (payload.code === '0' && Array.isArray(payload.data)) {
+        const bars = normalizeBinanceKlineRows(payload.data);
+        return { bars, hasMore: bars.length >= 200 };
+      }
+    }
+    return { bars: [], hasMore: false };
+  }
+
+  if (source === 'binance') {
+    const normalized = normalizeBinanceSymbolServer(symbol);
+    if (!normalized || !ALLOWED_INTERVALS.has(interval)) return { bars: [], hasMore: false };
+    const url = new URL(`${BINANCE_BASE_URL}/klines`);
+    url.searchParams.set('symbol', normalized);
+    url.searchParams.set('interval', interval);
+    url.searchParams.set('limit', '1000');
+    if (endTimeMs !== undefined) {
+      url.searchParams.set('endTime', String(Math.trunc(endTimeMs)));
+    }
+    const { status, data } = await fetchJsonWithTimeout(url.toString(), 12000);
+    if (status === 200 && Array.isArray(data)) {
+      const bars = normalizeBinanceKlineRows(data);
+      return { bars, hasMore: bars.length >= 500 };
+    }
+    return { bars: [], hasMore: false };
+  }
+
+  // Yahoo Finance (stocks, ETFs, indices, continuous futures 1! -> =F)
+  const res = await fetchYahooStockKlines(symbol, interval, endTimeMs);
+  return { bars: res.bars, hasMore: res.hasMore };
+}
+
+async function fetchCachedLegBars(
+  symbol: string,
+  interval: TimeframeInterval,
+  endTimeMs?: number
+): Promise<{ bars: OhlcBarRecord[]; hasMore: boolean }> {
+  const endBucket = endTimeMs !== undefined ? String(Math.trunc(endTimeMs)) : 'latest';
+  const cacheKey = `${symbol}::${interval}::${endBucket}`;
+  const now = Date.now();
+  const cached = ratioLegKlinesCache.get(cacheKey);
+  if (cached && now - cached.cachedAt < cached.ttlMs) {
+    return { bars: cached.bars, hasMore: cached.hasMore };
+  }
+
+  const inFlight = ratioLegKlinesInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const ttlMs =
+    endTimeMs !== undefined ? RATIO_LEG_KLINES_HISTORY_TTL_MS : RATIO_LEG_KLINES_LATEST_TTL_MS;
+
+  const promise = (async () => {
+    try {
+      const result = await fetchUncachedLegBars(symbol, interval, endTimeMs);
+      if (result.bars.length > 0) {
+        if (ratioLegKlinesCache.size > 300) {
+          const oldest = ratioLegKlinesCache.keys().next().value;
+          if (oldest) ratioLegKlinesCache.delete(oldest);
+        }
+        ratioLegKlinesCache.set(cacheKey, {
+          bars: result.bars,
+          hasMore: result.hasMore,
+          cachedAt: Date.now(),
+          ttlMs,
+        });
+      }
+      return result;
+    } catch (err) {
+      if (cached) {
+        return { bars: cached.bars, hasMore: cached.hasMore };
+      }
+      throw err;
+    } finally {
+      ratioLegKlinesInFlight.delete(cacheKey);
+    }
+  })();
+
+  ratioLegKlinesInFlight.set(cacheKey, promise);
+  return promise;
+}
+
+async function fetchUncachedLegQuote(symbol: string): Promise<TickerQuote | null> {
+  const now = Date.now();
+  const source = resolveServerAlertSource(symbol);
+
+  if (source === 'binance') {
+    const normalized = normalizeBinanceSymbolServer(symbol);
+    if (!normalized) return null;
+    try {
+      const tdSnaps = await getBinanceTradingDaySnapshots([normalized]);
+      const td = tdSnaps.get(normalized);
+      if (td && Number.isFinite(td.price) && td.price > 0) {
+        return {
+          symbol,
+          price: td.price,
+          changePct: Number.isFinite(td.change24h) ? td.change24h : 0,
+          utcDayOpen: td.utcDayOpen,
+          utcDayKey: td.utcDayKey,
+          updatedAt: now,
+        };
+      }
+    } catch {
+      // Fall through to 24hr snapshot
+    }
+    try {
+      const snaps = await getBinanceTickerSnapshots();
+      const snap = snaps.get(normalized);
+      if (snap && Number.isFinite(snap.price) && snap.price > 0) {
+        return {
+          symbol,
+          price: snap.price,
+          changePct: Number.isFinite(snap.change24h) ? snap.change24h : 0,
+          updatedAt: now,
+        };
+      }
+    } catch {
+      // Fall through to ticker/price
+    }
+    const { status, data } = await fetchJsonWithTimeout(
+      `${BINANCE_BASE_URL}/ticker/price?symbol=${encodeURIComponent(normalized)}`,
+      6000
+    );
+    if (status === 200 && data && typeof data === 'object') {
+      const p = Number((data as { price?: string }).price);
+      if (Number.isFinite(p) && p > 0) {
+        return { symbol, price: p, changePct: 0, updatedAt: now };
+      }
+    }
+    return null;
+  }
+
+  if (source === 'kraken') {
+    const match = KRAKEN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+    if (!match) return null;
+    const snaps = await getKrakenTickerSnapshots();
+    const snap = snaps.get(match[1]);
+    if (!snap || !Number.isFinite(snap.price) || snap.price <= 0) return null;
+    return {
+      symbol,
+      price: snap.price,
+      changePct: Number.isFinite(snap.change24h) ? snap.change24h : 0,
+      utcDayOpen: snap.utcDayOpen,
+      utcDayKey: snap.utcDayKey,
+      updatedAt: now,
+    };
+  }
+
+  if (source === 'kucoin') {
+    const match = KUCOIN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+    if (!match) return null;
+    const snaps = await getKucoinTickerSnapshots();
+    const snap = snaps.get(match[1]);
+    if (!snap || !Number.isFinite(snap.price) || snap.price <= 0) return null;
+    return {
+      symbol,
+      price: snap.price,
+      changePct: Number.isFinite(snap.change24h) ? snap.change24h : 0,
+      utcDayOpen: snap.utcDayOpen,
+      utcDayKey: snap.utcDayKey,
+      updatedAt: now,
+    };
+  }
+
+  if (source === 'okx') {
+    const match = OKX_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+    if (!match) return null;
+    const snaps = await getOkxTickerSnapshots();
+    const snap = snaps.get(match[1]);
+    if (!snap || !Number.isFinite(snap.price) || snap.price <= 0) return null;
+    return {
+      symbol,
+      price: snap.price,
+      changePct: Number.isFinite(snap.change24h) ? snap.change24h : 0,
+      utcDayOpen: snap.utcDayOpen,
+      utcDayKey: snap.utcDayKey,
+      updatedAt: now,
+    };
+  }
+
+  if (source === 'dex') {
+    const cachedDex = dexQuoteCache.get(symbol);
+    if (cachedDex && now - cachedDex.cachedAt < DEX_QUOTE_CACHE_TTL_MS && cachedDex.quote.price > 0) {
+      return {
+        symbol,
+        price: cachedDex.quote.price,
+        changePct: cachedDex.quote.changePct,
+        utcDayOpen: cachedDex.quote.utcDayOpen,
+        utcDayKey: cachedDex.quote.utcDayKey,
+        updatedAt: cachedDex.quote.updatedAt,
+      };
+    }
+    const match = DEX_SYMBOL_REGEX.exec(symbol);
+    if (!match) return null;
+    const network = match[1] as DexNetwork;
+    const poolAddress = match[3];
+    const dsChain = DEX_NETWORK_CONFIG[network].dsChain;
+    const url = `${DEXSCREENER_BASE_URL}/pairs/${dsChain}/${encodeURIComponent(poolAddress)}`;
+    const { status, data } = await fetchJsonWithTimeout(url, 8000);
+    if (status === 200 && data && typeof data === 'object') {
+      const payload = data as { pairs?: DexScreenerPairRaw[]; pair?: DexScreenerPairRaw };
+      const pair = Array.isArray(payload.pairs) ? payload.pairs[0] : payload.pair;
+      const price = Number(pair?.priceUsd);
+      if (Number.isFinite(price) && price > 0) {
+        const changePct = Number(pair?.priceChange?.h24 ?? 0);
+        return {
+          symbol,
+          price,
+          changePct: Number.isFinite(changePct) ? changePct : 0,
+          updatedAt: now,
+        };
+      }
+    }
+    return null;
+  }
+
+  // Yahoo Finance (stocks, ETFs, futures)
+  const yahooQuote = await fetchYahooStockQuote(symbol);
+  if (!yahooQuote || !Number.isFinite(yahooQuote.price) || yahooQuote.price <= 0) return null;
+  const derivedPriceChange =
+    typeof yahooQuote.previousClose === 'number' &&
+    Number.isFinite(yahooQuote.previousClose) &&
+    yahooQuote.previousClose > 0
+      ? yahooQuote.price - yahooQuote.previousClose
+      : undefined;
+  return {
+    symbol,
+    price: yahooQuote.price,
+    changePct: Number.isFinite(yahooQuote.changePct) ? yahooQuote.changePct : 0,
+    ...(derivedPriceChange !== undefined ? { priceChange: derivedPriceChange } : {}),
+    previousClose: yahooQuote.previousClose,
+    currency: yahooQuote.currency,
+    name: yahooQuote.name,
+    exchange: yahooQuote.exchange,
+    updatedAt: yahooQuote.updatedAt || now,
+  };
+}
+
+async function fetchCachedLegQuote(symbol: string): Promise<TickerQuote | null> {
+  const now = Date.now();
+  const cached = ratioLegQuoteCache.get(symbol);
+  if (cached && now - cached.cachedAt < RATIO_LEG_QUOTE_TTL_MS) {
+    return cached.quote;
+  }
+
+  const inFlight = ratioLegQuoteInFlight.get(symbol);
+  if (inFlight) return inFlight;
+
+  const promise = (async () => {
+    try {
+      const quote = await fetchUncachedLegQuote(symbol);
+      if (ratioLegQuoteCache.size > 300) {
+        const oldest = ratioLegQuoteCache.keys().next().value;
+        if (oldest) ratioLegQuoteCache.delete(oldest);
+      }
+      ratioLegQuoteCache.set(symbol, { quote, cachedAt: Date.now() });
+      return quote;
+    } catch {
+      return cached?.quote ?? null;
+    } finally {
+      ratioLegQuoteInFlight.delete(symbol);
+    }
+  })();
+
+  ratioLegQuoteInFlight.set(symbol, promise);
+  return promise;
+}
+
+async function fetchRatioQuotesServer(
+  ratioSymbols: readonly string[]
+): Promise<Record<string, TickerQuote>> {
+  const parsedList = ratioSymbols
+    .map((s) => parseRatioSymbol(s))
+    .filter((p): p is NonNullable<typeof p> => p !== null);
+
+  if (parsedList.length === 0) return {};
+
+  const uniqueLegs = Array.from(
+    new Set(parsedList.flatMap((p) => [p.numerator, p.denominator]))
+  );
+
+  const legQuoteMap = new Map<string, TickerQuote | null>();
+  const BATCH_SIZE = 6;
+  for (let i = 0; i < uniqueLegs.length; i += BATCH_SIZE) {
+    const batch = uniqueLegs.slice(i, i + BATCH_SIZE);
+    const settled = await Promise.allSettled(batch.map((leg) => fetchCachedLegQuote(leg)));
+    for (let j = 0; j < batch.length; j++) {
+      const outcome = settled[j];
+      legQuoteMap.set(batch[j], outcome.status === 'fulfilled' ? outcome.value : null);
+    }
+  }
+
+  const quotes: Record<string, TickerQuote> = {};
+  const now = Date.now();
+  for (const parsed of parsedList) {
+    const computed = computeRatioQuote(
+      parsed.canonical,
+      legQuoteMap.get(parsed.numerator),
+      legQuoteMap.get(parsed.denominator),
+      now
+    );
+    if (computed) {
+      quotes[parsed.canonical] = computed;
+    }
+  }
+  return quotes;
 }
 
 async function startServer() {
@@ -4758,9 +5518,19 @@ async function startServer() {
           }
         }
 
+        // For crypto assets, align daily change to today's 00:00 UTC candle open (TradingView-style 1D)
+        const isCryptoHolding =
+          h.assetType === 'crypto' && resolveServerAlertSource(h.symbol) !== 'yahoo';
+        const todayUtcOpen = isCryptoHolding ? extractTodayUtcDayOpen(daily, nowMs) : null;
+        const utcDaily =
+          todayUtcOpen !== null && latestPrice !== null
+            ? computeUtcDailyChange(latestPrice, todayUtcOpen)
+            : null;
         const change24h =
-          computeHorizonChangePct(latestPrice, hourly, nowMs, DAY_MS, 18 * HOUR_MS) ??
-          computeHorizonChangePct(latestPrice, daily, nowMs, DAY_MS, 4 * DAY_MS);
+          utcDaily !== null
+            ? utcDaily.changePct
+            : (computeHorizonChangePct(latestPrice, hourly, nowMs, DAY_MS, 18 * HOUR_MS) ??
+              computeHorizonChangePct(latestPrice, daily, nowMs, DAY_MS, 4 * DAY_MS));
 
         const change7d =
           computeHorizonChangePct(latestPrice, hourly, nowMs, 7 * DAY_MS, 2 * DAY_MS) ??
@@ -4827,16 +5597,20 @@ async function startServer() {
         getBinancePairs(),
         getBinanceTickerSnapshots(),
       ]);
+      const tradingDayMap = await getBinanceCatalogTradingDaySnapshots(data.pairs);
       const enriched = data.pairs.map((p) => {
-        const snap = tickers.get(p.symbol);
+        const td = tradingDayMap.get(p.symbol);
+        const snap = td ?? tickers.get(p.symbol);
         if (!snap) return p;
         return {
           ...p,
           priceUsd: snap.price,
           change24h: snap.change24h,
-          high24h: snap.high24h,
-          low24h: snap.low24h,
-          volume24hUsd: snap.volume24h,
+          ...(snap.utcDayOpen !== undefined ? { utcDayOpen: snap.utcDayOpen } : {}),
+          ...(snap.utcDayKey ? { utcDayKey: snap.utcDayKey } : {}),
+          high24h: snap.high24h ?? tickers.get(p.symbol)?.high24h,
+          low24h: snap.low24h ?? tickers.get(p.symbol)?.low24h,
+          volume24hUsd: snap.volume24h ?? tickers.get(p.symbol)?.volume24h,
         };
       });
       res.setHeader('Cache-Control', 'public, max-age=20');
@@ -4848,6 +5622,66 @@ async function startServer() {
       const message = error instanceof Error ? error.message : 'Failed to fetch Binance pairs';
       console.error('[GET /api/pairs]', message);
       res.status(502).json({ error: 'Unable to load Binance spot pairs right now.' });
+    }
+  });
+
+  app.get('/api/binance/tickers', async (req, res) => {
+    const rawList = typeof req.query.symbols === 'string' ? req.query.symbols : '';
+    const requested = rawList
+      .split(',')
+      .map((s) => normalizeBinanceSymbolServer(s))
+      .filter((s): s is string => s !== null)
+      .slice(0, 100);
+
+    if (requested.length === 0) {
+      res.json({ quotes: {} });
+      return;
+    }
+
+    try {
+      const snapshots = await getBinanceTradingDaySnapshots(requested);
+      const now = Date.now();
+      const quotes: Record<
+        string,
+        {
+          symbol: string;
+          price: number;
+          changePct: number;
+          priceChange?: number;
+          utcDayOpen?: number;
+          utcDayKey?: string;
+          high24h?: number;
+          low24h?: number;
+          volume24h?: number;
+          exchange: string;
+          updatedAt: number;
+        }
+      > = {};
+
+      for (const sym of requested) {
+        const snap = snapshots.get(sym);
+        if (!snap) continue;
+        quotes[sym] = {
+          symbol: sym,
+          price: snap.price,
+          changePct: snap.change24h,
+          ...(snap.priceChange !== undefined ? { priceChange: snap.priceChange } : {}),
+          ...(snap.utcDayOpen !== undefined ? { utcDayOpen: snap.utcDayOpen } : {}),
+          ...(snap.utcDayKey ? { utcDayKey: snap.utcDayKey } : {}),
+          high24h: snap.high24h,
+          low24h: snap.low24h,
+          volume24h: snap.volume24h,
+          exchange: 'Binance Spot',
+          updatedAt: now,
+        };
+      }
+
+      res.setHeader('Cache-Control', 'public, max-age=5');
+      res.json({ quotes });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to fetch Binance tradingDay tickers';
+      console.error('[GET /api/binance/tickers]', message);
+      res.status(502).json({ error: 'Unable to fetch Binance quotes right now.' });
     }
   });
 
@@ -4864,6 +5698,8 @@ async function startServer() {
           ...p,
           priceUsd: snap.price,
           change24h: snap.change24h,
+          ...(snap.utcDayOpen !== undefined ? { utcDayOpen: snap.utcDayOpen } : {}),
+          ...(snap.utcDayKey ? { utcDayKey: snap.utcDayKey } : {}),
           high24h: snap.high24h,
           low24h: snap.low24h,
           volume24hUsd: snap.volume24h,
@@ -5010,6 +5846,8 @@ async function startServer() {
           ...p,
           priceUsd: snap.price,
           change24h: snap.change24h,
+          ...(snap.utcDayOpen !== undefined ? { utcDayOpen: snap.utcDayOpen } : {}),
+          ...(snap.utcDayKey ? { utcDayKey: snap.utcDayKey } : {}),
           high24h: snap.high24h,
           low24h: snap.low24h,
           volume24hUsd: snap.quoteVolume24h ?? snap.volume24h,
@@ -5049,6 +5887,9 @@ async function startServer() {
           symbol: string;
           price: number;
           changePct: number;
+          priceChange?: number;
+          utcDayOpen?: number;
+          utcDayKey?: string;
           high24h?: number;
           low24h?: number;
           volume24h?: number;
@@ -5058,20 +5899,31 @@ async function startServer() {
       > = {};
 
       for (const sym of requested) {
-        const match = KRAKEN_SYMBOL_REGEX.exec(sym);
-        if (!match) continue;
-        const snap = snapshots.get(match[1]);
-        if (!snap) continue;
-        quotes[sym] = {
-          symbol: sym,
-          price: snap.price,
-          changePct: snap.change24h,
-          high24h: snap.high24h,
-          low24h: snap.low24h,
-          volume24h: snap.volume24h,
-          exchange: 'Kraken Spot',
-          updatedAt: now,
-        };
+        try {
+          const match = KRAKEN_SYMBOL_REGEX.exec(sym);
+          if (!match) continue;
+          const snap = snapshots.get(match[1]);
+          if (!snap || !Number.isFinite(snap.price) || snap.price <= 0) continue;
+          quotes[sym] = {
+            symbol: sym,
+            price: snap.price,
+            changePct: Number.isFinite(snap.change24h) ? snap.change24h : 0,
+            ...(snap.priceChange !== undefined && Number.isFinite(snap.priceChange)
+              ? { priceChange: snap.priceChange }
+              : {}),
+            ...(snap.utcDayOpen !== undefined && Number.isFinite(snap.utcDayOpen)
+              ? { utcDayOpen: snap.utcDayOpen }
+              : {}),
+            ...(snap.utcDayKey ? { utcDayKey: snap.utcDayKey } : {}),
+            high24h: snap.high24h,
+            low24h: snap.low24h,
+            volume24h: snap.volume24h,
+            exchange: 'Kraken Spot',
+            updatedAt: now,
+          };
+        } catch {
+          // Isolate individual Kraken symbol errors without failing sibling quotes
+        }
       }
 
       res.setHeader('Cache-Control', 'public, max-age=5');
@@ -5199,12 +6051,16 @@ async function startServer() {
     try {
       const snapshots = await getKucoinTickerSnapshots();
       const now = Date.now();
+      const todayKey = getUtcDayKey(now);
       const quotes: Record<
         string,
         {
           symbol: string;
           price: number;
           changePct: number;
+          priceChange?: number;
+          utcDayOpen?: number;
+          utcDayKey?: string;
           high24h?: number;
           low24h?: number;
           volume24h?: number;
@@ -5213,22 +6069,37 @@ async function startServer() {
         }
       > = {};
 
-      for (const sym of requested) {
-        const match = KUCOIN_SYMBOL_REGEX.exec(sym);
-        if (!match) continue;
-        const snap = snapshots.get(match[1]);
-        if (!snap) continue;
-        quotes[sym] = {
-          symbol: sym,
-          price: snap.price,
-          changePct: snap.change24h,
-          high24h: snap.high24h,
-          low24h: snap.low24h,
-          volume24h: snap.volume24h,
-          exchange: 'KuCoin Spot',
-          updatedAt: now,
-        };
-      }
+      await Promise.allSettled(
+        requested.map(async (sym) => {
+          try {
+            const match = KUCOIN_SYMBOL_REGEX.exec(sym);
+            if (!match) return;
+            const instId = match[1];
+            const snap = snapshots.get(instId);
+            if (!snap || !Number.isFinite(snap.price) || snap.price <= 0) return;
+            const utcOpen = await getKucoinUtcDayOpen(instId, now);
+            const daily = utcOpen !== null ? computeUtcDailyChange(snap.price, utcOpen) : null;
+            quotes[sym] = {
+              symbol: sym,
+              price: snap.price,
+              changePct: daily
+                ? daily.changePct
+                : Number.isFinite(snap.change24h)
+                  ? snap.change24h
+                  : 0,
+              ...(daily ? { priceChange: daily.priceChange } : {}),
+              ...(utcOpen !== null ? { utcDayOpen: utcOpen, utcDayKey: todayKey } : {}),
+              high24h: snap.high24h,
+              low24h: snap.low24h,
+              volume24h: snap.volume24h,
+              exchange: 'KuCoin Spot',
+              updatedAt: now,
+            };
+          } catch {
+            // Isolate individual KuCoin symbol errors without failing sibling quotes
+          }
+        })
+      );
 
       res.setHeader('Cache-Control', 'public, max-age=5');
       res.json({ quotes });
@@ -5382,51 +6253,77 @@ async function startServer() {
       if (!match) continue;
       const network = match[1] as DexNetwork;
       const poolAddress = match[3];
+      const netConfig = DEX_NETWORK_CONFIG[network];
+      if (!netConfig) continue;
       const item = { symbol: sym, network, poolAddress };
       missingItems.push(item);
-      const dsChain = DEX_NETWORK_CONFIG[network].dsChain;
+      const dsChain = netConfig.dsChain;
       const bucket = missingByChain.get(dsChain) ?? [];
       bucket.push(item);
       missingByChain.set(dsChain, bucket);
     }
 
     try {
-      await Promise.all(
+      await Promise.allSettled(
         Array.from(missingByChain.entries()).map(async ([dsChain, items]) => {
-          const addresses = items.map((i) => i.poolAddress).join(',');
-          const url = `${DEXSCREENER_BASE_URL}/pairs/${dsChain}/${addresses}`;
-          const { status, data } = await fetchJsonWithTimeout(url, 8000);
-          if (status !== 200 || !data || typeof data !== 'object') return;
-          const payload = data as { pairs?: DexScreenerPairRaw[]; pair?: DexScreenerPairRaw };
-          const pairsList: DexScreenerPairRaw[] = Array.isArray(payload.pairs)
-            ? payload.pairs
-            : payload.pair
-              ? [payload.pair]
-              : [];
+          try {
+            const addresses = items.map((i) => i.poolAddress).join(',');
+            const url = `${DEXSCREENER_BASE_URL}/pairs/${dsChain}/${addresses}`;
+            const { status, data } = await fetchJsonWithTimeout(url, 8000);
+            if (status !== 200 || !data || typeof data !== 'object') return;
+            const payload = data as { pairs?: DexScreenerPairRaw[]; pair?: DexScreenerPairRaw };
+            const pairsList: DexScreenerPairRaw[] = Array.isArray(payload.pairs)
+              ? payload.pairs
+              : payload.pair
+                ? [payload.pair]
+                : [];
 
-          const byPoolLower = new Map<string, DexScreenerPairRaw>();
-          for (const p of pairsList) {
-            if (typeof p?.pairAddress === 'string') {
-              byPoolLower.set(p.pairAddress.toLowerCase(), p);
+            const byPoolLower = new Map<string, DexScreenerPairRaw>();
+            for (const p of pairsList) {
+              if (typeof p?.pairAddress === 'string') {
+                byPoolLower.set(p.pairAddress.toLowerCase(), p);
+              }
             }
-          }
 
-          for (const item of items) {
-            const matched = byPoolLower.get(item.poolAddress.toLowerCase());
-            if (!matched) continue;
-            const price = Number(matched.priceUsd);
-            if (!Number.isFinite(price) || price <= 0) continue;
-            const changePct = Number(matched.priceChange?.h24 ?? 0);
-            const volume24h = Number(matched.volume?.h24);
-            const record: DexQuoteRecord = {
-              symbol: item.symbol,
-              price,
-              changePct: Number.isFinite(changePct) ? changePct : 0,
-              volume24h: Number.isFinite(volume24h) ? volume24h : undefined,
-              updatedAt: now,
-            };
-            quotes[item.symbol] = record;
-            dexQuoteCache.set(item.symbol, { quote: record, cachedAt: now });
+            const todayKey = getUtcDayKey(now);
+            await Promise.allSettled(
+              items.map(async (item) => {
+                try {
+                  const matched = byPoolLower.get(item.poolAddress.toLowerCase());
+                  if (!matched) return;
+                  const price = Number(matched.priceUsd);
+                  if (!Number.isFinite(price) || price <= 0) return;
+                  const fallbackChangePct = Number(matched.priceChange?.h24 ?? 0);
+                  const volume24h = Number(matched.volume?.h24);
+                  const utcOpen = await getDexUtcDayOpen(
+                    item.symbol,
+                    item.network,
+                    item.poolAddress,
+                    now
+                  );
+                  const daily = utcOpen !== null ? computeUtcDailyChange(price, utcOpen) : null;
+                  const record: DexQuoteRecord = {
+                    symbol: item.symbol,
+                    price,
+                    changePct: daily
+                      ? daily.changePct
+                      : Number.isFinite(fallbackChangePct)
+                        ? fallbackChangePct
+                        : 0,
+                    ...(daily ? { priceChange: daily.priceChange } : {}),
+                    ...(utcOpen !== null ? { utcDayOpen: utcOpen, utcDayKey: todayKey } : {}),
+                    volume24h: Number.isFinite(volume24h) ? volume24h : undefined,
+                    updatedAt: now,
+                  };
+                  quotes[item.symbol] = record;
+                  dexQuoteCache.set(item.symbol, { quote: record, cachedAt: now });
+                } catch {
+                  // Isolate individual DEX pool quote errors cleanly
+                }
+              })
+            );
+          } catch {
+            // Isolate individual chain batch errors without failing other chains
           }
         })
       );
@@ -5434,31 +6331,50 @@ async function startServer() {
       // Fallback to GeckoTerminal direct pool lookup for any pool not returned by DexScreener
       const stillMissing = missingItems.filter((item) => !quotes[item.symbol]);
       if (stillMissing.length > 0) {
+        const todayKey = getUtcDayKey(now);
         await Promise.allSettled(
           stillMissing.slice(0, 8).map(async (item) => {
-            const gtSlug = DEX_NETWORK_CONFIG[item.network].gtSlug;
-            const url = `${GECKOTERMINAL_BASE_URL}/networks/${gtSlug}/pools/${encodeURIComponent(item.poolAddress)}`;
-            const { status, data } = await fetchJsonWithTimeout(
-              url,
-              8000,
-              'application/json;version=20230302'
-            );
-            if (status !== 200 || !data || typeof data !== 'object') return;
-            const pool = (data as { data?: GeckoPoolItemRaw }).data;
-            const attrs = pool?.attributes;
-            const price = Number(attrs?.base_token_price_usd);
-            if (!Number.isFinite(price) || price <= 0) return;
-            const changePct = Number(attrs?.price_change_percentage?.h24 ?? 0);
-            const volume24h = Number(attrs?.volume_usd?.h24);
-            const record: DexQuoteRecord = {
-              symbol: item.symbol,
-              price,
-              changePct: Number.isFinite(changePct) ? changePct : 0,
-              volume24h: Number.isFinite(volume24h) ? volume24h : undefined,
-              updatedAt: now,
-            };
-            quotes[item.symbol] = record;
-            dexQuoteCache.set(item.symbol, { quote: record, cachedAt: now });
+            try {
+              const gtSlug = DEX_NETWORK_CONFIG[item.network]?.gtSlug;
+              if (!gtSlug) return;
+              const url = `${GECKOTERMINAL_BASE_URL}/networks/${gtSlug}/pools/${encodeURIComponent(item.poolAddress)}`;
+              const { status, data } = await fetchJsonWithTimeout(
+                url,
+                8000,
+                'application/json;version=20230302'
+              );
+              if (status !== 200 || !data || typeof data !== 'object') return;
+              const pool = (data as { data?: GeckoPoolItemRaw }).data;
+              const attrs = pool?.attributes;
+              const price = Number(attrs?.base_token_price_usd);
+              if (!Number.isFinite(price) || price <= 0) return;
+              const fallbackChangePct = Number(attrs?.price_change_percentage?.h24 ?? 0);
+              const volume24h = Number(attrs?.volume_usd?.h24);
+              const utcOpen = await getDexUtcDayOpen(
+                item.symbol,
+                item.network,
+                item.poolAddress,
+                now
+              );
+              const daily = utcOpen !== null ? computeUtcDailyChange(price, utcOpen) : null;
+              const record: DexQuoteRecord = {
+                symbol: item.symbol,
+                price,
+                changePct: daily
+                  ? daily.changePct
+                  : Number.isFinite(fallbackChangePct)
+                    ? fallbackChangePct
+                    : 0,
+                ...(daily ? { priceChange: daily.priceChange } : {}),
+                ...(utcOpen !== null ? { utcDayOpen: utcOpen, utcDayKey: todayKey } : {}),
+                volume24h: Number.isFinite(volume24h) ? volume24h : undefined,
+                updatedAt: now,
+              };
+              quotes[item.symbol] = record;
+              dexQuoteCache.set(item.symbol, { quote: record, cachedAt: now });
+            } catch {
+              // Isolate individual GeckoTerminal pool errors cleanly
+            }
           })
         );
       }
@@ -5605,6 +6521,91 @@ async function startServer() {
       const message = error instanceof Error ? error.message : 'Stock quotes failed';
       console.error('[GET /api/stocks/quotes]', message);
       res.status(502).json({ error: 'Unable to fetch stock quotes right now.' });
+    }
+  });
+
+  app.get('/api/ratio/klines', async (req, res) => {
+    const rawSymbolParam =
+      typeof req.query.symbol === 'string' ? req.query.symbol.trim() : '';
+    const rawInterval =
+      typeof req.query.interval === 'string' ? req.query.interval.trim() : '1d';
+    const rawEndTime = req.query.endTime !== undefined ? Number(req.query.endTime) : undefined;
+
+    const parsed = parseRatioSymbol(rawSymbolParam);
+    if (!parsed) {
+      res.status(400).json({
+        error: 'Invalid ratio symbol. Expected format RATIO:SYMBOL_A/SYMBOL_B.',
+      });
+      return;
+    }
+
+    if (!ALLOWED_INTERVALS.has(rawInterval)) {
+      res.status(400).json({
+        error: 'Invalid interval. Allowed values: 1m, 5m, 15m, 1h, 4h, 1d, 1w, 1M.',
+      });
+      return;
+    }
+
+    if (
+      rawEndTime !== undefined &&
+      (!Number.isFinite(rawEndTime) || rawEndTime <= 0 || rawEndTime > 9_999_999_999_999)
+    ) {
+      res.status(400).json({ error: 'Invalid endTime parameter.' });
+      return;
+    }
+
+    const endTimeInt = rawEndTime !== undefined ? Math.trunc(rawEndTime) : undefined;
+    const interval = rawInterval as TimeframeInterval;
+
+    try {
+      const [resA, resB] = await Promise.all([
+        fetchCachedLegBars(parsed.numerator, interval, endTimeInt),
+        fetchCachedLegBars(parsed.denominator, interval, endTimeInt),
+      ]);
+
+      const bars = alignAndBuildRatioBars(resA.bars, resB.bars, interval);
+      const pricePrecision = inferRatioPrecisionFromBars(bars);
+
+      res.json({
+        symbol: parsed.canonical,
+        numerator: parsed.numerator,
+        denominator: parsed.denominator,
+        interval,
+        pricePrecision,
+        volumePrecision: 2,
+        hasMore: Boolean(resA.hasMore && resB.hasMore && bars.length > 0),
+        bars,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Ratio klines failed';
+      console.error('[GET /api/ratio/klines]', parsed.canonical, interval, message);
+      res.status(502).json({ error: `Unable to load ratio chart for ${parsed.displayLabel}.` });
+    }
+  });
+
+  app.get('/api/ratio/quotes', async (req, res) => {
+    const rawList = typeof req.query.symbols === 'string' ? req.query.symbols : '';
+    const requested = Array.from(
+      new Set(
+        rawList
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => parseRatioSymbol(s) !== null)
+      )
+    ).slice(0, 30);
+
+    if (requested.length === 0) {
+      res.json({ quotes: {} });
+      return;
+    }
+
+    try {
+      const quotes = await fetchRatioQuotesServer(requested);
+      res.json({ quotes });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Ratio quotes failed';
+      console.error('[GET /api/ratio/quotes]', message);
+      res.status(502).json({ error: 'Unable to fetch ratio quotes right now.' });
     }
   });
 
@@ -7898,6 +8899,213 @@ async function startServer() {
     }
 
     res.status(502).json({ ok: false, error: lastErr });
+  });
+
+  // ── GIPHY Stickers & GIFs Proxy (VINNIEVIEW_GIPHY_API_KEY stays strictly server-side) ──
+  interface GiphyNormalizedItem {
+    id: string;
+    title: string;
+    url: string;
+    previewUrl: string;
+    width: number;
+    height: number;
+    aspectRatio: number;
+    mediaType: 'sticker' | 'gif';
+  }
+
+  interface GiphyCacheEntry {
+    expiresAt: number;
+    payload: {
+      configured: true;
+      items: GiphyNormalizedItem[];
+      total: number;
+      offset: number;
+      hasMore: boolean;
+    };
+  }
+
+  const giphySearchCache = new Map<string, GiphyCacheEntry>();
+  const GIPHY_CACHE_TTL_MS = 5 * 60_000;
+  const GIPHY_CACHE_MAX_ENTRIES = 120;
+
+  function isSafeGiphyCdnUrl(raw: unknown): raw is string {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 512) return false;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:') return false;
+      const host = parsed.hostname.toLowerCase();
+      return host === 'giphy.com' || host.endsWith('.giphy.com');
+    } catch {
+      return false;
+    }
+  }
+
+  app.get('/api/giphy/search', async (req, res) => {
+    const apiKey = (process.env.VINNIEVIEW_GIPHY_API_KEY || '').trim();
+    const rawType = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : '';
+    const endpointType: 'stickers' | 'gifs' = rawType === 'gifs' || rawType === 'gif' ? 'gifs' : 'stickers';
+    const mediaType: 'sticker' | 'gif' = endpointType === 'gifs' ? 'gif' : 'sticker';
+
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
+    const parsedLimit = Number(req.query.limit);
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.max(1, Math.min(30, Math.round(parsedLimit)))
+      : 24;
+    const parsedOffset = Number(req.query.offset);
+    const offset = Number.isFinite(parsedOffset)
+      ? Math.max(0, Math.min(200, Math.round(parsedOffset)))
+      : 0;
+
+    if (!apiKey) {
+      res.json({
+        configured: false,
+        items: [],
+        total: 0,
+        offset,
+        hasMore: false,
+        message: 'Set VINNIEVIEW_GIPHY_API_KEY in Settings -> Secrets to enable GIPHY search.',
+      });
+      return;
+    }
+
+    const cacheKey = `${endpointType}:${rawQuery.toLowerCase()}:${limit}:${offset}`;
+    const now = Date.now();
+    const cached = giphySearchCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      res.json(cached.payload);
+      return;
+    }
+
+    const endpointPath = rawQuery.length > 0 ? 'search' : 'trending';
+    const upstreamUrl = new URL(`https://api.giphy.com/v1/${endpointType}/${endpointPath}`);
+    upstreamUrl.searchParams.set('api_key', apiKey);
+    upstreamUrl.searchParams.set('limit', String(limit));
+    upstreamUrl.searchParams.set('offset', String(offset));
+    upstreamUrl.searchParams.set('rating', 'pg-13');
+    if (rawQuery.length > 0) {
+      upstreamUrl.searchParams.set('q', rawQuery);
+      upstreamUrl.searchParams.set('lang', 'en');
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const upstream = await fetch(upstreamUrl.toString(), {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      const json = (await upstream.json().catch(() => null)) as {
+        data?: Array<{
+          id?: string;
+          title?: string;
+          images?: Record<
+            string,
+            { url?: string; width?: string; height?: string; webp?: string } | undefined
+          >;
+        }>;
+        pagination?: { total_count?: number; count?: number; offset?: number };
+        meta?: { status?: number; msg?: string };
+      } | null;
+
+      if (!upstream.ok) {
+        const msg = json?.meta?.msg || `GIPHY HTTP ${upstream.status}`;
+        res.status(upstream.status === 401 || upstream.status === 403 ? 401 : 502).json({
+          configured: true,
+          error:
+            upstream.status === 401 || upstream.status === 403
+              ? 'GIPHY rejected VINNIEVIEW_GIPHY_API_KEY. Verify your API key in Settings -> Secrets.'
+              : `GIPHY search failed (${msg}).`,
+          items: [],
+          total: 0,
+          offset,
+          hasMore: false,
+        });
+        return;
+      }
+
+      const rawList = Array.isArray(json?.data) ? json.data : [];
+      const items: GiphyNormalizedItem[] = [];
+
+      for (const entry of rawList) {
+        const id = typeof entry?.id === 'string' ? entry.id.trim().slice(0, 64) : '';
+        if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) continue;
+        const images = entry?.images ?? {};
+        const primary =
+          images.fixed_height ??
+          images.downsized ??
+          images.downsized_medium ??
+          images.fixed_width ??
+          images.original;
+        const preview =
+          images.fixed_height_small ??
+          images.fixed_width_small ??
+          images.fixed_height ??
+          primary;
+
+        const primaryUrl = primary?.url ?? primary?.webp;
+        if (!isSafeGiphyCdnUrl(primaryUrl)) continue;
+        const previewCandidate = preview?.url ?? preview?.webp;
+        const previewUrl = isSafeGiphyCdnUrl(previewCandidate) ? previewCandidate : primaryUrl;
+
+        const rawW = Number(primary?.width);
+        const rawH = Number(primary?.height);
+        const width = Number.isFinite(rawW) && rawW > 0 ? Math.round(rawW) : 200;
+        const height = Number.isFinite(rawH) && rawH > 0 ? Math.round(rawH) : 200;
+        const aspectRatio = Number(Math.max(0.2, Math.min(5, width / height)).toFixed(4));
+        const title =
+          typeof entry?.title === 'string' && entry.title.trim().length > 0
+            ? entry.title.trim().slice(0, 120)
+            : 'GIPHY Marker';
+
+        items.push({
+          id,
+          title,
+          url: primaryUrl,
+          previewUrl,
+          width,
+          height,
+          aspectRatio,
+          mediaType,
+        });
+      }
+
+      const totalCount = Number(json?.pagination?.total_count);
+      const total = Number.isFinite(totalCount) ? totalCount : offset + items.length;
+      const hasMore = offset + items.length < total && items.length >= limit;
+
+      const payload = {
+        configured: true as const,
+        items,
+        total,
+        offset,
+        hasMore,
+      };
+
+      if (giphySearchCache.size >= GIPHY_CACHE_MAX_ENTRIES) {
+        const oldestKey = giphySearchCache.keys().next().value;
+        if (oldestKey) giphySearchCache.delete(oldestKey);
+      }
+      giphySearchCache.set(cacheKey, {
+        expiresAt: now + GIPHY_CACHE_TTL_MS,
+        payload,
+      });
+
+      res.json(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'GIPHY request failed';
+      res.status(502).json({
+        configured: true,
+        error: msg,
+        items: [],
+        total: 0,
+        offset,
+        hasMore: false,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
   });
 
   const isProd = process.env.NODE_ENV === 'production';

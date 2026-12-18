@@ -2,6 +2,7 @@ import React from 'react';
 import { Bell, Copy, Lock, Trash2, Unlock, X } from 'lucide-react';
 import type {
   EmojiMarkerExtendData,
+  GifMarkerExtendData,
   LineStyleType,
   SerializedDrawing,
 } from '../types/trading';
@@ -9,9 +10,12 @@ import { EMOJI_SIZE_PRESETS } from '../utils/customOverlays';
 import {
   DEFAULT_EMOJI_COLOR,
   DEFAULT_EMOJI_FONT_SIZE,
+  GIF_OPACITY_PRESETS,
   MAX_NOTE_LENGTH,
   sanitizeEmojiExtendData,
+  sanitizeGifExtendData,
 } from '../utils/storage';
+import { ChartMarkerIcon } from './ChartMarkerIcon';
 
 const COLOR_SWATCHES = [
   { hex: '#2962ff', label: 'Blue' },
@@ -32,7 +36,7 @@ interface FloatingDrawingToolbarProps {
       lineStyle: LineStyleType;
       lineWidth: number;
       lock: boolean;
-      extendData: string | EmojiMarkerExtendData;
+      extendData: string | EmojiMarkerExtendData | GifMarkerExtendData;
     }>
   ) => void;
   onClone: () => void;
@@ -50,6 +54,7 @@ export function FloatingDrawingToolbar({
   onClose,
 }: FloatingDrawingToolbarProps) {
   const isEmoji = drawing.name === 'emojiMarker';
+  const isGif = drawing.name === 'gifMarker';
   const isHorizontalLevel =
     drawing.name === 'horizontalStraightLine' ||
     drawing.name === 'horizontalRayLine' ||
@@ -68,6 +73,9 @@ export function FloatingDrawingToolbar({
         color: DEFAULT_EMOJI_COLOR,
       }
     : { symbol: '🚀', fontSize: DEFAULT_EMOJI_FONT_SIZE, color: DEFAULT_EMOJI_COLOR };
+  const gifData: GifMarkerExtendData | null = isGif
+    ? sanitizeGifExtendData(drawing.extendData)
+    : null;
 
   return (
     <div
@@ -77,13 +85,63 @@ export function FloatingDrawingToolbar({
       onMouseDown={(e) => e.stopPropagation()}
       className="absolute top-14 left-1/2 z-30 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded border border-[#2a2e39] bg-[#131722]/95 px-2.5 py-1.5 shadow-2xl backdrop-blur-sm"
     >
-      {isEmoji ? (
+      {isGif && gifData ? (
         <>
           <span
-            className="flex h-6 w-6 items-center justify-center text-base select-none"
+            className="flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-sm border border-[#2a2e39] bg-[#0b0e11] select-none"
+            title={gifData.title}
+          >
+            <img
+              src={gifData.previewUrl}
+              alt={gifData.title}
+              referrerPolicy="no-referrer"
+              draggable={false}
+              className="h-full w-full object-contain"
+            />
+          </span>
+
+          <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />
+
+          {/* Opacity Presets (100% / 75% / 50% / 25%) */}
+          <div className="flex items-center gap-0.5" role="group" aria-label="GIF opacity">
+            {GIF_OPACITY_PRESETS.map((preset) => {
+              const pct = Math.round(preset * 100);
+              const active = Math.abs(gifData.opacity - preset) < 0.015;
+              return (
+                <button
+                  key={pct}
+                  type="button"
+                  data-testid={`gif-opacity-${pct}`}
+                  title={`Opacity ${pct}%`}
+                  aria-label={`Set opacity to ${pct}%`}
+                  aria-pressed={active}
+                  onClick={() =>
+                    onUpdate({
+                      extendData: {
+                        ...gifData,
+                        opacity: preset,
+                      },
+                    })
+                  }
+                  className={`flex h-6 min-w-[34px] items-center justify-center rounded px-1.5 font-mono text-[11px] font-medium tabular-nums transition-colors ${
+                    active
+                      ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                      : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+                  }`}
+                >
+                  {pct}%
+                </button>
+              );
+            })}
+          </div>
+        </>
+      ) : isEmoji ? (
+        <>
+          <span
+            className="flex h-6 w-6 items-center justify-center select-none"
             aria-hidden="true"
           >
-            {emojiData.symbol}
+            <ChartMarkerIcon symbol={emojiData.symbol} size={18} />
           </span>
 
           <div className="h-4 w-px bg-[#2a2e39]" aria-hidden="true" />

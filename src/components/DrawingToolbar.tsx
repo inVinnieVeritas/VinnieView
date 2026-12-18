@@ -25,7 +25,7 @@ import {
   Type,
   Unlock,
 } from 'lucide-react';
-import type { DrawingToolId, MagnetMode } from '../types/trading';
+import type { DrawingToolId, GiphySearchItem, MagnetMode } from '../types/trading';
 import { loadRecentEmojis, saveRecentEmoji } from '../utils/customOverlays';
 import { formatSymbolDisplay } from '../utils/market';
 import { EmojiPickerPopover } from './EmojiPickerPopover';
@@ -38,11 +38,13 @@ interface DrawingToolbarProps {
   drawingsHidden: boolean;
   hasSelectedDrawing: boolean;
   selectedEmoji: string;
+  selectedGif: GiphySearchItem | null;
   drawingCount: number;
   activeIndicatorCount: number;
   activeSymbol: string;
   onSelectTool: (tool: DrawingToolId) => void;
   onSelectEmoji: (emoji: string) => void;
+  onSelectGif: (gif: GiphySearchItem) => void;
   onToggleMagnet: () => void;
   onToggleStayInDrawingMode: () => void;
   onToggleLockAllDrawings: () => void;
@@ -53,7 +55,7 @@ interface DrawingToolbarProps {
   onClearDrawingsAndIndicators: () => void;
 }
 
-type GroupId = 'lines' | 'fib' | 'shapes' | 'annotations';
+type GroupId = 'lines' | 'fib' | 'shapes';
 
 interface ToolOption {
   id: DrawingToolId;
@@ -133,15 +135,6 @@ const TOOL_GROUPS: ToolGroup[] = [
       { id: 'brush', label: 'Brush', icon: Brush },
     ],
   },
-  {
-    id: 'annotations',
-    label: 'Annotations',
-    defaultTool: 'simpleAnnotation',
-    items: [
-      { id: 'simpleAnnotation', label: 'Text Note', icon: Type },
-      { id: 'emojiMarker', label: 'Emoji / Icon Picker', icon: Smile },
-    ],
-  },
 ];
 
 const TOOLBAR_GROUPS_STORAGE_KEY = 'vinnieview_toolbar_groups_v1';
@@ -151,7 +144,6 @@ function loadRememberedGroupTools(): Record<GroupId, DrawingToolId> {
     lines: 'segment',
     fib: 'fibonacciLine',
     shapes: 'rectBox',
-    annotations: 'simpleAnnotation',
   };
   if (typeof window === 'undefined') return defaults;
   try {
@@ -190,11 +182,13 @@ export function DrawingToolbar({
   drawingsHidden,
   hasSelectedDrawing,
   selectedEmoji,
+  selectedGif,
   drawingCount,
   activeIndicatorCount,
   activeSymbol,
   onSelectTool,
   onSelectEmoji,
+  onSelectGif,
   onToggleMagnet,
   onToggleStayInDrawingMode,
   onToggleLockAllDrawings,
@@ -286,11 +280,6 @@ export function DrawingToolbar({
     });
     setOpenFlyout(null);
     setConfirmClear(false);
-
-    if (toolId === 'emojiMarker') {
-      setEmojiPickerOpen(true);
-      return;
-    }
     setEmojiPickerOpen(false);
     onSelectTool(toolId);
   };
@@ -301,6 +290,12 @@ export function DrawingToolbar({
     setEmojiPickerOpen(false);
     setConfirmClear(false);
     onSelectEmoji(emoji);
+  };
+
+  const handlePickGif = (gif: GiphySearchItem) => {
+    setEmojiPickerOpen(false);
+    setConfirmClear(false);
+    onSelectGif(gif);
   };
 
   return (
@@ -340,9 +335,7 @@ export function DrawingToolbar({
           const activeOption =
             group.items.find((item) => item.id === rememberedId) ?? group.items[0];
           const ActiveIcon = activeOption.icon;
-          const groupIsActive =
-            group.items.some((item) => item.id === activeTool) ||
-            (group.id === 'annotations' && emojiPickerOpen);
+          const groupIsActive = group.items.some((item) => item.id === activeTool);
           const isFlyoutOpen = openFlyout === group.id;
 
           return (
@@ -360,7 +353,6 @@ export function DrawingToolbar({
               <button
                 type="button"
                 data-testid={`tool-group-${group.id}`}
-                data-emoji-trigger={group.id === 'annotations' ? 'true' : undefined}
                 title={`${activeOption.label} (${group.label})`}
                 aria-label={`${activeOption.label} — ${group.label}`}
                 aria-pressed={groupIsActive}
@@ -431,17 +423,6 @@ export function DrawingToolbar({
                   })}
                 </div>
               )}
-
-              {/* Existing Emoji & Icon Picker Popover anchored to Annotations slot */}
-              {group.id === 'annotations' && (
-                <EmojiPickerPopover
-                  isOpen={emojiPickerOpen}
-                  recentEmojis={recentEmojis}
-                  selectedEmoji={selectedEmoji}
-                  onSelectEmoji={handlePickEmoji}
-                  onClose={() => setEmojiPickerOpen(false)}
-                />
-              )}
             </div>
           );
         })}
@@ -468,7 +449,70 @@ export function DrawingToolbar({
           <Ruler className="h-4 w-4" />
         </button>
 
-        {/* Horizontal Divider */}
+        {/* Divider: Drawing Tools → Annotations (Text & Icons / GIFs) */}
+        <div className="my-1.5 h-px w-6 bg-[#2a2e39]" role="separator" />
+
+        {/* Dedicated Standalone Text Note Button */}
+        <button
+          type="button"
+          data-testid="tool-text-note"
+          title="Text Note (Esc to cancel)"
+          aria-label="Text Note"
+          aria-pressed={activeTool === 'simpleAnnotation'}
+          onClick={() => {
+            setOpenFlyout(null);
+            setEmojiPickerOpen(false);
+            setConfirmClear(false);
+            onSelectTool(activeTool === 'simpleAnnotation' ? 'cursor' : 'simpleAnnotation');
+          }}
+          className={`flex h-8 w-8 items-center justify-center rounded transition-colors focus-visible:outline-2 focus-visible:outline-[#2962ff] ${
+            activeTool === 'simpleAnnotation'
+              ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+              : 'text-[#868993] hover:bg-[#1e222d] hover:text-[#d1d4dc]'
+          }`}
+        >
+          <Type className="h-4 w-4" />
+        </button>
+
+        {/* Dedicated Standalone Icons & GIFs Picker Button + Popover */}
+        <div className="relative">
+          <button
+            type="button"
+            data-testid="tool-icons-gifs"
+            data-emoji-trigger="true"
+            title="Icons & GIFs"
+            aria-label="Icons & GIFs Picker"
+            aria-haspopup="dialog"
+            aria-expanded={emojiPickerOpen}
+            aria-pressed={
+              emojiPickerOpen || activeTool === 'emojiMarker' || activeTool === 'gifMarker'
+            }
+            onClick={() => {
+              setOpenFlyout(null);
+              setConfirmClear(false);
+              setEmojiPickerOpen((prev) => !prev);
+            }}
+            className={`flex h-8 w-8 items-center justify-center rounded transition-colors focus-visible:outline-2 focus-visible:outline-[#2962ff] ${
+              emojiPickerOpen || activeTool === 'emojiMarker' || activeTool === 'gifMarker'
+                ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                : 'text-[#868993] hover:bg-[#1e222d] hover:text-[#d1d4dc]'
+            }`}
+          >
+            <Smile className="h-4 w-4" />
+          </button>
+
+          <EmojiPickerPopover
+            isOpen={emojiPickerOpen}
+            recentEmojis={recentEmojis}
+            selectedEmoji={selectedEmoji}
+            selectedGif={selectedGif}
+            onSelectEmoji={handlePickEmoji}
+            onSelectGif={handlePickGif}
+            onClose={() => setEmojiPickerOpen(false)}
+          />
+        </div>
+
+        {/* Divider: Annotations → Action & Cleanup Controls */}
         <div className="my-1.5 h-px w-6 bg-[#2a2e39]" role="separator" />
 
         {/* Utility 1: Magnet Mode */}

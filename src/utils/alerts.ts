@@ -16,6 +16,7 @@ import {
   isCronStaticCondition,
 } from './cronAlerts';
 import { isDexSymbol, isKrakenSymbol, isKucoinSymbol, isOkxSymbol, isStockSymbol } from './market';
+import { isRatioSymbol } from './ratio';
 
 export const ALERTS_STORAGE_KEY = 'vinnieview_alerts_v1';
 export const MAX_ALERTS = 100;
@@ -39,6 +40,7 @@ const VALID_SOURCES = new Set<PriceAlertSource>([
   'okx',
   'dex',
   'yahoo',
+  'ratio',
 ]);
 const VALID_ALERT_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -60,6 +62,7 @@ export function generateAlertId(): string {
 }
 
 export function resolveAlertSource(symbol: string): PriceAlertSource {
+  if (isRatioSymbol(symbol)) return 'ratio';
   if (isDexSymbol(symbol)) return 'dex';
   if (isKrakenSymbol(symbol)) return 'kraken';
   if (isKucoinSymbol(symbol)) return 'kucoin';

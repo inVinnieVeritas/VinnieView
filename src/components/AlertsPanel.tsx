@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -169,7 +169,11 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   } | null>(null);
   const vapidConfigured = Boolean(getVapidPublicKey());
 
-  // Sync draft (from horizontal line click OR EMA legend click) into form fields
+  const quotesRef = useRef(quotes);
+  quotesRef.current = quotes;
+  const wasOpenRef = useRef(false);
+
+  // Sync draft (from horizontal line click OR EMA legend click) into form fields strictly when draft changes
   useEffect(() => {
     if (!draft) return;
     setSymbol(draft.symbol);
@@ -187,7 +191,7 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
       setWithinPctInput(String(draft.withinPct ?? DEFAULT_EMA_WITHIN_PCT));
     } else {
       setAlertMode('price');
-      const currentPrice = quotes[draft.symbol]?.price;
+      const currentPrice = quotesRef.current[draft.symbol]?.price;
       const targetVal = draft.targetPrice ?? currentPrice ?? 0;
       setStaticCondition(
         draft.condition === 'above' || draft.condition === 'below' || draft.condition === 'cross'
@@ -196,19 +200,21 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
       );
       setTargetPriceInput(targetVal > 0 ? formatDraftPriceInput(targetVal) : '');
     }
-  }, [draft, quotes, activeInterval]);
+  }, [draft, activeInterval]);
 
-  // Keep default symbol aligned when opening without a draft
+  // Keep default symbol aligned strictly on closed -> open transition (never overwrite user selection on live quote ticks)
   useEffect(() => {
-    if (open && !draft) {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (justOpened && !draft) {
       setSymbol(activeSymbol);
-      const livePrice = quotes[activeSymbol]?.price;
+      const livePrice = quotesRef.current[activeSymbol]?.price;
       if (livePrice && Number.isFinite(livePrice)) {
         setTargetPriceInput((prev) => (prev ? prev : formatDraftPriceInput(livePrice)));
       }
       setPermission(getNotificationPermissionState());
     }
-  }, [open, activeSymbol, draft, quotes]);
+  }, [open, activeSymbol, draft]);
 
   // Fetch live EMA preview when Dynamic EMA mode is visible
   const parsedPreviewPeriod = Math.trunc(Number(emaPeriodInput.trim()));

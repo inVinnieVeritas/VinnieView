@@ -6,15 +6,19 @@ import type {
   TickerQuote,
 } from '../types/trading';
 import {
+  computeUtcDailyChange,
+  extractTodayUtcDayOpen,
   formatPrice,
   formatSymbolDisplay,
   getCurrencySymbol,
   getSymbolSourceLabel,
+  getUtcDayKey,
   isDexSymbol,
   isFuturesSymbol,
   isOkxSymbol,
   isStockSymbol,
 } from '../utils/market';
+import { isRatioSymbol } from '../utils/ratio';
 import {
   computePerformanceGrid,
   computeSeasonalsSeries,
@@ -61,6 +65,7 @@ interface SymbolDetailsCardProps {
   expanded?: boolean;
   mobileFullScreen?: boolean;
   onToggleExpanded?: () => void;
+  onUtcDayOpenResolved?: (symbol: string, open: number, utcDayKey?: string) => void;
 }
 
 const CLIENT_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -88,6 +93,9 @@ function getFallbackAssetName(
   if (stats?.name) return stats.name;
   if (stockInfo?.name) return stockInfo.name;
   if (pair?.name) return pair.name;
+  if (isRatioSymbol(symbol)) {
+    return 'Cross-Asset Ratio';
+  }
   if (isDexSymbol(symbol)) {
     return `${formatSymbolDisplay(symbol)} Pool`;
   }
@@ -110,6 +118,7 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
   expanded: controlledExpanded,
   mobileFullScreen = false,
   onToggleExpanded,
+  onUtcDayOpenResolved,
 }) => {
   const [internalExpanded, setInternalExpanded] = useState(true);
   const expanded = controlledExpanded !== undefined ? controlledExpanded : internalExpanded;
@@ -150,6 +159,7 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
   }, [keyFacts]);
 
   // Fetch daily candles (for 30d avg volume, Performance Grid, 3Y Seasonals, Technicals Gauge)
+  const isRatio = isRatioSymbol(symbol);
   useEffect(() => {
     if (!symbol) return;
     const cached = dailyHistoryClientCache.get(cacheKey);
@@ -164,7 +174,11 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
     setDailyBars([]);
     setHistoryLoading(true);
 
-    fetch(`/api/ticker/daily-history?symbol=${encodeURIComponent(symbol)}`)
+    const historyUrl = isRatio
+      ? `/api/ratio/klines?symbol=${encodeURIComponent(symbol)}&interval=1d`
+      : `/api/ticker/daily-history?symbol=${encodeURIComponent(symbol)}`;
+
+    fetch(historyUrl)
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then((payload: { bars?: DailyCandle[] }) => {
         if (cancelled) return;
@@ -182,11 +196,15 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [symbol, cacheKey]);
+  }, [symbol, cacheKey, isRatio]);
 
   // Fetch Key Stats (10m server + client cache; CoinGecko / DexScreener / Yahoo metadata)
   useEffect(() => {
-    if (!symbol) return;
+    if (!symbol || isRatio) {
+      setStats(null);
+      setStatsLoading(false);
+      return;
+    }
     const cached = tickerStatsClientCache.get(cacheKey);
     const now = Date.now();
     if (cached && now - cached.fetchedAt < CLIENT_CACHE_TTL_MS) {
@@ -216,14 +234,30 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [symbol, cacheKey]);
+  }, [symbol, cacheKey, isRatio]);
 
   const assetType: 'crypto' | 'stock' = isStockSymbol(symbol) ? 'stock' : 'crypto';
   const isFuture = isFuturesSymbol(symbol);
   const displaySymbol = formatSymbolDisplay(symbol);
-  const sourceLabel = stats?.exchange ?? stockInfo?.exchange ?? getSymbolSourceLabel(symbol);
+  const sourceLabel = isRatio
+    ? 'Cross-Asset Ratio'
+    : stats?.exchange ?? stockInfo?.exchange ?? getSymbolSourceLabel(symbol);
   const assetName = getFallbackAssetName(symbol, pair, stockInfo, stats);
-  const currencyPrefix = getCurrencySymbol(stats?.currency ?? pair?.currency ?? quote?.currency);
+  const currencyPrefix = isRatio
+    ? ''
+    : getCurrencySymbol(stats?.currency ?? pair?.currency ?? quote?.currency);
+
+  // Hydrate central utcDayOpen baseline from loaded 1D candle for crypto tickers (especially KuCoin & DEX)
+  const todayUtcOpenFromBars = useMemo(() => {
+    if (assetType !== 'crypto' || isRatio) return null;
+    return extractTodayUtcDayOpen(dailyBars);
+  }, [assetType, isRatio, dailyBars]);
+
+  useEffect(() => {
+    if (assetType === 'crypto' && !isRatio && todayUtcOpenFromBars !== null) {
+      onUtcDayOpenResolved?.(symbol, todayUtcOpenFromBars, getUtcDayKey());
+    }
+  }, [assetType, isRatio, symbol, todayUtcOpenFromBars, onUtcDayOpenResolved]);
 
   const livePrice =
     quote?.price && Number.isFinite(quote.price) && quote.price > 0
@@ -234,14 +268,32 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
           ? dailyBars[dailyBars.length - 1].close
           : undefined;
 
+  const activeUtcDayOpen =
+    assetType === 'crypto'
+      ? quote?.utcDayOpen !== undefined && Number.isFinite(quote.utcDayOpen) && quote.utcDayOpen > 0
+        ? quote.utcDayOpen
+        : todayUtcOpenFromBars !== null
+          ? todayUtcOpenFromBars
+          : pair?.utcDayOpen !== undefined && Number.isFinite(pair.utcDayOpen) && pair.utcDayOpen > 0
+            ? pair.utcDayOpen
+            : null
+      : null;
+
+  const utcDailyFromOpen = useMemo(() => {
+    if (livePrice === undefined || activeUtcDayOpen === null) return null;
+    return computeUtcDailyChange(livePrice, activeUtcDayOpen);
+  }, [livePrice, activeUtcDayOpen]);
+
   const quoteChangePct =
-    quote?.changePct !== undefined && Number.isFinite(quote.changePct)
-      ? quote.changePct
-      : quote?.change24h !== undefined && Number.isFinite(quote.change24h)
-        ? quote.change24h
-        : pair?.change24h !== undefined && Number.isFinite(pair.change24h)
-          ? pair.change24h
-          : undefined;
+    utcDailyFromOpen !== null
+      ? utcDailyFromOpen.changePct
+      : quote?.changePct !== undefined && Number.isFinite(quote.changePct)
+        ? quote.changePct
+        : quote?.change24h !== undefined && Number.isFinite(quote.change24h)
+          ? quote.change24h
+          : pair?.change24h !== undefined && Number.isFinite(pair.change24h)
+            ? pair.change24h
+            : undefined;
 
   const changePct =
     quoteChangePct !== undefined
@@ -253,12 +305,16 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
         : undefined;
 
   const changeAbs = useMemo(() => {
+    if (utcDailyFromOpen !== null) return utcDailyFromOpen.priceChange;
+    if (quote?.priceChange !== undefined && Number.isFinite(quote.priceChange)) {
+      return quote.priceChange;
+    }
     if (livePrice === undefined || changePct === undefined) return undefined;
     const denom = 1 + changePct / 100;
     if (denom <= 0) return undefined;
     const prev = livePrice / denom;
     return livePrice - prev;
-  }, [livePrice, changePct]);
+  }, [utcDailyFromOpen, quote?.priceChange, livePrice, changePct]);
 
   const isUp = (changePct ?? 0) >= 0;
 

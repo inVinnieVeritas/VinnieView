@@ -6,11 +6,60 @@ import {
   signOut as firebaseSignOut,
   type User,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function initFirestoreClient(): Firestore {
+  const databaseId = firebaseConfig.firestoreDatabaseId;
+  const isBrowser = typeof window !== 'undefined';
+
+  if (!isBrowser) {
+    return getFirestore(app, databaseId);
+  }
+
+  // Force HTTP long-polling in browser environments so streaming WebChannel requests
+  // are never buffered indefinitely by iframes, proxies, or VPNs (prevents the 10s
+  // "Could not reach Cloud Firestore backend" offline timeout).
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      databaseId
+    );
+  } catch {
+    // Fallback when IndexedDB is unavailable (e.g., restricted iframe / private mode)
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalForceLongPolling: true,
+          localCache: memoryLocalCache(),
+        },
+        databaseId
+      );
+    } catch {
+      return getFirestore(app, databaseId);
+    }
+  }
+}
+
+export const db = initFirestoreClient();
 export const auth = getAuth(app);
 
 const googleProvider = new GoogleAuthProvider();
@@ -47,7 +96,30 @@ export function extractFirestoreErrorCode(error: unknown): string | null {
   if (error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string') {
     return (error as { code: string }).code;
   }
+  if (error instanceof Error && error.message.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(error.message) as { code?: unknown };
+      if (typeof parsed.code === 'string' && parsed.code) {
+        return parsed.code;
+      }
+    } catch {
+      // Ignore non-JSON error messages
+    }
+  }
   return null;
+}
+
+export function isFirestoreOfflineError(error: unknown): boolean {
+  const code = extractFirestoreErrorCode(error);
+  if (code === 'unavailable' || code === 'failed-precondition') {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return (
+    message.includes('the client is offline') ||
+    message.includes('Could not reach Cloud Firestore backend') ||
+    message.includes('unavailable')
+  );
 }
 
 export function handleFirestoreError(
@@ -74,11 +146,15 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error(
-    `Firestore Error [${code ?? 'unknown'}] (${operationType} ${path ?? 'unknown-path'}):`,
-    JSON.stringify(errInfo)
-  );
-  throw new Error(JSON.stringify(errInfo));
+  const serialized = JSON.stringify(errInfo);
+  if (code !== 'unavailable') {
+    console.error(
+      `Firestore Error [${code ?? 'unknown'}] (${operationType} ${path ?? 'unknown-path'}):`,
+      serialized
+    );
+  }
+  const wrapped = Object.assign(new Error(serialized), { code: code ?? undefined });
+  throw wrapped;
 }
 
 export async function signInWithGoogle(): Promise<User> {
@@ -94,7 +170,11 @@ async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    if (
+      error instanceof Error &&
+      error.message.includes('the client is offline') &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
       console.error('Please check your Firebase configuration.');
     }
   }

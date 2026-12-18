@@ -1,6 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth, extractFirestoreErrorCode, signInWithGoogle, signOutUser } from './firebase';
+import {
+  auth,
+  extractFirestoreErrorCode,
+  isFirestoreOfflineError,
+  signInWithGoogle,
+  signOutUser,
+} from './firebase';
 import {
   addCloudWatchlistSymbol,
   createCloudAlert,
@@ -29,9 +35,11 @@ import type {
   AlertDraft,
   AssetType,
   ChartDisplaySettings,
+  CompareOverlayItem,
   DrawingToolId,
   EmaAlertCondition,
   EmaAlertSnapshot,
+  GiphySearchItem,
   IndicatorKey,
   IndicatorSettings,
   MagnetMode,
@@ -48,7 +56,7 @@ import type {
   StockSearchResult,
   TickerQuote,
   TimeframeInterval,
-  WatchlistFlagColor,
+  WatchlistFlagValue,
   WatchlistSectionKey,
   WorkspaceState,
 } from './types/trading';
@@ -71,13 +79,17 @@ import {
 import { isCronEmaCondition } from './utils/cronAlerts';
 import { sanitizeMarketBriefSettings } from './utils/marketBrief';
 import {
+  applyLivePriceToUtcDayQuote,
   formatPrice,
   formatSymbolDisplay,
+  getUtcDayKey,
   inferPricePrecision,
   isDexSymbol,
   isKrakenSymbol,
   isKucoinSymbol,
   isStockSymbol,
+  normalizeBinanceSymbol,
+  type UtcDayOpenBaseline,
 } from './utils/market';
 import { showLocalPriceAlertNotification } from './utils/pwa';
 import {
@@ -97,22 +109,32 @@ import {
   updateTransactionInHolding,
 } from './utils/portfolio';
 import {
+  appendWatchlistSymbol,
   areDrawingsEqual,
   clearLocalMigrationKeys,
   hasUnmergedLocalDifferences,
   isLocalMergeDismissed,
+  loadCompareOverlays,
   loadLocalWorkspace,
   markLocalMergeDismissed,
-  MAX_WATCHLIST_ITEMS,
+  mergeBootstrappedCloudWorkspace,
   mergeWorkspaces,
   normalizeWatchlistSymbol,
   reconcileRemoteWatchlist,
+  reconcileRemoteWatchlistFlags,
+  removeWatchlistSymbol,
   resolveRowDensity,
   resolveTickerFontSize,
   sanitizeDisplay,
-  sanitizeWatchlistFlags,
+  saveCompareOverlays,
   saveLocalWorkspace,
 } from './utils/storage';
+import {
+  COMPARE_OVERLAY_COLORS,
+  inferRatioPricePrecision,
+  isRatioSymbol,
+  MAX_COMPARE_OVERLAYS,
+} from './utils/ratio';
 import { AlertsPanel, type CreateAlertInput } from './components/AlertsPanel';
 import type { ChartAlertEditPatch } from './components/ChartAlertPopover';
 import { ChartCanvas, type ChartCanvasHandle } from './components/ChartCanvas';
@@ -176,11 +198,16 @@ function VinnieViewApp() {
   );
   const [activeBarsSummary, setActiveBarsSummary] = useState<ActiveBarsSummary | null>(null);
   const [selectedEmoji, setSelectedEmoji] = useState<string>('🚀');
+  const [selectedGif, setSelectedGif] = useState<GiphySearchItem | null>(null);
   const [hasSelectedDrawing, setHasSelectedDrawing] = useState(false);
   const [historyState, setHistoryState] = useState({ canUndo: false, canRedo: false });
 
   const [symbolSearchOpen, setSymbolSearchOpen] = useState(false);
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareOverlays, setCompareOverlays] = useState<CompareOverlayItem[]>(() =>
+    loadCompareOverlays()
+  );
   const [indicatorSettingsTarget, setIndicatorSettingsTarget] = useState<IndicatorKey | null>(
     null
   );
@@ -199,13 +226,17 @@ function VinnieViewApp() {
 
   const chartHandleRef = useRef<ChartCanvasHandle>(null);
   const workspaceRef = useRef(workspace);
-  workspaceRef.current = workspace;
+  useEffect(() => {
+    workspaceRef.current = workspace;
+  }, [workspace]);
   const portfolioRef = useRef(portfolio);
   portfolioRef.current = portfolio;
   const alertsRef = useRef(alerts);
   alertsRef.current = alerts;
   const quotesRef = useRef(quotes);
   quotesRef.current = quotes;
+  const utcDayOpenBySymbolRef = useRef<Map<string, UtcDayOpenBaseline>>(new Map());
+  const [utcDayKeyState, setUtcDayKeyState] = useState<string>(() => getUtcDayKey());
   const pendingAlertUpdatesRef = useRef<Map<string, PriceAlert>>(new Map());
   const pendingAlertDeletesRef = useRef<Set<string>>(new Set());
   const prevQuotePricesRef = useRef<Record<string, number>>({});
@@ -215,6 +246,10 @@ function VinnieViewApp() {
   const inFlightMetaWritesRef = useRef(0);
   const pendingWatchlistAddsRef = useRef<Set<string>>(new Set());
   const pendingWatchlistRemovalsRef = useRef<Set<string>>(new Set());
+  const pendingWatchlistFlagsRef = useRef<Map<string, WatchlistFlagValue>>(new Map());
+  const pendingWatchlistCleanupTimersRef = useRef<Map<string, number>>(new Map());
+  const lastObservedRemoteUpdatedAtRef = useRef(0);
+  const explicitEmptyWatchlistRef = useRef(false);
   const pendingMetaSyncRef = useRef(false);
   const pendingDisplaySyncRef = useRef<ChartDisplaySettings | null>(null);
   const portfolioSaveTimerRef = useRef<number | null>(null);
@@ -224,6 +259,33 @@ function VinnieViewApp() {
   authReadyRef.current = authReady;
   const cloudReadyUidRef = useRef<string | null>(null);
   cloudReadyUidRef.current = cloudReadyUid;
+
+  const clearPendingWatchlistTimer = useCallback((key: string) => {
+    const timer = pendingWatchlistCleanupTimersRef.current.get(key);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      pendingWatchlistCleanupTimersRef.current.delete(key);
+    }
+  }, []);
+
+  const clearAllPendingWatchlistTimers = useCallback(() => {
+    for (const timer of pendingWatchlistCleanupTimersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    pendingWatchlistCleanupTimersRef.current.clear();
+  }, []);
+
+  const schedulePendingWatchlistCleanup = useCallback(
+    (key: string, onExpire: () => void, delayMs = 8000) => {
+      clearPendingWatchlistTimer(key);
+      const timer = window.setTimeout(() => {
+        pendingWatchlistCleanupTimersRef.current.delete(key);
+        onExpire();
+      }, delayMs);
+      pendingWatchlistCleanupTimersRef.current.set(key, timer);
+    },
+    [clearPendingWatchlistTimer]
+  );
 
   // Responsive viewport listener (< 1024px narrow/mobile bottom-nav layout vs >= 1024px desktop layout)
   useEffect(() => {
@@ -244,10 +306,69 @@ function VinnieViewApp() {
     return () => mq.removeEventListener('change', handleChange);
   }, []);
 
+  const handleRegisterUtcDayOpen = useCallback(
+    (symbol: string, open: number, utcDayKey?: string) => {
+      if (!symbol || !Number.isFinite(open) || open <= 0) return;
+      const key = utcDayKey || getUtcDayKey();
+      const prevBaseline = utcDayOpenBySymbolRef.current.get(symbol);
+      if (prevBaseline && prevBaseline.open === open && prevBaseline.utcDayKey === key) {
+        return;
+      }
+      utcDayOpenBySymbolRef.current.set(symbol, { open, utcDayKey: key });
+      setQuotes((prev) => {
+        const existing = prev[symbol];
+        if (!existing) return prev;
+        const nextQuote = applyLivePriceToUtcDayQuote(existing, { open, utcDayKey: key });
+        if (
+          nextQuote.utcDayOpen === existing.utcDayOpen &&
+          nextQuote.utcDayKey === existing.utcDayKey &&
+          nextQuote.changePct === existing.changePct &&
+          nextQuote.priceChange === existing.priceChange
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [symbol]: nextQuote,
+        };
+      });
+    },
+    []
+  );
+
+  // Detect 00:00 UTC midnight rollover so tracked crypto daily opens reset automatically
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const nextKey = getUtcDayKey();
+      setUtcDayKeyState((prevKey) => {
+        if (prevKey === nextKey) return prevKey;
+        utcDayOpenBySymbolRef.current.clear();
+        return nextKey;
+      });
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   // Fetch tradable Binance + Kraken + KuCoin + OKX spot pairs from backend
   useEffect(() => {
     let active = true;
     setLoadingPairs(true);
+    const seedPairOpens = (list: MarketPair[]) => {
+      const todayKey = getUtcDayKey();
+      for (const p of list) {
+        if (
+          p.utcDayOpen !== undefined &&
+          Number.isFinite(p.utcDayOpen) &&
+          p.utcDayOpen > 0 &&
+          (!p.utcDayKey || p.utcDayKey === todayKey)
+        ) {
+          utcDayOpenBySymbolRef.current.set(p.symbol, {
+            open: p.utcDayOpen,
+            utcDayKey: p.utcDayKey ?? todayKey,
+          });
+        }
+      }
+    };
     Promise.allSettled([
       fetch('/api/pairs')
         .then((res) => {
@@ -256,6 +377,7 @@ function VinnieViewApp() {
         })
         .then((data) => {
           if (active && Array.isArray(data.pairs)) {
+            seedPairOpens(data.pairs);
             setPairs(data.pairs);
           }
         })
@@ -269,6 +391,7 @@ function VinnieViewApp() {
         })
         .then((data) => {
           if (active && Array.isArray(data.pairs)) {
+            seedPairOpens(data.pairs);
             setKrakenPairs(data.pairs);
           }
         })
@@ -295,6 +418,7 @@ function VinnieViewApp() {
         })
         .then((data) => {
           if (active && Array.isArray(data.pairs)) {
+            seedPairOpens(data.pairs);
             setOkxPairs(data.pairs);
           }
         })
@@ -307,7 +431,7 @@ function VinnieViewApp() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [utcDayKeyState]);
 
   // Aggregate all symbols needing live quotes: active chart + watchlist + portfolio holdings + active alerts
   const allTrackedSymbols = useMemo(() => {
@@ -322,18 +446,122 @@ function VinnieViewApp() {
     return Array.from(set);
   }, [workspace.watchlist, workspace.activeSymbol, portfolio, alerts]);
 
+  // Fetch TradingView-style 00:00 UTC tradingDay open baselines for all tracked Binance Spot pairs
+  const binanceTickerKey = useMemo(
+    () =>
+      allTrackedSymbols
+        .map((s) => normalizeBinanceSymbol(s))
+        .filter((s): s is string => s !== null)
+        .sort()
+        .join(','),
+    [allTrackedSymbols]
+  );
+
+  useEffect(() => {
+    if (!binanceTickerKey) return;
+    let active = true;
+
+    const fetchBinanceTradingDayQuotes = async () => {
+      try {
+        const res = await fetch(
+          `/api/binance/tickers?symbols=${encodeURIComponent(binanceTickerKey)}`
+        );
+        if (!res.ok) return;
+        const payload = (await res.json()) as { quotes?: Record<string, TickerQuote> };
+        if (!active || !payload.quotes || typeof payload.quotes !== 'object') return;
+        const todayKey = getUtcDayKey();
+        const validQuotes: Array<[string, TickerQuote]> = [];
+        for (const [sym, q] of Object.entries(payload.quotes)) {
+          try {
+            if (!sym || !q || typeof q !== 'object' || !Number.isFinite(q.price) || q.price <= 0) {
+              continue;
+            }
+            if (q.utcDayOpen !== undefined && Number.isFinite(q.utcDayOpen) && q.utcDayOpen > 0) {
+              utcDayOpenBySymbolRef.current.set(sym, {
+                open: q.utcDayOpen,
+                utcDayKey: q.utcDayKey ?? todayKey,
+              });
+            }
+            validQuotes.push([sym, q]);
+          } catch {
+            // Isolate individual symbol quote parsing errors
+          }
+        }
+        if (validQuotes.length === 0) return;
+        setQuotes((prev) => {
+          const next = { ...prev };
+          for (const [sym, q] of validQuotes) {
+            try {
+              const existing = prev[sym];
+              const baseline = utcDayOpenBySymbolRef.current.get(sym);
+              // Keep fresher WebSocket price if we already have a newer tick, while anchoring changePct to utcDayOpen
+              const baseQuote =
+                existing && existing.updatedAt > q.updatedAt
+                  ? {
+                      ...q,
+                      price: existing.price,
+                      high24h: existing.high24h ?? q.high24h,
+                      low24h: existing.low24h ?? q.low24h,
+                      volume24h: existing.volume24h ?? q.volume24h,
+                      updatedAt: existing.updatedAt,
+                    }
+                  : q;
+              next[sym] = applyLivePriceToUtcDayQuote(baseQuote, baseline);
+            } catch {
+              // Isolate individual symbol reconciliation errors
+            }
+          }
+          return next;
+        });
+      } catch {
+        // Ignore transient Binance tradingDay polling failures
+      }
+    };
+
+    void fetchBinanceTradingDayQuotes();
+    const timer = window.setInterval(fetchBinanceTradingDayQuotes, 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [binanceTickerKey, utcDayKeyState]);
+
   useEffect(() => {
     const offBinance = binanceWs.onTicker((incomingQuote) => {
-      setQuotes((prev) => ({
-        ...prev,
-        [incomingQuote.symbol]: incomingQuote,
-      }));
+      try {
+        if (!incomingQuote?.symbol || !Number.isFinite(incomingQuote.price)) return;
+        const baseline = utcDayOpenBySymbolRef.current.get(incomingQuote.symbol);
+        const reconciled = applyLivePriceToUtcDayQuote(incomingQuote, baseline);
+        setQuotes((prev) => ({
+          ...prev,
+          [reconciled.symbol]: reconciled,
+        }));
+      } catch {
+        // Isolate malformed live Binance ticks
+      }
     });
     const offOkx = okxWs.onTicker((incomingQuote) => {
-      setQuotes((prev) => ({
-        ...prev,
-        [incomingQuote.symbol]: incomingQuote,
-      }));
+      try {
+        if (!incomingQuote?.symbol || !Number.isFinite(incomingQuote.price)) return;
+        if (
+          incomingQuote.utcDayOpen !== undefined &&
+          Number.isFinite(incomingQuote.utcDayOpen) &&
+          incomingQuote.utcDayOpen > 0
+        ) {
+          utcDayOpenBySymbolRef.current.set(incomingQuote.symbol, {
+            open: incomingQuote.utcDayOpen,
+            utcDayKey: incomingQuote.utcDayKey ?? getUtcDayKey(),
+          });
+        }
+        const baseline = utcDayOpenBySymbolRef.current.get(incomingQuote.symbol);
+        const reconciled = applyLivePriceToUtcDayQuote(incomingQuote, baseline);
+        setQuotes((prev) => ({
+          ...prev,
+          [reconciled.symbol]: reconciled,
+        }));
+      } catch {
+        // Isolate malformed live OKX ticks
+      }
     });
     return () => {
       offBinance();
@@ -366,10 +594,33 @@ function VinnieViewApp() {
         if (!res.ok) return;
         const payload = (await res.json()) as { quotes?: Record<string, TickerQuote> };
         if (active && payload.quotes && typeof payload.quotes === 'object') {
-          setQuotes((prev) => ({
-            ...prev,
-            ...payload.quotes,
-          }));
+          const todayKey = getUtcDayKey();
+          const reconciledQuotes: Record<string, TickerQuote> = {};
+          for (const [sym, q] of Object.entries(payload.quotes)) {
+            try {
+              if (!sym || !q || typeof q !== 'object' || !Number.isFinite(q.price) || q.price <= 0) {
+                continue;
+              }
+              if (q.utcDayOpen !== undefined && Number.isFinite(q.utcDayOpen) && q.utcDayOpen > 0) {
+                utcDayOpenBySymbolRef.current.set(sym, {
+                  open: q.utcDayOpen,
+                  utcDayKey: q.utcDayKey ?? todayKey,
+                });
+              }
+              reconciledQuotes[sym] = applyLivePriceToUtcDayQuote(
+                q,
+                utcDayOpenBySymbolRef.current.get(sym)
+              );
+            } catch {
+              // Isolate individual DEX symbol quote errors
+            }
+          }
+          if (Object.keys(reconciledQuotes).length > 0) {
+            setQuotes((prev) => ({
+              ...prev,
+              ...reconciledQuotes,
+            }));
+          }
         }
       } catch {
         // Ignore transient polling failures
@@ -382,7 +633,7 @@ function VinnieViewApp() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [dexTickerKey]);
+  }, [dexTickerKey, utcDayKeyState]);
 
   // Poll live Kraken Spot quotes every 10s for any tracked Kraken symbols
   const krakenTickerKey = useMemo(
@@ -404,10 +655,33 @@ function VinnieViewApp() {
         if (!res.ok) return;
         const payload = (await res.json()) as { quotes?: Record<string, TickerQuote> };
         if (active && payload.quotes && typeof payload.quotes === 'object') {
-          setQuotes((prev) => ({
-            ...prev,
-            ...payload.quotes,
-          }));
+          const todayKey = getUtcDayKey();
+          const reconciledQuotes: Record<string, TickerQuote> = {};
+          for (const [sym, q] of Object.entries(payload.quotes)) {
+            try {
+              if (!sym || !q || typeof q !== 'object' || !Number.isFinite(q.price) || q.price <= 0) {
+                continue;
+              }
+              if (q.utcDayOpen !== undefined && Number.isFinite(q.utcDayOpen) && q.utcDayOpen > 0) {
+                utcDayOpenBySymbolRef.current.set(sym, {
+                  open: q.utcDayOpen,
+                  utcDayKey: q.utcDayKey ?? todayKey,
+                });
+              }
+              reconciledQuotes[sym] = applyLivePriceToUtcDayQuote(
+                q,
+                utcDayOpenBySymbolRef.current.get(sym)
+              );
+            } catch {
+              // Isolate individual Kraken symbol quote errors
+            }
+          }
+          if (Object.keys(reconciledQuotes).length > 0) {
+            setQuotes((prev) => ({
+              ...prev,
+              ...reconciledQuotes,
+            }));
+          }
         }
       } catch {
         // Ignore transient Kraken polling failures
@@ -420,7 +694,7 @@ function VinnieViewApp() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [krakenTickerKey]);
+  }, [krakenTickerKey, utcDayKeyState]);
 
   // Poll live KuCoin Spot quotes every 10s for any tracked KuCoin symbols
   const kucoinTickerKey = useMemo(
@@ -442,10 +716,33 @@ function VinnieViewApp() {
         if (!res.ok) return;
         const payload = (await res.json()) as { quotes?: Record<string, TickerQuote> };
         if (active && payload.quotes && typeof payload.quotes === 'object') {
-          setQuotes((prev) => ({
-            ...prev,
-            ...payload.quotes,
-          }));
+          const todayKey = getUtcDayKey();
+          const reconciledQuotes: Record<string, TickerQuote> = {};
+          for (const [sym, q] of Object.entries(payload.quotes)) {
+            try {
+              if (!sym || !q || typeof q !== 'object' || !Number.isFinite(q.price) || q.price <= 0) {
+                continue;
+              }
+              if (q.utcDayOpen !== undefined && Number.isFinite(q.utcDayOpen) && q.utcDayOpen > 0) {
+                utcDayOpenBySymbolRef.current.set(sym, {
+                  open: q.utcDayOpen,
+                  utcDayKey: q.utcDayKey ?? todayKey,
+                });
+              }
+              reconciledQuotes[sym] = applyLivePriceToUtcDayQuote(
+                q,
+                utcDayOpenBySymbolRef.current.get(sym)
+              );
+            } catch {
+              // Isolate individual KuCoin symbol quote errors
+            }
+          }
+          if (Object.keys(reconciledQuotes).length > 0) {
+            setQuotes((prev) => ({
+              ...prev,
+              ...reconciledQuotes,
+            }));
+          }
         }
       } catch {
         // Ignore transient KuCoin polling failures
@@ -458,7 +755,7 @@ function VinnieViewApp() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [kucoinTickerKey]);
+  }, [kucoinTickerKey, utcDayKeyState]);
 
   // Poll live Yahoo Finance quotes every 30s for any stock/ETF symbols in active chart, watchlist, or portfolio
   const stockTickerKey = useMemo(
@@ -480,10 +777,19 @@ function VinnieViewApp() {
         if (!res.ok) return;
         const payload = (await res.json()) as { quotes?: Record<string, TickerQuote> };
         if (active && payload.quotes && typeof payload.quotes === 'object') {
-          setQuotes((prev) => ({
-            ...prev,
-            ...payload.quotes,
-          }));
+          const validStockQuotes: Record<string, TickerQuote> = {};
+          for (const [sym, q] of Object.entries(payload.quotes)) {
+            if (!sym || !q || typeof q !== 'object' || !Number.isFinite(q.price) || q.price <= 0) {
+              continue;
+            }
+            validStockQuotes[sym] = q;
+          }
+          if (Object.keys(validStockQuotes).length > 0) {
+            setQuotes((prev) => ({
+              ...prev,
+              ...validStockQuotes,
+            }));
+          }
         }
       } catch {
         // Ignore transient polling failures
@@ -498,9 +804,58 @@ function VinnieViewApp() {
     };
   }, [stockTickerKey]);
 
-  // Persist workspace, portfolio & alerts to localStorage continuously as offline/local cache
+  // Poll live cross-asset Ratio quotes every 15s for any tracked RATIO: symbols
+  const ratioTickerKey = useMemo(
+    () =>
+      allTrackedSymbols
+        .filter((s) => isRatioSymbol(s))
+        .sort()
+        .join(','),
+    [allTrackedSymbols]
+  );
+
   useEffect(() => {
-    saveLocalWorkspace(workspace);
+    if (!ratioTickerKey) return;
+    let active = true;
+
+    const fetchRatioQuotes = async () => {
+      try {
+        const res = await fetch(`/api/ratio/quotes?symbols=${encodeURIComponent(ratioTickerKey)}`);
+        if (!res.ok) return;
+        const payload = (await res.json()) as { quotes?: Record<string, TickerQuote> };
+        if (active && payload.quotes && typeof payload.quotes === 'object') {
+          const validRatioQuotes: Record<string, TickerQuote> = {};
+          for (const [sym, q] of Object.entries(payload.quotes)) {
+            if (!sym || !q || typeof q !== 'object' || !Number.isFinite(q.price) || q.price <= 0) {
+              continue;
+            }
+            validRatioQuotes[sym] = q;
+          }
+          if (Object.keys(validRatioQuotes).length > 0) {
+            setQuotes((prev) => ({
+              ...prev,
+              ...validRatioQuotes,
+            }));
+          }
+        }
+      } catch {
+        // Ignore transient ratio polling failures
+      }
+    };
+
+    void fetchRatioQuotes();
+    const timer = window.setInterval(fetchRatioQuotes, 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [ratioTickerKey]);
+
+  // Persist workspace, portfolio, alerts & compare overlays to localStorage continuously
+  useEffect(() => {
+    saveLocalWorkspace(workspace, {
+      allowEmptyWatchlist: explicitEmptyWatchlistRef.current,
+    });
   }, [workspace]);
 
   useEffect(() => {
@@ -510,6 +865,10 @@ function VinnieViewApp() {
   useEffect(() => {
     saveLocalAlerts(alerts);
   }, [alerts]);
+
+  useEffect(() => {
+    saveCompareOverlays(compareOverlays);
+  }, [compareOverlays]);
 
   // Evaluate armed price alerts against live streaming quotes
   useEffect(() => {
@@ -946,12 +1305,197 @@ function VinnieViewApp() {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      clearAllPendingWatchlistTimers();
     };
-  }, []);
+  }, [clearAllPendingWatchlistTimers]);
 
   // Firebase Auth listener & initial Cloud Sync bootstrap
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+    let retryTimer: number | null = null;
+    let onlineHandler: (() => void) | null = null;
+
+    const clearBootstrapRetry = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (onlineHandler) {
+        window.removeEventListener('online', onlineHandler);
+        onlineHandler = null;
+      }
+    };
+
+    const bootstrapUserCloud = async (nextUser: User, attempt = 0) => {
+      if (userRef.current?.uid !== nextUser.uid) return;
+      const localSnapshot = loadLocalWorkspace();
+      const localPortfolioSnapshot = loadLocalPortfolio();
+      const localAlertsSnapshot = loadLocalAlerts();
+      setSaveStatus('saving');
+      try {
+        // Load parent /users/{uid} FIRST so subcollection reads never race against
+        // parentWorkspaceExists(userId) on brand-new or deleted accounts.
+        const cloud = await loadCloudWorkspace(nextUser.uid);
+        if (userRef.current?.uid !== nextUser.uid) return;
+
+        if (cloud.exists) {
+          const [cloudPortfolio, cloudAlerts, cloudPushSub] = await Promise.all([
+            loadCloudPortfolio(nextUser.uid),
+            loadCloudAlerts(nextUser.uid),
+            loadCloudPushSubscription(nextUser.uid),
+          ]);
+          if (userRef.current?.uid !== nextUser.uid) return;
+
+          const currentLocalBase: WorkspaceState =
+            workspaceRef.current.watchlist.length > 0
+              ? workspaceRef.current
+              : localSnapshot;
+          const { workspace: mergedCloudWorkspace, shouldSyncCloudWatchlist } =
+            mergeBootstrappedCloudWorkspace(cloud.workspace, currentLocalBase, {
+              adds: pendingWatchlistAddsRef.current,
+              removals: pendingWatchlistRemovalsRef.current,
+            });
+          if (shouldSyncCloudWatchlist) {
+            pendingMetaSyncRef.current = true;
+          }
+          lastObservedRemoteUpdatedAtRef.current = cloud.workspace.updatedAt;
+          explicitEmptyWatchlistRef.current = false;
+
+          setPushSubscription(cloudPushSub);
+          workspaceRef.current = mergedCloudWorkspace;
+          setWorkspace(mergedCloudWorkspace);
+          setDrawingsRevision((r) => r + 1);
+
+          if (cloudPortfolio.exists) {
+            setPortfolio(cloudPortfolio.holdings);
+          } else if (localPortfolioSnapshot.length > 0) {
+            await saveCloudPortfolioHoldings(
+              nextUser.uid,
+              localPortfolioSnapshot,
+              mergedCloudWorkspace
+            );
+            setPortfolio(localPortfolioSnapshot);
+          } else {
+            setPortfolio([]);
+          }
+
+          if (cloudAlerts.length > 0) {
+            setAlerts(cloudAlerts);
+          } else if (localAlertsSnapshot.length > 0) {
+            const merged = mergeAlerts(localAlertsSnapshot, cloudAlerts);
+            setAlerts(merged);
+            await Promise.all(
+              merged.map((a) => createCloudAlert(nextUser.uid, a, mergedCloudWorkspace))
+            );
+          } else {
+            setAlerts([]);
+          }
+
+          setSaveStatus('synced');
+
+          const hasMergeableLocal =
+            !isLocalMergeDismissed() &&
+            hasUnmergedLocalDifferences(
+              localSnapshot,
+              mergedCloudWorkspace,
+              localPortfolioSnapshot,
+              cloudPortfolio.holdings
+            );
+          if (hasMergeableLocal) {
+            setPendingLocalMerge({
+              workspace: localSnapshot,
+              portfolio: localPortfolioSnapshot,
+            });
+          } else {
+            setPendingLocalMerge(null);
+          }
+        } else {
+          // Brand new cloud account: seed parent workspace first, then subcollections seamlessly.
+          const seedWorkspace =
+            workspaceRef.current.watchlist.length > 0 ? workspaceRef.current : localSnapshot;
+          setPushSubscription(null);
+          await saveFullCloudWorkspace(nextUser.uid, seedWorkspace);
+          if (localPortfolioSnapshot.length > 0) {
+            await saveCloudPortfolioHoldings(nextUser.uid, localPortfolioSnapshot, seedWorkspace);
+          }
+          if (localAlertsSnapshot.length > 0) {
+            await Promise.all(
+              localAlertsSnapshot.map((a) => createCloudAlert(nextUser.uid, a, seedWorkspace))
+            );
+          }
+          markLocalMergeDismissed();
+          setPendingLocalMerge(null);
+          setSaveStatus('synced');
+        }
+        cloudReadyUidRef.current = nextUser.uid;
+        setCloudReadyUid(nextUser.uid);
+
+        // Flush any display or workspace edits made before auth bootstrap completed.
+        const queuedDisplay = pendingDisplaySyncRef.current;
+        const queuedMeta = pendingMetaSyncRef.current;
+        pendingDisplaySyncRef.current = null;
+        pendingMetaSyncRef.current = false;
+        if (queuedMeta) {
+          void saveCloudWorkspaceMeta(nextUser.uid, workspaceRef.current, {
+            allowEmptyWatchlist: explicitEmptyWatchlistRef.current,
+          }).catch((err) => {
+            if (isFirestoreOfflineError(err)) {
+              setSaveStatus('local');
+              return;
+            }
+            console.error(
+              `Failed to flush deferred workspace sync [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${nextUser.uid}):`,
+              err
+            );
+            setSaveStatus('error');
+          });
+        } else if (queuedDisplay) {
+          void saveCloudDisplaySettings(nextUser.uid, queuedDisplay, workspaceRef.current).catch(
+            (err) => {
+              if (isFirestoreOfflineError(err)) {
+                setSaveStatus('local');
+                return;
+              }
+              console.error(
+                `Failed to flush deferred display sync [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${nextUser.uid}):`,
+                err
+              );
+              setSaveStatus('error');
+            }
+          );
+        }
+      } catch (err) {
+        if (userRef.current?.uid !== nextUser.uid) return;
+        if (isFirestoreOfflineError(err)) {
+          setSaveStatus('local');
+          cloudReadyUidRef.current = nextUser.uid;
+          setCloudReadyUid(nextUser.uid);
+          if (attempt < 1) {
+            clearBootstrapRetry();
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              void bootstrapUserCloud(nextUser, attempt + 1);
+            }, 3000);
+          } else if (typeof window !== 'undefined' && !onlineHandler) {
+            onlineHandler = () => {
+              clearBootstrapRetry();
+              void bootstrapUserCloud(nextUser, 0);
+            };
+            window.addEventListener('online', onlineHandler);
+          }
+          return;
+        }
+        console.error(
+          `Cloud workspace load failed [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${nextUser.uid}):`,
+          err
+        );
+        setSaveStatus('error');
+        cloudReadyUidRef.current = nextUser.uid;
+        setCloudReadyUid(nextUser.uid);
+      }
+    };
+
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      clearBootstrapRetry();
       userRef.current = nextUser;
       authReadyRef.current = true;
       setUser(nextUser);
@@ -972,6 +1516,9 @@ function VinnieViewApp() {
         pendingDisplaySyncRef.current = null;
         pendingWatchlistAddsRef.current.clear();
         pendingWatchlistRemovalsRef.current.clear();
+        pendingWatchlistFlagsRef.current.clear();
+        clearAllPendingWatchlistTimers();
+        lastObservedRemoteUpdatedAtRef.current = 0;
         cloudReadyUidRef.current = null;
         setCloudReadyUid(null);
         setPendingLocalMerge(null);
@@ -980,125 +1527,14 @@ function VinnieViewApp() {
         return;
       }
 
-      const localSnapshot = loadLocalWorkspace();
-      const localPortfolioSnapshot = loadLocalPortfolio();
-      const localAlertsSnapshot = loadLocalAlerts();
-      setSaveStatus('saving');
-      try {
-        // Load parent /users/{uid} FIRST so subcollection reads never race against
-        // parentWorkspaceExists(userId) on brand-new or deleted accounts.
-        const cloud = await loadCloudWorkspace(nextUser.uid);
-
-        if (cloud.exists) {
-          const [cloudPortfolio, cloudAlerts, cloudPushSub] = await Promise.all([
-            loadCloudPortfolio(nextUser.uid),
-            loadCloudAlerts(nextUser.uid),
-            loadCloudPushSubscription(nextUser.uid),
-          ]);
-
-          setPushSubscription(cloudPushSub);
-          setWorkspace(cloud.workspace);
-          setDrawingsRevision((r) => r + 1);
-
-          if (cloudPortfolio.exists) {
-            setPortfolio(cloudPortfolio.holdings);
-          } else if (localPortfolioSnapshot.length > 0) {
-            await saveCloudPortfolioHoldings(
-              nextUser.uid,
-              localPortfolioSnapshot,
-              cloud.workspace
-            );
-            setPortfolio(localPortfolioSnapshot);
-          } else {
-            setPortfolio([]);
-          }
-
-          if (cloudAlerts.length > 0) {
-            setAlerts(cloudAlerts);
-          } else if (localAlertsSnapshot.length > 0) {
-            const merged = mergeAlerts(localAlertsSnapshot, cloudAlerts);
-            setAlerts(merged);
-            await Promise.all(
-              merged.map((a) => createCloudAlert(nextUser.uid, a, cloud.workspace))
-            );
-          } else {
-            setAlerts([]);
-          }
-
-          setSaveStatus('synced');
-
-          const hasMergeableLocal =
-            !isLocalMergeDismissed() &&
-            hasUnmergedLocalDifferences(
-              localSnapshot,
-              cloud.workspace,
-              localPortfolioSnapshot,
-              cloudPortfolio.holdings
-            );
-          if (hasMergeableLocal) {
-            setPendingLocalMerge({
-              workspace: localSnapshot,
-              portfolio: localPortfolioSnapshot,
-            });
-          } else {
-            setPendingLocalMerge(null);
-          }
-        } else {
-          // Brand new cloud account: seed parent workspace first, then subcollections seamlessly.
-          setPushSubscription(null);
-          await saveFullCloudWorkspace(nextUser.uid, localSnapshot);
-          if (localPortfolioSnapshot.length > 0) {
-            await saveCloudPortfolioHoldings(nextUser.uid, localPortfolioSnapshot, localSnapshot);
-          }
-          if (localAlertsSnapshot.length > 0) {
-            await Promise.all(
-              localAlertsSnapshot.map((a) => createCloudAlert(nextUser.uid, a, localSnapshot))
-            );
-          }
-          markLocalMergeDismissed();
-          setPendingLocalMerge(null);
-          setSaveStatus('synced');
-        }
-        cloudReadyUidRef.current = nextUser.uid;
-        setCloudReadyUid(nextUser.uid);
-
-        // Flush any display or workspace edits made before auth bootstrap completed.
-        const queuedDisplay = pendingDisplaySyncRef.current;
-        const queuedMeta = pendingMetaSyncRef.current;
-        pendingDisplaySyncRef.current = null;
-        pendingMetaSyncRef.current = false;
-        if (queuedMeta) {
-          void saveCloudWorkspaceMeta(nextUser.uid, workspaceRef.current).catch((err) => {
-            console.error(
-              `Failed to flush deferred workspace sync [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${nextUser.uid}):`,
-              err
-            );
-            setSaveStatus('error');
-          });
-        } else if (queuedDisplay) {
-          void saveCloudDisplaySettings(nextUser.uid, queuedDisplay, workspaceRef.current).catch(
-            (err) => {
-              console.error(
-                `Failed to flush deferred display sync [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${nextUser.uid}):`,
-                err
-              );
-              setSaveStatus('error');
-            }
-          );
-        }
-      } catch (err) {
-        console.error(
-          `Cloud workspace load failed [${extractFirestoreErrorCode(err) ?? 'unknown'}] (users/${nextUser.uid}):`,
-          err
-        );
-        setSaveStatus('error');
-        cloudReadyUidRef.current = nextUser.uid;
-        setCloudReadyUid(nextUser.uid);
-      }
+      void bootstrapUserCloud(nextUser, 0);
     });
 
-    return () => unsub();
-  }, []);
+    return () => {
+      clearBootstrapRetry();
+      unsub();
+    };
+  }, [clearAllPendingWatchlistTimers]);
 
   // Live cross-device Firestore listener for workspace metadata
   useEffect(() => {
@@ -1116,29 +1552,73 @@ function VinnieViewApp() {
           return;
         }
 
+        // Ignore cached local Firestore snapshots when we already have a non-empty watchlist
+        // or pending local mutations so stale cache entries never overwrite live state.
+        if (
+          remoteMeta.fromCache &&
+          (workspaceRef.current.watchlist.length > 0 ||
+            pendingWatchlistAddsRef.current.size > 0 ||
+            pendingWatchlistRemovalsRef.current.size > 0)
+        ) {
+          return;
+        }
+
+        // When a fresh server snapshot arrives after an offline blip, restore synced status.
+        if (!remoteMeta.fromCache) {
+          setSaveStatus((prev) => (prev === 'local' || prev === 'error' ? 'synced' : prev));
+        }
+
+        // Ignore out-of-order snapshots older than the newest server timestamp already observed.
+        if (
+          remoteMeta.updatedAt > 0 &&
+          lastObservedRemoteUpdatedAtRef.current > 0 &&
+          remoteMeta.updatedAt < lastObservedRemoteUpdatedAtRef.current
+        ) {
+          return;
+        }
+        if (remoteMeta.updatedAt > lastObservedRemoteUpdatedAtRef.current) {
+          lastObservedRemoteUpdatedAtRef.current = remoteMeta.updatedAt;
+        }
+
         // Clear any pending mutations that the remote snapshot now reflects.
         const remoteSet = new Set(remoteMeta.watchlist);
         for (const sym of Array.from(pendingWatchlistAddsRef.current)) {
           if (remoteSet.has(sym)) {
             pendingWatchlistAddsRef.current.delete(sym);
+            clearPendingWatchlistTimer(`add:${sym}`);
           }
         }
         for (const sym of Array.from(pendingWatchlistRemovalsRef.current)) {
           if (!remoteSet.has(sym)) {
             pendingWatchlistRemovalsRef.current.delete(sym);
+            clearPendingWatchlistTimer(`remove:${sym}`);
           }
         }
 
-        const reconciledWatchlist = reconcileRemoteWatchlist(remoteMeta.watchlist, {
-          adds: pendingWatchlistAddsRef.current,
-          removals: pendingWatchlistRemovalsRef.current,
-        });
-        const reconciledFlags = sanitizeWatchlistFlags(
-          remoteMeta.watchlistFlags,
-          reconciledWatchlist
-        );
+        const remoteFlags = remoteMeta.watchlistFlags ?? {};
+        for (const [sym, pendingVal] of Array.from(pendingWatchlistFlagsRef.current.entries())) {
+          const remoteVal: WatchlistFlagValue =
+            remoteFlags[sym] !== undefined ? remoteFlags[sym] : null;
+          if (remoteVal === pendingVal) {
+            pendingWatchlistFlagsRef.current.delete(sym);
+          }
+        }
 
         setWorkspace((prev) => {
+          const reconciledWatchlist = reconcileRemoteWatchlist(
+            remoteMeta.watchlist,
+            {
+              adds: pendingWatchlistAddsRef.current,
+              removals: pendingWatchlistRemovalsRef.current,
+            },
+            prev.watchlist
+          );
+          const reconciledFlags = reconcileRemoteWatchlistFlags(
+            remoteMeta.watchlistFlags,
+            pendingWatchlistFlagsRef.current,
+            reconciledWatchlist
+          );
+
           const watchlistChanged =
             JSON.stringify(prev.watchlist) !== JSON.stringify(reconciledWatchlist);
           const flagsChanged =
@@ -1184,7 +1664,8 @@ function VinnieViewApp() {
         }
         if (
           pendingWatchlistAddsRef.current.size === 0 &&
-          pendingWatchlistRemovalsRef.current.size === 0
+          pendingWatchlistRemovalsRef.current.size === 0 &&
+          pendingWatchlistFlagsRef.current.size === 0
         ) {
           setSaveStatus('synced');
         }
@@ -1198,7 +1679,7 @@ function VinnieViewApp() {
     return () => {
       unsubscribe();
     };
-  }, [user, cloudReadyUid]);
+  }, [user, cloudReadyUid, clearPendingWatchlistTimer]);
 
   // Live cross-device Firestore listener for /users/{uid}/alerts
   useEffect(() => {
@@ -1274,11 +1755,13 @@ function VinnieViewApp() {
           } else {
             delete nextMap[sym];
           }
-          return {
+          const next: WorkspaceState = {
             ...prev,
             drawingsBySymbol: nextMap,
             updatedAt: Date.now(),
           };
+          workspaceRef.current = next;
+          return next;
         });
         setDrawingsRevision((r) => r + 1);
         setSaveStatus('synced');
@@ -1318,13 +1801,16 @@ function VinnieViewApp() {
       if (!activeUser || cloudReadyUidRef.current !== activeUser.uid) return;
       inFlightMetaWritesRef.current += 1;
       try {
-        await saveCloudWorkspaceMeta(activeUser.uid, workspaceRef.current);
+        await saveCloudWorkspaceMeta(activeUser.uid, workspaceRef.current, {
+          allowEmptyWatchlist: explicitEmptyWatchlistRef.current,
+        });
         if (
           metaSaveTimerRef.current === null &&
           displaySaveTimerRef.current === null &&
           inFlightMetaWritesRef.current === 1 &&
           pendingWatchlistAddsRef.current.size === 0 &&
-          pendingWatchlistRemovalsRef.current.size === 0
+          pendingWatchlistRemovalsRef.current.size === 0 &&
+          pendingWatchlistFlagsRef.current.size === 0
         ) {
           setSaveStatus('synced');
         }
@@ -1374,7 +1860,8 @@ function VinnieViewApp() {
           displaySaveTimerRef.current === null &&
           inFlightMetaWritesRef.current === 1 &&
           pendingWatchlistAddsRef.current.size === 0 &&
-          pendingWatchlistRemovalsRef.current.size === 0
+          pendingWatchlistRemovalsRef.current.size === 0 &&
+          pendingWatchlistFlagsRef.current.size === 0
         ) {
           setSaveStatus('synced');
         }
@@ -1420,10 +1907,15 @@ function VinnieViewApp() {
 
   const updateWorkspaceMeta = useCallback(
     (updater: (prev: WorkspaceState) => WorkspaceState) => {
-      const next: WorkspaceState = { ...updater(workspaceRef.current), updatedAt: Date.now() };
-      workspaceRef.current = next;
-      saveLocalWorkspace(next);
-      setWorkspace(next);
+      const now = Date.now();
+      const nextPreview: WorkspaceState = { ...updater(workspaceRef.current), updatedAt: now };
+      workspaceRef.current = nextPreview;
+      saveLocalWorkspace(nextPreview, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+      setWorkspace((prev) => {
+        const next: WorkspaceState = { ...updater(prev), updatedAt: now };
+        workspaceRef.current = next;
+        return next;
+      });
       scheduleCloudMetaSave();
     },
     [scheduleCloudMetaSave]
@@ -1481,6 +1973,41 @@ function VinnieViewApp() {
     },
     [registerAssetMeta, updateWorkspaceMeta]
   );
+
+  // % Performance Overlay (Compare Mode) handlers — pinned across chart switches
+  const handleAddCompareOverlay = useCallback((rawSymbol: string) => {
+    const normalized = normalizeWatchlistSymbol(rawSymbol) ?? rawSymbol.trim();
+    if (!normalized) return;
+    setCompareOverlays((prev) => {
+      if (prev.some((item) => item.symbol === normalized)) {
+        return prev.map((item) =>
+          item.symbol === normalized ? { ...item, visible: true } : item
+        );
+      }
+      if (prev.length >= MAX_COMPARE_OVERLAYS) return prev;
+      const usedColors = new Set(prev.map((item) => item.color));
+      const nextColor =
+        COMPARE_OVERLAY_COLORS.find((c) => !usedColors.has(c)) ??
+        COMPARE_OVERLAY_COLORS[prev.length % COMPARE_OVERLAY_COLORS.length];
+      return [...prev, { symbol: normalized, color: nextColor, visible: true }];
+    });
+  }, []);
+
+  const handleToggleCompareVisibility = useCallback((symbol: string) => {
+    setCompareOverlays((prev) =>
+      prev.map((item) =>
+        item.symbol === symbol ? { ...item, visible: !item.visible } : item
+      )
+    );
+  }, []);
+
+  const handleRemoveCompareOverlay = useCallback((symbol: string) => {
+    setCompareOverlays((prev) => prev.filter((item) => item.symbol !== symbol));
+  }, []);
+
+  const handleClearCompareOverlays = useCallback(() => {
+    setCompareOverlays([]);
+  }, []);
 
   // Open symbol when user clicks a browser / service worker push notification
   useEffect(() => {
@@ -1873,14 +2400,23 @@ function VinnieViewApp() {
   const handleDisplayChange = useCallback(
     (display: ChartDisplaySettings) => {
       const cleanDisplay = sanitizeDisplay(display);
-      const next: WorkspaceState = {
+      const now = Date.now();
+      const nextPreview: WorkspaceState = {
         ...workspaceRef.current,
         display: cleanDisplay,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
-      workspaceRef.current = next;
-      saveLocalWorkspace(next);
-      setWorkspace(next);
+      workspaceRef.current = nextPreview;
+      saveLocalWorkspace(nextPreview, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+      setWorkspace((prev) => {
+        const next: WorkspaceState = {
+          ...prev,
+          display: cleanDisplay,
+          updatedAt: now,
+        };
+        workspaceRef.current = next;
+        return next;
+      });
       scheduleCloudDisplaySave(cleanDisplay);
     },
     [scheduleCloudDisplaySave]
@@ -1888,14 +2424,23 @@ function VinnieViewApp() {
 
   const handleMarketBriefChange = useCallback((brief: MarketBriefSettings) => {
     const cleanBrief = sanitizeMarketBriefSettings(brief);
+    const now = Date.now();
     const next: WorkspaceState = {
       ...workspaceRef.current,
       marketBrief: cleanBrief,
-      updatedAt: Date.now(),
+      updatedAt: now,
     };
     workspaceRef.current = next;
-    saveLocalWorkspace(next);
-    setWorkspace(next);
+    saveLocalWorkspace(next, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+    setWorkspace((prev) => {
+      const updated: WorkspaceState = {
+        ...prev,
+        marketBrief: cleanBrief,
+        updatedAt: now,
+      };
+      workspaceRef.current = updated;
+      return updated;
+    });
 
     const currentUser = userRef.current;
     if (!currentUser || !authReadyRef.current || cloudReadyUidRef.current !== currentUser.uid) {
@@ -1912,7 +2457,8 @@ function VinnieViewApp() {
           displaySaveTimerRef.current === null &&
           inFlightMetaWritesRef.current === 1 &&
           pendingWatchlistAddsRef.current.size === 0 &&
-          pendingWatchlistRemovalsRef.current.size === 0
+          pendingWatchlistRemovalsRef.current.size === 0 &&
+          pendingWatchlistFlagsRef.current.size === 0
         ) {
           setSaveStatus('synced');
         }
@@ -1980,34 +2526,54 @@ function VinnieViewApp() {
       ...prev.display,
       priceScale: prev.display.priceScale === 'logarithm' ? 'normal' : 'logarithm',
     });
-    const next: WorkspaceState = {
+    const now = Date.now();
+    const nextPreview: WorkspaceState = {
       ...prev,
       display: cleanDisplay,
-      updatedAt: Date.now(),
+      updatedAt: now,
     };
-    workspaceRef.current = next;
-    saveLocalWorkspace(next);
-    setWorkspace(next);
+    workspaceRef.current = nextPreview;
+    saveLocalWorkspace(nextPreview, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+    setWorkspace((curr) => {
+      const next: WorkspaceState = {
+        ...curr,
+        display: cleanDisplay,
+        updatedAt: now,
+      };
+      workspaceRef.current = next;
+      return next;
+    });
     scheduleCloudDisplaySave(cleanDisplay);
   }, [scheduleCloudDisplaySave]);
 
   const persistImmediateWatchlistChange = useCallback(
-    (next: WorkspaceState, onSuccess?: () => void, label = 'update watchlist') => {
+    (
+      next: WorkspaceState,
+      onSuccess?: () => void,
+      label = 'update watchlist',
+      options?: { allowEmptyWatchlist?: boolean }
+    ) => {
       const currentUser = userRef.current;
       if (!currentUser) {
         setSaveStatus('local');
         return;
       }
+      if (!authReadyRef.current || cloudReadyUidRef.current !== currentUser.uid) {
+        pendingMetaSyncRef.current = true;
+        setSaveStatus('saving');
+        return;
+      }
       setSaveStatus('saving');
       inFlightMetaWritesRef.current += 1;
-      void saveCloudWatchlistUpdate(currentUser.uid, next)
+      void saveCloudWatchlistUpdate(currentUser.uid, next, options)
         .then(() => {
           onSuccess?.();
           if (
             metaSaveTimerRef.current === null &&
             inFlightMetaWritesRef.current <= 1 &&
             pendingWatchlistAddsRef.current.size === 0 &&
-            pendingWatchlistRemovalsRef.current.size === 0
+            pendingWatchlistRemovalsRef.current.size === 0 &&
+            pendingWatchlistFlagsRef.current.size === 0
           ) {
             setSaveStatus('synced');
           }
@@ -2025,31 +2591,61 @@ function VinnieViewApp() {
 
   const handleAddWatchlistSymbol = useCallback(
     (symbol: string, pair?: MarketPair, stockInfo?: StockSearchResult) => {
-      const normalized = normalizeWatchlistSymbol(symbol);
+      const appended = appendWatchlistSymbol(workspaceRef.current.watchlist, symbol);
+      const normalized = appended.addedSymbol;
       if (!normalized) {
         console.error('[Watchlist] Rejected invalid symbol:', symbol);
         return;
       }
 
-      registerAssetMeta(
-        pair ? { ...pair, symbol: normalized } : undefined,
-        stockInfo ? { ...stockInfo, symbol: normalized } : undefined
-      );
+      try {
+        registerAssetMeta(
+          pair ? { ...pair, symbol: normalized } : undefined,
+          stockInfo ? { ...stockInfo, symbol: normalized } : undefined
+        );
+      } catch {
+        // Never allow optional metadata registration to abort adding the symbol
+      }
 
-      const prev = workspaceRef.current;
-      if (prev.watchlist.includes(normalized) || prev.watchlist.length >= MAX_WATCHLIST_ITEMS) {
+      setPortfolioOpen(false);
+      setSymbolSearchOpen(false);
+      setMobileTab('chart');
+
+      const symbolChanged = normalized !== workspaceRef.current.activeSymbol;
+      if (symbolChanged) {
+        setActiveBarsSummary(null);
+      }
+
+      if (!appended.changed) {
+        if (symbolChanged) {
+          updateWorkspaceMeta((prev) => ({ ...prev, activeSymbol: normalized }));
+        }
         return;
       }
 
+      explicitEmptyWatchlistRef.current = false;
+      const now = Date.now();
       const next: WorkspaceState = {
-        ...prev,
-        watchlist: [...prev.watchlist, normalized],
-        updatedAt: Date.now(),
+        ...workspaceRef.current,
+        activeSymbol: normalized,
+        watchlist: appended.watchlist,
+        updatedAt: now,
       };
       workspaceRef.current = next;
       saveLocalWorkspace(next);
-      setWorkspace(next);
+      setWorkspace((prev) => {
+        const res = appendWatchlistSymbol(prev.watchlist, normalized);
+        const updated: WorkspaceState = {
+          ...prev,
+          activeSymbol: normalized,
+          watchlist: res.watchlist,
+          updatedAt: now,
+        };
+        workspaceRef.current = updated;
+        return updated;
+      });
 
+      clearPendingWatchlistTimer(`remove:${normalized}`);
       pendingWatchlistAddsRef.current.add(normalized);
       pendingWatchlistRemovalsRef.current.delete(normalized);
 
@@ -2058,18 +2654,31 @@ function VinnieViewApp() {
         setSaveStatus('local');
         return;
       }
+      if (!authReadyRef.current || cloudReadyUidRef.current !== currentUser.uid) {
+        pendingMetaSyncRef.current = true;
+        setSaveStatus('saving');
+        return;
+      }
 
       setSaveStatus('saving');
       inFlightMetaWritesRef.current += 1;
       void addCloudWatchlistSymbol(currentUser.uid, normalized, next)
         .then(() => {
-          pendingWatchlistAddsRef.current.delete(normalized);
-          if (
-            metaSaveTimerRef.current === null &&
-            inFlightMetaWritesRef.current <= 1 &&
-            pendingWatchlistAddsRef.current.size === 0 &&
-            pendingWatchlistRemovalsRef.current.size === 0
-          ) {
+          // Keep the added symbol protected from stale pre-write snapshots until the
+          // confirming onSnapshot arrives (or the safety timeout expires).
+          schedulePendingWatchlistCleanup(`add:${normalized}`, () => {
+            pendingWatchlistAddsRef.current.delete(normalized);
+            if (
+              metaSaveTimerRef.current === null &&
+              inFlightMetaWritesRef.current === 0 &&
+              pendingWatchlistAddsRef.current.size === 0 &&
+              pendingWatchlistRemovalsRef.current.size === 0 &&
+              pendingWatchlistFlagsRef.current.size === 0
+            ) {
+              setSaveStatus('synced');
+            }
+          });
+          if (metaSaveTimerRef.current === null && inFlightMetaWritesRef.current <= 1) {
             setSaveStatus('synced');
           }
         })
@@ -2081,63 +2690,135 @@ function VinnieViewApp() {
           inFlightMetaWritesRef.current = Math.max(0, inFlightMetaWritesRef.current - 1);
         });
     },
-    [registerAssetMeta]
+    [
+      registerAssetMeta,
+      updateWorkspaceMeta,
+      clearPendingWatchlistTimer,
+      schedulePendingWatchlistCleanup,
+    ]
   );
 
   const handleRemoveWatchlistSymbol = useCallback(
     (symbol: string) => {
-      const target = normalizeWatchlistSymbol(symbol) ?? symbol;
+      let target = typeof symbol === 'string' ? symbol.trim() : '';
+      try {
+        target = normalizeWatchlistSymbol(symbol) ?? target;
+      } catch {
+        // Keep raw trimmed target if normalization throws
+      }
+      if (!target) return;
+
       const prev = workspaceRef.current;
+      const nextWatchlist = removeWatchlistSymbol(prev.watchlist, symbol);
+      const isExplicitEmpty = nextWatchlist.length === 0 && prev.watchlist.length <= 1;
+      explicitEmptyWatchlistRef.current = isExplicitEmpty;
+
+      const now = Date.now();
       const nextFlags = prev.watchlistFlags ? { ...prev.watchlistFlags } : undefined;
-      if (nextFlags && target in nextFlags) {
-        delete nextFlags[target];
+      if (nextFlags) {
+        if (target in nextFlags) delete nextFlags[target];
+        if (symbol in nextFlags) delete nextFlags[symbol];
       }
       const next: WorkspaceState = {
         ...prev,
-        watchlist: prev.watchlist.filter((s) => s !== target),
+        watchlist: nextWatchlist,
         watchlistFlags:
           nextFlags && Object.keys(nextFlags).length > 0 ? nextFlags : undefined,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
       workspaceRef.current = next;
-      saveLocalWorkspace(next);
-      setWorkspace(next);
+      saveLocalWorkspace(next, { allowEmptyWatchlist: isExplicitEmpty });
+      setWorkspace((curr) => {
+        const filtered = removeWatchlistSymbol(curr.watchlist, symbol);
+        const currFlags = curr.watchlistFlags ? { ...curr.watchlistFlags } : undefined;
+        if (currFlags) {
+          if (target in currFlags) delete currFlags[target];
+          if (symbol in currFlags) delete currFlags[symbol];
+        }
+        const updated: WorkspaceState = {
+          ...curr,
+          watchlist: filtered,
+          watchlistFlags:
+            currFlags && Object.keys(currFlags).length > 0 ? currFlags : undefined,
+          updatedAt: now,
+        };
+        workspaceRef.current = updated;
+        return updated;
+      });
 
+      clearPendingWatchlistTimer(`add:${target}`);
       pendingWatchlistAddsRef.current.delete(target);
+      pendingWatchlistAddsRef.current.delete(symbol);
       pendingWatchlistRemovalsRef.current.add(target);
+      pendingWatchlistFlagsRef.current.delete(target);
 
       persistImmediateWatchlistChange(
         next,
         () => {
-          pendingWatchlistRemovalsRef.current.delete(target);
+          schedulePendingWatchlistCleanup(`remove:${target}`, () => {
+            pendingWatchlistRemovalsRef.current.delete(target);
+            if (
+              metaSaveTimerRef.current === null &&
+              inFlightMetaWritesRef.current === 0 &&
+              pendingWatchlistAddsRef.current.size === 0 &&
+              pendingWatchlistRemovalsRef.current.size === 0 &&
+              pendingWatchlistFlagsRef.current.size === 0
+            ) {
+              setSaveStatus('synced');
+            }
+          });
         },
-        `remove ${target}`
+        `remove ${target}`,
+        { allowEmptyWatchlist: isExplicitEmpty }
       );
     },
-    [persistImmediateWatchlistChange]
+    [persistImmediateWatchlistChange, clearPendingWatchlistTimer, schedulePendingWatchlistCleanup]
   );
 
   const handleSetWatchlistFlag = useCallback(
-    (symbol: string, color: WatchlistFlagColor | null) => {
+    (symbol: string, color: WatchlistFlagValue) => {
       const target = normalizeWatchlistSymbol(symbol) ?? symbol;
+      const nextColor: WatchlistFlagValue = color !== undefined ? color : null;
+      const now = Date.now();
       const prev = workspaceRef.current;
-      const nextFlags: Record<string, WatchlistFlagColor> = {
+      const nextFlags: Record<string, WatchlistFlagValue> = {
         ...(prev.watchlistFlags ?? {}),
+        [target]: nextColor,
       };
-      if (color) {
-        nextFlags[target] = color;
-      } else {
-        delete nextFlags[target];
-      }
       const next: WorkspaceState = {
         ...prev,
-        watchlistFlags: Object.keys(nextFlags).length > 0 ? nextFlags : undefined,
-        updatedAt: Date.now(),
+        watchlistFlags: nextFlags,
+        updatedAt: now,
       };
       workspaceRef.current = next;
-      saveLocalWorkspace(next);
-      setWorkspace(next);
-      persistImmediateWatchlistChange(next, undefined, `set flag on ${target}`);
+      saveLocalWorkspace(next, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+      setWorkspace((curr) => {
+        const updated: WorkspaceState = {
+          ...curr,
+          watchlistFlags: {
+            ...(curr.watchlistFlags ?? {}),
+            [target]: nextColor,
+          },
+          updatedAt: now,
+        };
+        workspaceRef.current = updated;
+        return updated;
+      });
+
+      if (userRef.current) {
+        pendingWatchlistFlagsRef.current.set(target, nextColor);
+      }
+
+      persistImmediateWatchlistChange(
+        next,
+        () => {
+          if (pendingWatchlistFlagsRef.current.get(target) === nextColor) {
+            pendingWatchlistFlagsRef.current.delete(target);
+          }
+        },
+        `set flag on ${target}`,
+        { allowEmptyWatchlist: explicitEmptyWatchlistRef.current }
+      );
     },
     [persistImmediateWatchlistChange]
   );
@@ -2174,17 +2855,37 @@ function VinnieViewApp() {
       ) {
         return;
       }
+      const now = Date.now();
       const reordered = [...prev.watchlist];
       const [moved] = reordered.splice(fromIndex, 1);
       reordered.splice(toIndex, 0, moved);
       const next: WorkspaceState = {
         ...prev,
         watchlist: reordered,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
       workspaceRef.current = next;
       saveLocalWorkspace(next);
-      setWorkspace(next);
+      setWorkspace((curr) => {
+        if (
+          fromIndex < 0 ||
+          toIndex < 0 ||
+          fromIndex >= curr.watchlist.length ||
+          toIndex >= curr.watchlist.length
+        ) {
+          return curr;
+        }
+        const currReordered = [...curr.watchlist];
+        const [currMoved] = currReordered.splice(fromIndex, 1);
+        currReordered.splice(toIndex, 0, currMoved);
+        const updated: WorkspaceState = {
+          ...curr,
+          watchlist: currReordered,
+          updatedAt: now,
+        };
+        workspaceRef.current = updated;
+        return updated;
+      });
       persistImmediateWatchlistChange(next, undefined, 'reorder watchlist');
     },
     [persistImmediateWatchlistChange]
@@ -2317,6 +3018,7 @@ function VinnieViewApp() {
         drawingsBySymbol: nextMap,
         updatedAt: Date.now(),
       };
+      workspaceRef.current = next;
 
       const currentUser = userRef.current;
       if (currentUser) {
@@ -2498,6 +3200,8 @@ function VinnieViewApp() {
     const mergedPortfolio = mergeHoldings(portfolioRef.current, pendingLocalMerge.portfolio);
     clearLocalMigrationKeys();
     markLocalMergeDismissed();
+    explicitEmptyWatchlistRef.current = false;
+    workspaceRef.current = mergedWs;
     setWorkspace(mergedWs);
     setPortfolio(mergedPortfolio);
     setDrawingsRevision((r) => r + 1);
@@ -2516,6 +3220,8 @@ function VinnieViewApp() {
 
   const handleImportWorkspace = useCallback(
     async (imported: WorkspaceState, importedPortfolio?: PortfolioHolding[]) => {
+      explicitEmptyWatchlistRef.current = imported.watchlist.length === 0;
+      workspaceRef.current = imported;
       setWorkspace(imported);
       if (importedPortfolio !== undefined) {
         setPortfolio(importedPortfolio);
@@ -2545,8 +3251,37 @@ function VinnieViewApp() {
 
   const handleLatestBar = useCallback((bar: OhlcBar) => {
     const sym = workspaceRef.current.activeSymbol;
+    const activeInterval = workspaceRef.current.activeInterval;
+    const isDailyCryptoBar =
+      activeInterval === '1d' && !isStockSymbol(sym) && Number.isFinite(bar.open) && bar.open > 0;
+    const todayKey = getUtcDayKey();
+
+    if (isDailyCryptoBar && getUtcDayKey(bar.timestamp) === todayKey) {
+      utcDayOpenBySymbolRef.current.set(sym, { open: bar.open, utcDayKey: todayKey });
+    }
+
     setQuotes((prev) => {
-      if (prev[sym]) return prev;
+      const existing = prev[sym];
+      if (isDailyCryptoBar && getUtcDayKey(bar.timestamp) === todayKey) {
+        const baseline: UtcDayOpenBaseline = { open: bar.open, utcDayKey: todayKey };
+        const baseQuote: TickerQuote = existing
+          ? {
+              ...existing,
+              price: bar.close,
+              updatedAt: Date.now(),
+            }
+          : {
+              symbol: sym,
+              price: bar.close,
+              changePct: ((bar.close - bar.open) / bar.open) * 100,
+              updatedAt: Date.now(),
+            };
+        return {
+          ...prev,
+          [sym]: applyLivePriceToUtcDayQuote(baseQuote, baseline),
+        };
+      }
+      if (existing) return prev;
       return {
         ...prev,
         [sym]: {
@@ -2598,6 +3333,15 @@ function VinnieViewApp() {
   );
 
   const activePricePrecision = useMemo(() => {
+    if (isRatioSymbol(workspace.activeSymbol)) {
+      const resolved = resolvedPrecisions[workspace.activeSymbol];
+      if (resolved) return resolved.pricePrecision;
+      const quote = quotes[workspace.activeSymbol];
+      if (quote && Number.isFinite(quote.price) && quote.price > 0) {
+        return inferRatioPricePrecision(quote.price);
+      }
+      return 4;
+    }
     if (activePair) return activePair.pricePrecision;
     const resolved = resolvedPrecisions[workspace.activeSymbol];
     if (resolved) return resolved.pricePrecision;
@@ -2652,6 +3396,7 @@ function VinnieViewApp() {
   const anyModalOpen =
     symbolSearchOpen ||
     indicatorsOpen ||
+    compareOpen ||
     Boolean(indicatorSettingsTarget) ||
     settingsOpen ||
     portfolioOpen ||
@@ -2700,26 +3445,58 @@ function VinnieViewApp() {
           setPortfolioOpen(false);
           setAlertsOpen(false);
           setIndicatorsOpen(false);
+          setCompareOpen(false);
           setSettingsOpen(false);
           setSymbolSearchOpen(false);
           setMobileTab('chart');
         }}
-        onOpenSymbolSearch={() => setSymbolSearchOpen(true)}
+        onOpenSymbolSearch={() => {
+          setCompareOpen(false);
+          setSymbolSearchOpen(true);
+        }}
         onSelectInterval={handleSelectInterval}
-        onToggleIndicators={() => setIndicatorsOpen((o) => !o)}
+        onToggleIndicators={() => {
+          setCompareOpen(false);
+          setIndicatorsOpen((o) => !o);
+        }}
         onTogglePortfolio={() => {
           setAlertsOpen(false);
+          setCompareOpen(false);
           setPortfolioOpen((o) => !o);
         }}
         onToggleAlerts={() => {
           setHasUnreadAlertTrigger(false);
+          setCompareOpen(false);
           setAlertsOpen((o) => !o);
         }}
         onUndo={() => chartHandleRef.current?.undo()}
         onRedo={() => chartHandleRef.current?.redo()}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          setCompareOpen(false);
+          setSettingsOpen(true);
+        }}
         onToggleWatchlist={() => setWatchlistOpen((o) => !o)}
         onSignIn={handleSignIn}
+        compareOverlays={compareOverlays}
+        compareOpen={compareOpen}
+        watchlist={workspace.watchlist}
+        pairs={pairs}
+        krakenPairs={krakenPairs}
+        kucoinPairs={kucoinPairs}
+        okxPairs={okxPairs}
+        onToggleCompare={() => {
+          setIndicatorsOpen(false);
+          setCompareOpen((o) => !o);
+        }}
+        onCloseCompare={() => setCompareOpen(false)}
+        onAddCompareOverlay={handleAddCompareOverlay}
+        onToggleCompareVisibility={handleToggleCompareVisibility}
+        onRemoveCompareOverlay={handleRemoveCompareOverlay}
+        onClearCompareOverlays={handleClearCompareOverlays}
+        onOpenRatio={(ratioSym) => {
+          setCompareOpen(false);
+          handleSelectSymbol(ratioSym);
+        }}
       />
 
       {/* Non-intrusive PWA offline banner (hidden while online) */}
@@ -2782,7 +3559,7 @@ function VinnieViewApp() {
         <div
           className={
             showChartWorkspace
-              ? 'relative flex min-h-0 flex-1 overflow-hidden'
+              ? 'relative flex min-h-0 min-w-0 flex-1 overflow-hidden'
               : 'hidden'
           }
         >
@@ -2794,6 +3571,7 @@ function VinnieViewApp() {
             drawingsHidden={drawingsHidden}
             hasSelectedDrawing={hasSelectedDrawing}
             selectedEmoji={selectedEmoji}
+            selectedGif={selectedGif}
             drawingCount={activeSymbolDrawings.length}
             activeIndicatorCount={activeIndicatorCount}
             activeSymbol={workspace.activeSymbol}
@@ -2801,6 +3579,10 @@ function VinnieViewApp() {
             onSelectEmoji={(emoji) => {
               setSelectedEmoji(emoji);
               setActiveTool('emojiMarker');
+            }}
+            onSelectGif={(gif) => {
+              setSelectedGif(gif);
+              setActiveTool('gifMarker');
             }}
             onToggleMagnet={() =>
               setMagnetMode((m) => (m === 'normal' ? 'weak_magnet' : 'normal'))
@@ -2835,6 +3617,7 @@ function VinnieViewApp() {
             stayInDrawingMode={stayInDrawingMode}
             drawingsHidden={drawingsHidden}
             selectedEmoji={selectedEmoji}
+            selectedGif={selectedGif}
             savedDrawings={activeSymbolDrawings}
             drawingsRevision={drawingsRevision}
             disableShortcuts={anyModalOpen}
@@ -2859,6 +3642,11 @@ function VinnieViewApp() {
             onToggleAlert={handleToggleAlert}
             onRearmAlert={handleRearmAlert}
             onDeleteAlert={handleDeleteAlert}
+            compareOverlays={compareOverlays}
+            onToggleCompareVisibility={handleToggleCompareVisibility}
+            onRemoveCompareOverlay={handleRemoveCompareOverlay}
+            onClearCompareOverlays={handleClearCompareOverlays}
+            onOpenRatioFromCompare={(ratioSym) => handleSelectSymbol(ratioSym)}
           />
         </div>
 
@@ -2910,6 +3698,7 @@ function VinnieViewApp() {
             onReorderSymbols={handleReorderWatchlist}
             onSetSymbolFlag={handleSetWatchlistFlag}
             onToggleSectionCollapsed={handleToggleWatchlistSection}
+            onUtcDayOpenResolved={handleRegisterUtcDayOpen}
             onOpenFullPortfolio={() => setMobileTab('portfolio')}
             onClose={() => setMobileTab('chart')}
           />
@@ -2967,6 +3756,7 @@ function VinnieViewApp() {
             onReorderSymbols={handleReorderWatchlist}
             onSetSymbolFlag={handleSetWatchlistFlag}
             onToggleSectionCollapsed={handleToggleWatchlistSection}
+            onUtcDayOpenResolved={handleRegisterUtcDayOpen}
             onOpenFullPortfolio={() => setPortfolioOpen(true)}
             onClose={() => setWatchlistOpen(false)}
           />

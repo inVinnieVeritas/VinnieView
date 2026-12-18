@@ -1,5 +1,10 @@
 import type { OhlcBar, TickerQuote, TimeframeInterval } from '../types/trading';
-import { intervalToOkxBar, parseOkxSymbol } from '../utils/market';
+import {
+  intervalToOkxBar,
+  parseOkxSymbol,
+  parseOkxTickerDataItem,
+  type OkxTickerDataItem,
+} from '../utils/market';
 
 const OKX_WS_BUSINESS = 'wss://ws.okx.com:8443/ws/v5/business';
 const OKX_WS_PUBLIC = 'wss://ws.okx.com:8443/ws/v5/public';
@@ -21,15 +26,7 @@ interface OkxTickerPayload {
     channel?: string;
     instId?: string;
   };
-  data?: Array<{
-    instId?: string;
-    last?: string;
-    open24h?: string;
-    high24h?: string;
-    low24h?: string;
-    vol24h?: string;
-    ts?: string;
-  }>;
+  data?: OkxTickerDataItem[];
 }
 
 class OkxWebSocketManager {
@@ -357,28 +354,8 @@ class OkxWebSocketManager {
         const now = Date.now();
 
         for (const item of parsed.data) {
-          const instId = typeof item?.instId === 'string' ? item.instId.trim().toUpperCase() : '';
-          if (!instId) continue;
-          const price = Number(item.last);
-          if (!Number.isFinite(price) || price <= 0) continue;
-
-          const open24h = Number(item.open24h);
-          const changePct =
-            Number.isFinite(open24h) && open24h > 0 ? ((price - open24h) / open24h) * 100 : 0;
-          const high24h = item.high24h !== undefined ? Number(item.high24h) : undefined;
-          const low24h = item.low24h !== undefined ? Number(item.low24h) : undefined;
-          const volume24h = item.vol24h !== undefined ? Number(item.vol24h) : undefined;
-
-          const quote: TickerQuote = {
-            symbol: `OKX:${instId}`,
-            price,
-            changePct: Number.isFinite(changePct) ? changePct : 0,
-            high24h: high24h !== undefined && Number.isFinite(high24h) ? high24h : undefined,
-            low24h: low24h !== undefined && Number.isFinite(low24h) ? low24h : undefined,
-            volume24h: volume24h !== undefined && Number.isFinite(volume24h) ? volume24h : undefined,
-            updatedAt: now,
-          };
-
+          const quote = parseOkxTickerDataItem(item, now);
+          if (!quote) continue;
           this.tickerListeners.forEach((cb) => cb(quote));
         }
       };
@@ -406,7 +383,8 @@ class OkxWebSocketManager {
   setTickerSymbols(symbols: string[]): void {
     const instIds = Array.from(
       new Set(
-        symbols
+        (Array.isArray(symbols) ? symbols : [])
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
           .map((s) => parseOkxSymbol(s.trim().toUpperCase()))
           .filter((p): p is NonNullable<typeof p> => p !== null)
           .map((p) => p.instId)

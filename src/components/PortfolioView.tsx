@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -148,6 +148,7 @@ export function PortfolioView({
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
 
   const menuContainerRef = useRef<HTMLDivElement>(null);
+  const handleCloseModal = useCallback(() => setModal({ kind: 'none' }), []);
 
   // Stable serialized holdings signature so live WebSocket quotes don't re-trigger historical candle fetches
   const holdingsSignature = useMemo(
@@ -1255,7 +1256,7 @@ export function PortfolioView({
         kucoinPairs={kucoinPairs}
         okxPairs={okxPairs}
         dexPairs={dexPairs}
-        onClose={() => setModal({ kind: 'none' })}
+        onClose={handleCloseModal}
         onLogTransaction={onLogTransaction}
         onUpdateTransaction={onUpdateTransaction}
         onUpdateHolding={onUpdateHolding}

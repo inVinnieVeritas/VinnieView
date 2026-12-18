@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   Activity,
   Bell,
@@ -6,6 +6,7 @@ import {
   Check,
   Cloud,
   CloudOff,
+  GitCompareArrows,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
@@ -15,7 +16,13 @@ import {
   Undo2,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import type { SaveStatus, TickerQuote, TimeframeInterval } from '../types/trading';
+import type {
+  CompareOverlayItem,
+  MarketPair,
+  SaveStatus,
+  TickerQuote,
+  TimeframeInterval,
+} from '../types/trading';
 import {
   formatPercent,
   formatPrice,
@@ -29,8 +36,10 @@ import {
   isStockSymbol,
   TIMEFRAMES,
 } from '../utils/market';
+import { isRatioSymbol } from '../utils/ratio';
 
 import { AssetIcon } from './AssetIcon';
+import { ComparePopover } from './ComparePopover';
 import { PWAInstallButton } from './PWAInstallButton';
 import { VinnieViewLogo } from './VinnieViewLogo';
 
@@ -63,6 +72,20 @@ interface TopBarProps {
   onOpenSettings: () => void;
   onToggleWatchlist: () => void;
   onSignIn: () => void;
+  compareOverlays: CompareOverlayItem[];
+  compareOpen: boolean;
+  watchlist: string[];
+  pairs: MarketPair[];
+  krakenPairs: MarketPair[];
+  kucoinPairs: MarketPair[];
+  okxPairs: MarketPair[];
+  onToggleCompare: () => void;
+  onCloseCompare: () => void;
+  onAddCompareOverlay: (symbol: string) => void;
+  onToggleCompareVisibility: (symbol: string) => void;
+  onRemoveCompareOverlay: (symbol: string) => void;
+  onClearCompareOverlays: () => void;
+  onOpenRatio: (ratioSymbol: string) => void;
 }
 
 export function TopBar({
@@ -94,16 +117,56 @@ export function TopBar({
   onOpenSettings,
   onToggleWatchlist,
   onSignIn,
+  compareOverlays,
+  compareOpen,
+  watchlist,
+  pairs,
+  krakenPairs,
+  kucoinPairs,
+  okxPairs,
+  onToggleCompare,
+  onCloseCompare,
+  onAddCompareOverlay,
+  onToggleCompareVisibility,
+  onRemoveCompareOverlay,
+  onClearCompareOverlays,
+  onOpenRatio,
 }: TopBarProps) {
+  const compareContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!compareOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        compareContainerRef.current &&
+        !compareContainerRef.current.contains(event.target as Node)
+      ) {
+        onCloseCompare();
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onCloseCompare();
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [compareOpen, onCloseCompare]);
 
   const isUp = (liveQuote?.changePct ?? 0) >= 0;
   const displaySymbol = formatSymbolDisplay(activeSymbol);
   const chainBadge = getSymbolChainBadge(activeSymbol);
+  const isRatio = isRatioSymbol(activeSymbol);
   const isKraken = isKrakenSymbol(activeSymbol);
   const isKucoin = isKucoinSymbol(activeSymbol);
   const isOkx = isOkxSymbol(activeSymbol);
   const isStock = isStockSymbol(activeSymbol);
-  const stockCurrencyPrefix = isStock ? getCurrencySymbol(liveQuote?.currency) : '';
+  const stockCurrencyPrefix = isStock && !isRatio ? getCurrencySymbol(liveQuote?.currency) : '';
+  const activeCompareCount = compareOverlays.filter((o) => o.symbol !== activeSymbol).length;
 
   return (
     <header className="z-40 flex min-h-10 shrink-0 items-center justify-between gap-2 border-b border-[#2a2e39] bg-[#131722] px-2.5 py-1 select-none">
@@ -161,6 +224,11 @@ export function TopBar({
           {isOkx && (
             <span className="shrink-0 font-mono text-[10px] font-medium text-[#f59e0b]">
               OKX
+            </span>
+          )}
+          {isRatio && (
+            <span className="shrink-0 font-mono text-[10px] font-medium text-[#38bdf8]">
+              RATIO
             </span>
           )}
           {isStock && (
@@ -235,6 +303,52 @@ export function TopBar({
             </span>
           )}
         </button>
+
+        {/* % Performance Overlay Compare Toggle & Popover */}
+        <div ref={compareContainerRef} className="relative shrink-0">
+          <button
+            type="button"
+            data-testid="compare-toggle-btn"
+            aria-label="Compare symbols (% performance overlay)"
+            aria-expanded={compareOpen}
+            aria-pressed={compareOpen || activeCompareCount > 0}
+            onClick={onToggleCompare}
+            className={`flex h-7 items-center gap-1.5 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              compareOpen || activeCompareCount > 0
+                ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                : 'text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white'
+            }`}
+          >
+            <GitCompareArrows
+              className={`h-3.5 w-3.5 ${
+                compareOpen || activeCompareCount > 0 ? 'text-[#5b8cff]' : 'text-[#868993]'
+              }`}
+            />
+            <span className="hidden md:inline">Compare</span>
+            {activeCompareCount > 0 && (
+              <span className="font-mono text-[11px] text-[#5b8cff] tabular-nums">
+                ({activeCompareCount})
+              </span>
+            )}
+          </button>
+
+          <ComparePopover
+            isOpen={compareOpen}
+            activeSymbol={activeSymbol}
+            overlays={compareOverlays}
+            watchlist={watchlist}
+            pairs={pairs}
+            krakenPairs={krakenPairs}
+            kucoinPairs={kucoinPairs}
+            okxPairs={okxPairs}
+            onAddOverlay={onAddCompareOverlay}
+            onToggleVisibility={onToggleCompareVisibility}
+            onRemoveOverlay={onRemoveCompareOverlay}
+            onClearAll={onClearCompareOverlays}
+            onOpenRatio={onOpenRatio}
+            onClose={onCloseCompare}
+          />
+        </div>
 
         <div className="mx-0.5 hidden h-4 w-px bg-[#2a2e39] lg:block" aria-hidden="true" />
 

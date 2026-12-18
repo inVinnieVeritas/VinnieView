@@ -4,9 +4,12 @@ import {
   aggregateDailyToMonthlyBars,
   aggregateDailyToWeeklyBars,
   aggregateHourlyTo4hBars,
+  applyLivePriceToUtcDayQuote,
   buildLocalFuturesSearchMatches,
   computeAutoFitBarSpace,
+  computeUtcDailyChange,
   dedupeOlderBars,
+  extractTodayUtcDayOpen,
   formatSymbolDisplay,
   getAssetType,
   getDefaultCurrencyForSymbol,
@@ -14,6 +17,8 @@ import {
   getSymbolChainBadge,
   getSymbolSourceLabel,
   getSymbolVenueLabel,
+  getUtcDayKey,
+  getUtcDayStartMs,
   intervalToKrakenMinutes,
   intervalToKucoinType,
   intervalToOkxBar,
@@ -43,6 +48,7 @@ import {
   parseKrakenSymbol,
   parseKucoinSymbol,
   parseOkxSymbol,
+  parseOkxTickerDataItem,
   periodToInterval,
   stepSizeToPrecision,
   toYahooFinanceSymbol,
@@ -561,4 +567,109 @@ describe('Binance market utilities', () => {
     assert.equal(isExplicitDexOrAddressQuery('dex:pepe'), true);
     assert.equal(isExplicitDexOrAddressQuery('ca:0x1234'), true);
   });
+
+  it('computes TradingView-style 00:00 UTC daily change and keeps WebSocket ticks anchored to utcDayOpen', () => {
+    const nowMs = Date.UTC(2026, 11, 4, 15, 30, 0); // 2026-12-04T15:30:00Z
+    const todayMidnight = Date.UTC(2026, 11, 4, 0, 0, 0);
+    const yesterdayMidnight = Date.UTC(2026, 11, 3, 0, 0, 0);
+
+    assert.equal(getUtcDayKey(nowMs), '2026-12-04');
+    assert.equal(getUtcDayStartMs(nowMs), todayMidnight);
+
+    // Pure UTC daily change math
+    const up = computeUtcDailyChange(105, 100);
+    assert.ok(up);
+    assert.equal(up.priceChange, 5);
+    assert.equal(up.changePct, 5);
+
+    const down = computeUtcDailyChange(95, 100);
+    assert.ok(down);
+    assert.equal(down.priceChange, -5);
+    assert.equal(down.changePct, -5);
+    assert.equal(computeUtcDailyChange(100, 0), null);
+
+    // Extracts today's 1D UTC open from daily bars and returns null when today's bar is missing
+    const dailyBars = [
+      { timestamp: yesterdayMidnight, open: 90000 },
+      { timestamp: todayMidnight, open: 92000 },
+    ];
+    assert.equal(extractTodayUtcDayOpen(dailyBars, nowMs), 92000);
+    assert.equal(
+      extractTodayUtcDayOpen([{ timestamp: yesterdayMidnight, open: 90000 }], nowMs),
+      null
+    );
+
+    // Incoming Binance @ticker rolling 24h stream (+8.5% rolling) must recompute against utcDayOpen (+2.5% today)
+    const wsTick = parseBinanceWsTicker(
+      {
+        stream: 'btcusdt@ticker',
+        data: {
+          e: '24hrTicker',
+          s: 'BTCUSDT',
+          c: '94300',
+          P: '8.50', // rolling 24h change should NOT overwrite UTC daily change
+          h: '95000',
+          l: '91000',
+          v: '12345',
+        },
+      },
+      nowMs
+    );
+    assert.ok(wsTick);
+    const reconciled = applyLivePriceToUtcDayQuote(
+      wsTick,
+      { open: 92000, utcDayKey: '2026-12-04' },
+      nowMs
+    );
+    assert.equal(reconciled.price, 94300);
+    assert.equal(reconciled.utcDayOpen, 92000);
+    assert.equal(reconciled.utcDayKey, '2026-12-04');
+    assert.equal(reconciled.priceChange, 2300);
+    assert.ok(Math.abs(reconciled.changePct - 2.5) < 1e-9);
+    assert.equal(reconciled.high24h, 95000);
+    assert.equal(reconciled.volume24h, 12345);
+
+    // After UTC midnight rollover, stale yesterday baseline is ignored (does not apply old open)
+    const nextDayMs = Date.UTC(2026, 11, 5, 0, 5, 0);
+    const afterMidnight = applyLivePriceToUtcDayQuote(
+      wsTick,
+      { open: 92000, utcDayKey: '2026-12-04' },
+      nextDayMs
+    );
+    assert.equal(afterMidnight.utcDayOpen, undefined);
+    assert.equal(afterMidnight.changePct, 8.5);
+
+    // OKX ticker parsing prefers sodUtc0 over open24h, falling back to open24h if sodUtc0 absent
+    const okxWithSod = parseOkxTickerDataItem(
+      {
+        instId: 'BTC-USDT',
+        last: '102',
+        sodUtc0: '100',
+        open24h: '90',
+        high24h: '105',
+        low24h: '89',
+        vol24h: '500',
+      },
+      nowMs
+    );
+    assert.ok(okxWithSod);
+    assert.equal(okxWithSod.symbol, 'OKX:BTC-USDT');
+    assert.equal(okxWithSod.utcDayOpen, 100);
+    assert.equal(okxWithSod.utcDayKey, '2026-12-04');
+    assert.equal(okxWithSod.priceChange, 2);
+    assert.ok(Math.abs(okxWithSod.changePct - 2) < 1e-9);
+
+    const okxFallback = parseOkxTickerDataItem(
+      {
+        instId: 'LIT-USDT',
+        last: '110',
+        open24h: '100',
+      },
+      nowMs
+    );
+    assert.ok(okxFallback);
+    assert.equal(okxFallback.utcDayOpen, undefined);
+    assert.ok(Math.abs(okxFallback.changePct - 10) < 1e-9);
+  });
 });
+

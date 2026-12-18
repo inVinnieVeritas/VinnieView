@@ -4,7 +4,7 @@ export type CronEmaAlertCondition = 'crosses_above' | 'crosses_below' | 'within_
 export type CronAlertCondition = CronStaticAlertCondition | CronEmaAlertCondition;
 export type CronAlertTriggerOn = 'candle_close' | 'live_price';
 export type CronAlertTimeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1d' | '1w' | '1M';
-export type CronAlertSource = 'binance' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'yahoo';
+export type CronAlertSource = 'binance' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'yahoo' | 'ratio';
 
 export const ALLOWED_EMA_ALERT_TIMEFRAMES: readonly CronAlertTimeframe[] = [
   '1m',
@@ -121,6 +121,7 @@ export function formatTimeframeBadge(timeframe: CronAlertTimeframe): string {
 
 export function resolveServerAlertSource(symbol: string): CronAlertSource {
   const trimmed = symbol.trim();
+  if (trimmed.toUpperCase().startsWith('RATIO:')) return 'ratio';
   if (DEX_CANONICAL_RE.test(trimmed)) return 'dex';
   const upper = trimmed.toUpperCase();
   if (KRAKEN_CANONICAL_RE.test(upper)) return 'kraken';
@@ -156,6 +157,15 @@ export function formatTelegramPrice(price: number): string {
 
 export function formatTelegramSymbolLabel(symbol: string): string {
   const trimmed = symbol.trim();
+  if (trimmed.toUpperCase().startsWith('RATIO:')) {
+    const rest = trimmed.slice(6);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx > 0) {
+      const a = formatTelegramSymbolLabel(rest.slice(0, slashIdx));
+      const b = formatTelegramSymbolLabel(rest.slice(slashIdx + 1));
+      return `${a} / ${b}`;
+    }
+  }
   const dexMatch = DEX_CANONICAL_RE.exec(trimmed);
   if (dexMatch) {
     const chainLabel = DEX_CHAIN_SHORT_LABELS[dexMatch[1]] ?? dexMatch[1].toUpperCase();

@@ -7,7 +7,7 @@ import type {
   TickerQuote,
   TimeframeInterval,
   TimeframeOption,
-} from '../types/trading';
+} from '../types/trading.ts';
 
 export const TIMEFRAMES: readonly TimeframeOption[] = [
   { label: '1m', interval: '1m', periodType: 'minute', periodSpan: 1 },
@@ -259,6 +259,164 @@ export function parseBinanceWsTicker(message: unknown, now = Date.now()): Ticker
     updatedAt: now,
   };
 }
+
+const UTC_DAY_MS = 86_400_000;
+
+export interface UtcDayOpenBaseline {
+  open: number;
+  utcDayKey: string;
+}
+
+/**
+ * Returns the canonical UTC calendar date string (e.g. "2026-12-04") for a timestamp.
+ */
+export function getUtcDayKey(timestampMs: number = Date.now()): string {
+  const safeTs = Number.isFinite(timestampMs) ? timestampMs : Date.now();
+  return new Date(safeTs).toISOString().slice(0, 10);
+}
+
+/**
+ * Returns the midnight 00:00:00.000 UTC epoch timestamp (ms) for a given timestamp.
+ */
+export function getUtcDayStartMs(timestampMs: number = Date.now()): number {
+  const safeTs = Number.isFinite(timestampMs) ? timestampMs : Date.now();
+  return Math.floor(safeTs / UTC_DAY_MS) * UTC_DAY_MS;
+}
+
+/**
+ * Computes TradingView-style daily price change ($ and %) against a 00:00 UTC open.
+ */
+export function computeUtcDailyChange(
+  price: number,
+  utcDayOpen: number
+): { priceChange: number; changePct: number } | null {
+  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(utcDayOpen) || utcDayOpen <= 0) {
+    return null;
+  }
+  const priceChange = price - utcDayOpen;
+  const changePct = (priceChange / utcDayOpen) * 100;
+  if (!Number.isFinite(priceChange) || !Number.isFinite(changePct)) return null;
+  return { priceChange, changePct };
+}
+
+/**
+ * Extracts today's 00:00 UTC session opening price from daily (1D) OHLC bars,
+ * returning null if no bar matches the current UTC date.
+ */
+export function extractTodayUtcDayOpen(
+  dailyBars: readonly Pick<OhlcBar, 'timestamp' | 'open'>[],
+  nowMs: number = Date.now()
+): number | null {
+  if (!Array.isArray(dailyBars) || dailyBars.length === 0) return null;
+  const todayKey = getUtcDayKey(nowMs);
+  for (let i = dailyBars.length - 1; i >= 0; i--) {
+    const bar = dailyBars[i];
+    if (!bar || !Number.isFinite(bar.timestamp) || !Number.isFinite(bar.open) || bar.open <= 0) {
+      continue;
+    }
+    const barKey = getUtcDayKey(bar.timestamp);
+    if (barKey === todayKey) {
+      return bar.open;
+    }
+    // Daily bars are sorted chronologically; stop once we pass earlier days
+    if (barKey < todayKey) break;
+  }
+  return null;
+}
+
+/**
+ * Reconciles a live incoming quote (such as a Binance rolling 24hr @ticker WebSocket tick)
+ * against a stored 00:00 UTC opening price baseline so changePct and priceChange stay
+ * locked to the current UTC daily session instead of reverting to rolling 24h values.
+ */
+export function applyLivePriceToUtcDayQuote(
+  incoming: TickerQuote,
+  baseline: UtcDayOpenBaseline | undefined,
+  nowMs: number = Date.now()
+): TickerQuote {
+  if (!incoming || typeof incoming !== 'object') {
+    return incoming;
+  }
+  const todayKey = getUtcDayKey(nowMs);
+  const incomingHasValidTodayOpen =
+    incoming.utcDayOpen !== undefined &&
+    Number.isFinite(incoming.utcDayOpen) &&
+    incoming.utcDayOpen > 0 &&
+    (!incoming.utcDayKey || incoming.utcDayKey === todayKey);
+
+  const openToUse = incomingHasValidTodayOpen
+    ? incoming.utcDayOpen!
+    : baseline &&
+        Number.isFinite(baseline.open) &&
+        baseline.open > 0 &&
+        baseline.utcDayKey === todayKey
+      ? baseline.open
+      : null;
+
+  if (openToUse !== null && Number.isFinite(incoming.price) && incoming.price > 0) {
+    const daily = computeUtcDailyChange(incoming.price, openToUse);
+    if (daily) {
+      return {
+        ...incoming,
+        utcDayOpen: openToUse,
+        utcDayKey: todayKey,
+        priceChange: daily.priceChange,
+        changePct: daily.changePct,
+      };
+    }
+  }
+
+  return incoming;
+}
+
+export interface OkxTickerDataItem {
+  instId?: string;
+  last?: string;
+  sodUtc0?: string;
+  open24h?: string;
+  high24h?: string;
+  low24h?: string;
+  vol24h?: string;
+  ts?: string;
+}
+
+/**
+ * Parses an OKX v5 ticker item using sodUtc0 (00:00 UTC open) for TradingView-style
+ * daily change, falling back to open24h only when sodUtc0 is unavailable.
+ */
+export function parseOkxTickerDataItem(
+  item: OkxTickerDataItem | null | undefined,
+  now: number = Date.now()
+): TickerQuote | null {
+  if (!item || typeof item !== 'object') return null;
+  const instId = typeof item.instId === 'string' ? item.instId.trim().toUpperCase() : '';
+  if (!instId) return null;
+  const price = Number(item.last);
+  if (!Number.isFinite(price) || price <= 0) return null;
+
+  const sodUtc0 = item.sodUtc0 !== undefined ? Number(item.sodUtc0) : NaN;
+  const open24h = item.open24h !== undefined ? Number(item.open24h) : NaN;
+  const hasUtcOpen = Number.isFinite(sodUtc0) && sodUtc0 > 0;
+  const refOpen = hasUtcOpen ? sodUtc0 : Number.isFinite(open24h) && open24h > 0 ? open24h : NaN;
+  const daily = Number.isFinite(refOpen) ? computeUtcDailyChange(price, refOpen) : null;
+
+  const high24h = item.high24h !== undefined ? Number(item.high24h) : undefined;
+  const low24h = item.low24h !== undefined ? Number(item.low24h) : undefined;
+  const volume24h = item.vol24h !== undefined ? Number(item.vol24h) : undefined;
+
+  return {
+    symbol: `OKX:${instId}`,
+    price,
+    changePct: daily ? daily.changePct : 0,
+    ...(daily ? { priceChange: daily.priceChange } : {}),
+    ...(hasUtcOpen ? { utcDayOpen: sodUtc0, utcDayKey: getUtcDayKey(now) } : {}),
+    high24h: high24h !== undefined && Number.isFinite(high24h) ? high24h : undefined,
+    low24h: low24h !== undefined && Number.isFinite(low24h) ? low24h : undefined,
+    volume24h: volume24h !== undefined && Number.isFinite(volume24h) ? volume24h : undefined,
+    updatedAt: now,
+  };
+}
+
 
 export const DEX_NETWORK_LABELS: Record<string, string> = {
   solana: 'SOL',
@@ -674,6 +832,7 @@ export function normalizeBinanceSymbol(symbol: string): string | null {
   const trimmed = symbol.trim();
   if (
     !trimmed ||
+    trimmed.startsWith('RATIO:') ||
     trimmed.startsWith('DEX:') ||
     trimmed.startsWith('KRAKEN:') ||
     trimmed.startsWith('KUCOIN:') ||
@@ -695,6 +854,7 @@ export function normalizeBinanceSymbol(symbol: string): string | null {
 
 export function isBinanceSymbol(symbol: string): boolean {
   return (
+    !symbol.startsWith('RATIO:') &&
     !symbol.startsWith('DEX:') &&
     !symbol.startsWith('KRAKEN:') &&
     !symbol.startsWith('KUCOIN:') &&
@@ -705,7 +865,9 @@ export function isBinanceSymbol(symbol: string): boolean {
 
 export function isStockSymbol(symbol: string): boolean {
   if (
+    typeof symbol !== 'string' ||
     !symbol ||
+    symbol.startsWith('RATIO:') ||
     symbol.startsWith('DEX:') ||
     symbol.startsWith('KRAKEN:') ||
     symbol.startsWith('KUCOIN:') ||
@@ -723,7 +885,8 @@ export function getAssetType(symbol: string): AssetType {
 
 export function getSymbolSourceLabel(
   symbol: string
-): 'Binance' | 'Kraken Spot' | 'KuCoin Spot' | 'OKX' | 'DEX' | 'Stock' | 'Futures' {
+): 'Binance' | 'Kraken Spot' | 'KuCoin Spot' | 'OKX' | 'DEX' | 'Stock' | 'Futures' | 'Ratio' {
+  if (symbol.startsWith('RATIO:')) return 'Ratio';
   if (isKrakenSymbol(symbol)) return 'Kraken Spot';
   if (isKucoinSymbol(symbol)) return 'KuCoin Spot';
   if (isOkxSymbol(symbol)) return 'OKX';
@@ -735,7 +898,8 @@ export function getSymbolSourceLabel(
 
 export function getSymbolVenueLabel(
   symbol: string
-): 'Binance' | 'Kraken Spot' | 'KuCoin Spot' | 'OKX' | 'DEX' | 'Yahoo' {
+): 'Binance' | 'Kraken Spot' | 'KuCoin Spot' | 'OKX' | 'DEX' | 'Yahoo' | 'Ratio' {
+  if (symbol.startsWith('RATIO:')) return 'Ratio';
   if (isKrakenSymbol(symbol)) return 'Kraken Spot';
   if (isKucoinSymbol(symbol)) return 'KuCoin Spot';
   if (isOkxSymbol(symbol)) return 'OKX';
@@ -1034,6 +1198,16 @@ export function parseDexSymbol(symbol: string): ParsedDexSymbol | null {
 }
 
 export function formatSymbolDisplay(symbol: string): string {
+  if (typeof symbol !== 'string' || !symbol) return '';
+  if (symbol.startsWith('RATIO:')) {
+    const rest = symbol.slice(6);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx > 0) {
+      const a = rest.slice(0, slashIdx);
+      const b = rest.slice(slashIdx + 1);
+      return `${formatSymbolDisplay(a)} / ${formatSymbolDisplay(b)}`;
+    }
+  }
   const dex = parseDexSymbol(symbol);
   if (dex) return `${dex.ticker}/USD`;
   const kraken = parseKrakenSymbol(symbol);

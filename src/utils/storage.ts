@@ -20,8 +20,11 @@ import type {
   BollIndicatorConfig,
   CandleStyleType,
   ChartDisplaySettings,
+  CompareOverlayItem,
   DisplayRowDensity,
   EmojiMarkerExtendData,
+  GifMarkerExtendData,
+  GiphyMediaType,
   IndicatorFontFamily,
   IndicatorFontWeight,
   IndicatorLegendTypography,
@@ -41,22 +44,36 @@ import type {
   VwapIndicatorConfig,
   WatchlistCollapsedSections,
   WatchlistFlagColor,
+  WatchlistFlagValue,
   WatchlistSectionKey,
   WorkspaceBackupPayload,
   WorkspaceState,
 } from '../types/trading';
 import { LOCAL_PORTFOLIO_KEY, sanitizeHoldingsList } from './portfolio';
 import { sanitizeMarketBriefSettings } from './marketBrief';
+import {
+  COMPARE_OVERLAY_COLORS,
+  isRatioSymbol,
+  MAX_COMPARE_OVERLAYS,
+  parseRatioSymbol,
+} from './ratio';
 
 export const LOCAL_STORAGE_KEY = 'vinnieview_workspace_v1';
 export const LEGACY_LOCAL_STORAGE_KEY = 'kryptodesk_workspace_v1';
+export const LOCAL_WATCHLIST_BACKUP_KEY = 'vinnieview_watchlist_backup_v1';
 export const LOCAL_MERGE_DISMISSED_KEY = 'vinnieview_merge_dismissed';
+export const LOCAL_COMPARE_OVERLAYS_KEY = 'vinnieview_compare_overlays_v1';
 export const MAX_WATCHLIST_ITEMS = 200;
 export const MAX_DRAWINGS_PER_SYMBOL = 500;
 export const MAX_NOTE_LENGTH = 200;
 export const MAX_EMOJI_SYMBOL_LENGTH = 16;
 export const DEFAULT_EMOJI_FONT_SIZE = 24;
 export const DEFAULT_EMOJI_COLOR = '#ffffff';
+export const DEFAULT_GIF_WIDTH = 120;
+export const MIN_GIF_WIDTH = 40;
+export const MAX_GIF_WIDTH = 420;
+export const DEFAULT_GIF_OPACITY = 1;
+export const GIF_OPACITY_PRESETS = [1, 0.75, 0.5, 0.25] as const;
 
 export const MAX_BRUSH_POINTS = 200;
 
@@ -78,6 +95,7 @@ export const ALLOWED_OVERLAY_NAMES = new Set<PersistedDrawingToolId>([
   'brush',
   'simpleAnnotation',
   'emojiMarker',
+  'gifMarker',
 ]);
 
 export const DEFAULT_DRAWING_COLOR = '#2962ff';
@@ -227,18 +245,34 @@ export const WATCHLIST_FLAG_COLORS: readonly WatchlistFlagColor[] = [
   'amber',
 ] as const;
 
+export const WATCHLIST_FLAG_CYCLE: readonly WatchlistFlagValue[] = [
+  null,
+  'red',
+  'blue',
+  'green',
+  'amber',
+] as const;
+
 const WATCHLIST_FLAG_COLOR_SET = new Set<string>(WATCHLIST_FLAG_COLORS);
 
+export function isWatchlistFlagColor(value: unknown): value is WatchlistFlagColor {
+  return typeof value === 'string' && WATCHLIST_FLAG_COLOR_SET.has(value);
+}
+
 export function nextWatchlistFlagColor(
-  current?: WatchlistFlagColor | null
-): WatchlistFlagColor | null {
-  if (!current) return 'red';
-  const idx = WATCHLIST_FLAG_COLORS.indexOf(current);
-  if (idx < 0 || idx === WATCHLIST_FLAG_COLORS.length - 1) return null;
-  return WATCHLIST_FLAG_COLORS[idx + 1];
+  current?: WatchlistFlagValue
+): WatchlistFlagValue {
+  const normalized: WatchlistFlagValue =
+    current !== undefined && current !== null && isWatchlistFlagColor(current)
+      ? current
+      : null;
+  const idx = WATCHLIST_FLAG_CYCLE.indexOf(normalized);
+  if (idx < 0) return 'red';
+  return WATCHLIST_FLAG_CYCLE[(idx + 1) % WATCHLIST_FLAG_CYCLE.length];
 }
 
 export function getWatchlistSectionKey(symbol: string): WatchlistSectionKey {
+  if (isRatioSymbol(symbol)) return 'ratios';
   if (isStockSymbol(symbol)) return 'stocks';
   return 'crypto';
 }
@@ -268,6 +302,14 @@ export function migrateLegacySymbol(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmedRaw = raw.trim();
   if (!trimmedRaw) return null;
+
+  // Canonical Ratio symbols (e.g. RATIO:BTCUSDT/NVDA, RATIO:DEX:solana:.../NVDA)
+  if (trimmedRaw.toUpperCase().startsWith('RATIO:')) {
+    const parsedRatio = parseRatioSymbol(
+      `RATIO:${trimmedRaw.slice(6)}`
+    );
+    return parsedRatio ? parsedRatio.canonical : null;
+  }
 
   // Preserve exact case for canonical on-chain DEX symbols (Base58 Solana pool addresses are case-sensitive)
   if (trimmedRaw.startsWith('DEX:')) {
@@ -306,33 +348,237 @@ export interface PendingWatchlistMutations {
   removals: ReadonlySet<string>;
 }
 
+export interface AppendWatchlistResult {
+  watchlist: string[];
+  addedSymbol: string | null;
+  changed: boolean;
+}
+
+/**
+ * Immutably appends a single normalized symbol to the current watchlist array
+ * (deduplicated by canonical symbol) without mutating the input array or
+ * dropping/replacing any existing watchlist items.
+ */
+export function appendWatchlistSymbol(
+  watchlist: readonly string[],
+  symbol: string
+): AppendWatchlistResult {
+  const safePrev: string[] = [];
+  const existingNormalized = new Set<string>();
+
+  if (Array.isArray(watchlist)) {
+    for (const entry of watchlist) {
+      if (typeof entry !== 'string') continue;
+      const trimmed = entry.trim();
+      if (!trimmed) continue;
+      let key = trimmed.toUpperCase();
+      try {
+        key = normalizeWatchlistSymbol(trimmed) ?? key;
+      } catch {
+        // Keep trimmed uppercase key if normalization fails
+      }
+      if (existingNormalized.has(key)) continue;
+      existingNormalized.add(key);
+      safePrev.push(entry);
+      if (safePrev.length >= MAX_WATCHLIST_ITEMS) break;
+    }
+  }
+
+  let normalized: string | null = null;
+  try {
+    normalized = normalizeWatchlistSymbol(symbol);
+  } catch {
+    normalized = null;
+  }
+  if (!normalized) {
+    return { watchlist: safePrev, addedSymbol: null, changed: false };
+  }
+
+  if (existingNormalized.has(normalized) || safePrev.length >= MAX_WATCHLIST_ITEMS) {
+    return { watchlist: safePrev, addedSymbol: normalized, changed: false };
+  }
+
+  return {
+    watchlist: [...safePrev, normalized],
+    addedSymbol: normalized,
+    changed: true,
+  };
+}
+
+/**
+ * Safely removes only the single requested symbol from a watchlist array (matching
+ * raw, trimmed, uppercase, or normalized equivalents) without affecting any other
+ * entries or throwing on malformed elements.
+ */
+export function removeWatchlistSymbol(
+  watchlist: readonly string[],
+  symbol: string
+): string[] {
+  if (!Array.isArray(watchlist)) return [];
+  const rawStr = typeof symbol === 'string' ? symbol : '';
+  const trimmed = rawStr.trim();
+  if (!trimmed) return [...watchlist];
+
+  const matchSet = new Set<string>([rawStr, trimmed, trimmed.toUpperCase()]);
+  try {
+    const normalized = normalizeWatchlistSymbol(trimmed);
+    if (normalized) matchSet.add(normalized);
+  } catch {
+    // Keep raw/trimmed matching even if normalization throws
+  }
+
+  return watchlist.filter((entry) => {
+    if (typeof entry !== 'string') return false;
+    if (matchSet.has(entry) || matchSet.has(entry.trim()) || matchSet.has(entry.trim().toUpperCase())) {
+      return false;
+    }
+    try {
+      const normalizedEntry = normalizeWatchlistSymbol(entry);
+      if (normalizedEntry && matchSet.has(normalizedEntry)) {
+        return false;
+      }
+    } catch {
+      // Keep entry intact if normalization fails
+    }
+    return true;
+  });
+}
+
+function collectSurvivingLocalWatchlist(
+  currentLocalWatchlist: readonly string[] | undefined,
+  removals: ReadonlySet<string>
+): string[] {
+  if (!Array.isArray(currentLocalWatchlist) || currentLocalWatchlist.length === 0) return [];
+  const surviving: string[] = [];
+  const seen = new Set<string>();
+  for (const rawSym of currentLocalWatchlist) {
+    if (typeof rawSym !== 'string') continue;
+    const trimmed = rawSym.trim();
+    if (!trimmed) continue;
+    let normalized = trimmed;
+    try {
+      normalized = normalizeWatchlistSymbol(trimmed) ?? trimmed;
+    } catch {
+      normalized = trimmed;
+    }
+    if (removals.has(rawSym) || removals.has(trimmed) || removals.has(normalized)) continue;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    surviving.push(normalized);
+    if (surviving.length >= MAX_WATCHLIST_ITEMS) break;
+  }
+  return surviving;
+}
+
 /**
  * Reconciles an incoming Firestore watchlist snapshot against unconfirmed local
- * additions/removals so stale snapshots or failed-write rollbacks never silently
- * delete newly added Watchlist symbols.
+ * additions/removals so stale snapshots, partial refreshes, or failed-write
+ * rollbacks never silently drop valid Watchlist symbols, collapse the list to a
+ * single added item, or wipe a non-empty list to 0.
  */
 export function reconcileRemoteWatchlist(
   remoteWatchlist: readonly string[],
-  pending: PendingWatchlistMutations
+  pending: PendingWatchlistMutations,
+  currentLocalWatchlist?: readonly string[]
 ): string[] {
   const seen = new Set<string>();
-  const result: string[] = [];
+  const remoteCleaned: string[] = [];
 
-  for (const sym of remoteWatchlist) {
-    if (pending.removals.has(sym) || seen.has(sym)) continue;
-    seen.add(sym);
+  if (Array.isArray(remoteWatchlist)) {
+    for (const rawSym of remoteWatchlist) {
+      let sym: string | null = null;
+      try {
+        sym = typeof rawSym === 'string' ? (normalizeWatchlistSymbol(rawSym) ?? rawSym.trim()) : null;
+      } catch {
+        sym = null;
+      }
+      if (!sym || pending.removals.has(sym) || seen.has(sym)) continue;
+      seen.add(sym);
+      remoteCleaned.push(sym);
+      if (remoteCleaned.length >= MAX_WATCHLIST_ITEMS) break;
+    }
+  }
+
+  // Guard against empty remote snapshots wiping or collapsing a non-empty local watchlist
+  // (including when a single pending add is in flight, which would otherwise turn the
+  // watchlist into a 1-item array containing only the newly added symbol).
+  const baseList: string[] =
+    remoteCleaned.length > 0
+      ? remoteCleaned
+      : collectSurvivingLocalWatchlist(currentLocalWatchlist, pending.removals);
+
+  const result: string[] = [];
+  const finalSeen = new Set<string>();
+  for (const sym of baseList) {
+    if (pending.removals.has(sym) || finalSeen.has(sym)) continue;
+    finalSeen.add(sym);
     result.push(sym);
     if (result.length >= MAX_WATCHLIST_ITEMS) return result;
   }
 
   for (const added of pending.adds) {
-    if (pending.removals.has(added) || seen.has(added)) continue;
-    seen.add(added);
+    if (pending.removals.has(added) || finalSeen.has(added)) continue;
+    finalSeen.add(added);
     result.push(added);
     if (result.length >= MAX_WATCHLIST_ITEMS) break;
   }
 
   return result;
+}
+
+export interface BootstrappedCloudMergeResult {
+  workspace: WorkspaceState;
+  shouldSyncCloudWatchlist: boolean;
+}
+
+/**
+ * Safely merges a freshly loaded cloud workspace during auth bootstrap with any
+ * non-empty local watchlist or in-flight local edits so an empty/stale cloud
+ * document never wipes local tickers already loaded in state or localStorage.
+ */
+export function mergeBootstrappedCloudWorkspace(
+  cloudWorkspace: WorkspaceState,
+  currentLocalWorkspace: WorkspaceState,
+  pending: PendingWatchlistMutations = { adds: new Set(), removals: new Set() }
+): BootstrappedCloudMergeResult {
+  const cloudWatchlist = Array.isArray(cloudWorkspace.watchlist)
+    ? sanitizeWatchlist(cloudWorkspace.watchlist)
+    : [];
+  const localSurviving = collectSurvivingLocalWatchlist(
+    currentLocalWorkspace.watchlist,
+    pending.removals
+  );
+
+  const hasPendingMutations = pending.adds.size > 0 || pending.removals.size > 0;
+  const cloudIsEmptyWhileLocalHasItems = cloudWatchlist.length === 0 && localSurviving.length > 0;
+
+  const reconciledWatchlist = reconcileRemoteWatchlist(
+    cloudWatchlist,
+    pending,
+    currentLocalWorkspace.watchlist
+  );
+
+  const shouldSyncCloudWatchlist =
+    cloudIsEmptyWhileLocalHasItems ||
+    hasPendingMutations ||
+    (cloudWatchlist.length === 0 && reconciledWatchlist.length > 0);
+
+  const mergedFlags = sanitizeWatchlistFlags(
+    {
+      ...(cloudIsEmptyWhileLocalHasItems ? (currentLocalWorkspace.watchlistFlags ?? {}) : {}),
+      ...(cloudWorkspace.watchlistFlags ?? {}),
+    },
+    reconciledWatchlist
+  );
+
+  return {
+    workspace: {
+      ...cloudWorkspace,
+      watchlist: reconciledWatchlist,
+      ...(mergedFlags !== undefined ? { watchlistFlags: mergedFlags } : {}),
+    },
+    shouldSyncCloudWatchlist,
+  };
 }
 
 export function migrateLegacyInterval(raw: unknown): TimeframeInterval {
@@ -409,7 +655,7 @@ export function createDefaultWorkspace(): WorkspaceState {
 
 export function symbolToDocKey(symbol: string): string {
   const migrated = migrateLegacySymbol(symbol) ?? symbol;
-  if (isDexSymbol(migrated)) {
+  if (isRatioSymbol(migrated) || isDexSymbol(migrated)) {
     return migrated
       .replace(/[^a-zA-Z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '')
@@ -433,6 +679,9 @@ export function symbolToDocKey(symbol: string): string {
 
 export function isValidSymbol(symbol: unknown): symbol is string {
   if (typeof symbol !== 'string') return false;
+  if (symbol.startsWith('RATIO:')) {
+    return isRatioSymbol(symbol);
+  }
   if (symbol.startsWith('DEX:')) {
     return symbol.length <= 110 && DEX_SYMBOL_REGEX.test(symbol);
   }
@@ -702,6 +951,66 @@ export function sanitizeEmojiExtendData(raw: unknown): EmojiMarkerExtendData | n
   return { symbol, fontSize, color };
 }
 
+export function isValidGiphyMediaUrl(rawUrl: unknown): rawUrl is string {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'giphy.com' || host.endsWith('.giphy.com');
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeGifExtendData(raw: unknown): GifMarkerExtendData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+
+  const giphyId =
+    typeof obj.giphyId === 'string' ? obj.giphyId.trim().slice(0, 64) : '';
+  if (!giphyId || !/^[a-zA-Z0-9_-]+$/.test(giphyId)) return null;
+
+  if (!isValidGiphyMediaUrl(obj.url)) return null;
+  const url = obj.url.trim();
+  const previewUrl = isValidGiphyMediaUrl(obj.previewUrl) ? obj.previewUrl.trim() : url;
+
+  const title =
+    typeof obj.title === 'string' && obj.title.trim().length > 0
+      ? obj.title.trim().slice(0, 120)
+      : 'GIPHY Marker';
+  const mediaType: GiphyMediaType = obj.mediaType === 'gif' ? 'gif' : 'sticker';
+
+  const rawWidth = Number(obj.width);
+  const width = Number.isFinite(rawWidth)
+    ? Math.max(MIN_GIF_WIDTH, Math.min(MAX_GIF_WIDTH, Math.round(rawWidth)))
+    : DEFAULT_GIF_WIDTH;
+
+  const rawAspect = Number(obj.aspectRatio);
+  const aspectRatio =
+    Number.isFinite(rawAspect) && rawAspect >= 0.2 && rawAspect <= 5
+      ? Number(rawAspect.toFixed(4))
+      : 1;
+
+  const rawOpacity = Number(obj.opacity);
+  const opacity = Number.isFinite(rawOpacity)
+    ? Math.max(0.15, Math.min(1, Number(rawOpacity.toFixed(2))))
+    : DEFAULT_GIF_OPACITY;
+
+  return {
+    giphyId,
+    url,
+    previewUrl,
+    title,
+    mediaType,
+    width,
+    aspectRatio,
+    opacity,
+  };
+}
+
 export function sanitizeDrawing(raw: unknown): SerializedDrawing | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -783,6 +1092,19 @@ export function sanitizeDrawing(raw: unknown): SerializedDrawing | null {
       styles: { color, lineStyle, lineWidth },
       lock,
       extendData: emojiData,
+    };
+  }
+
+  if (name === 'gifMarker') {
+    const gifData = sanitizeGifExtendData(obj.extendData);
+    if (!gifData) return null;
+    return {
+      id,
+      name,
+      points: points.slice(0, 1),
+      styles: { color, lineStyle, lineWidth },
+      lock,
+      extendData: gifData,
     };
   }
 
@@ -992,18 +1314,22 @@ export function sanitizeWatchlist(raw: unknown): string[] {
   const seen = new Set<string>();
   const cleaned: string[] = [];
   for (const item of raw) {
-    const rawSym =
-      typeof item === 'string'
-        ? item
-        : item && typeof item === 'object' && 'symbol' in item
-          ? (item as { symbol?: unknown }).symbol
-          : null;
-    const migrated = migrateLegacySymbol(rawSym);
-    if (!migrated) continue;
-    if (seen.has(migrated)) continue;
-    seen.add(migrated);
-    cleaned.push(migrated);
-    if (cleaned.length >= MAX_WATCHLIST_ITEMS) break;
+    try {
+      const rawSym =
+        typeof item === 'string'
+          ? item
+          : item && typeof item === 'object' && 'symbol' in item
+            ? (item as { symbol?: unknown }).symbol
+            : null;
+      const migrated = migrateLegacySymbol(rawSym);
+      if (!migrated) continue;
+      if (seen.has(migrated)) continue;
+      seen.add(migrated);
+      cleaned.push(migrated);
+      if (cleaned.length >= MAX_WATCHLIST_ITEMS) break;
+    } catch {
+      // Isolate individual corrupted entries without dropping sibling tickers
+    }
   }
   return cleaned;
 }
@@ -1011,23 +1337,44 @@ export function sanitizeWatchlist(raw: unknown): string[] {
 export function sanitizeWatchlistFlags(
   raw: unknown,
   allowedSymbols?: readonly string[]
-): Record<string, WatchlistFlagColor> | undefined {
+): Record<string, WatchlistFlagValue> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const allowedSet = allowedSymbols ? new Set(allowedSymbols) : null;
-  const cleaned: Record<string, WatchlistFlagColor> = {};
+  const cleaned: Record<string, WatchlistFlagValue> = {};
   let count = 0;
 
   for (const [rawSym, rawColor] of Object.entries(raw as Record<string, unknown>)) {
     if (count >= MAX_WATCHLIST_ITEMS) break;
-    if (typeof rawColor !== 'string' || !WATCHLIST_FLAG_COLOR_SET.has(rawColor)) continue;
+    let normalizedValue: WatchlistFlagValue;
+    if (rawColor === null) {
+      normalizedValue = null;
+    } else if (isWatchlistFlagColor(rawColor)) {
+      normalizedValue = rawColor;
+    } else {
+      continue;
+    }
     const sym = migrateLegacySymbol(rawSym);
     if (!sym) continue;
     if (allowedSet && !allowedSet.has(sym)) continue;
-    cleaned[sym] = rawColor as WatchlistFlagColor;
+    cleaned[sym] = normalizedValue;
     count++;
   }
 
   return count > 0 ? cleaned : undefined;
+}
+
+export function reconcileRemoteWatchlistFlags(
+  remoteFlags: Record<string, WatchlistFlagValue> | undefined,
+  pendingFlags: ReadonlyMap<string, WatchlistFlagValue>,
+  allowedSymbols: readonly string[]
+): Record<string, WatchlistFlagValue> | undefined {
+  const merged: Record<string, WatchlistFlagValue> = {
+    ...(remoteFlags ?? {}),
+  };
+  for (const [sym, pendingVal] of pendingFlags.entries()) {
+    merged[sym] = pendingVal;
+  }
+  return sanitizeWatchlistFlags(merged, allowedSymbols);
 }
 
 export function sanitizeCollapsedWatchlistSections(
@@ -1037,7 +1384,7 @@ export function sanitizeCollapsedWatchlistSections(
   const obj = raw as Record<string, unknown>;
   const cleaned: WatchlistCollapsedSections = {};
   let hasAny = false;
-  for (const key of ['crypto', 'stocks'] as const) {
+  for (const key of ['crypto', 'stocks', 'ratios'] as const) {
     if (typeof obj[key] === 'boolean' && obj[key]) {
       cleaned[key] = true;
       hasAny = true;
@@ -1064,7 +1411,10 @@ export function sanitizeWorkspace(raw: unknown): WorkspaceState {
     for (const item of obj.watchlist) {
       if (item && typeof item === 'object' && 'symbol' in item && 'flagColor' in item) {
         const entry = item as { symbol?: unknown; flagColor?: unknown };
-        if (typeof entry.symbol === 'string' && typeof entry.flagColor === 'string') {
+        if (
+          typeof entry.symbol === 'string' &&
+          (entry.flagColor === null || typeof entry.flagColor === 'string')
+        ) {
           inlineFlags[entry.symbol] = entry.flagColor;
         }
       }
@@ -1108,7 +1458,7 @@ export function sanitizeWorkspace(raw: unknown): WorkspaceState {
     activeSymbol,
     activeInterval,
     watchlist,
-    ...(watchlistFlags ? { watchlistFlags } : {}),
+    ...(watchlistFlags !== undefined ? { watchlistFlags } : {}),
     ...(collapsedWatchlistSections ? { collapsedWatchlistSections } : {}),
     indicators: sanitizeIndicators(obj.indicators),
     display: sanitizeDisplay(obj.display),
@@ -1236,7 +1586,7 @@ export function mergeWorkspaces(cloud: WorkspaceState, local: WorkspaceState): W
     activeSymbol: cloud.activeSymbol || local.activeSymbol,
     activeInterval: cloud.activeInterval || local.activeInterval,
     watchlist: mergedWatchlist,
-    ...(mergedFlags ? { watchlistFlags: mergedFlags } : {}),
+    ...(mergedFlags !== undefined ? { watchlistFlags: mergedFlags } : {}),
     ...(mergedCollapsed ? { collapsedWatchlistSections: mergedCollapsed } : {}),
     indicators: cloud.updatedAt >= local.updatedAt ? cloud.indicators : local.indicators,
     display: cloud.updatedAt >= local.updatedAt ? cloud.display : local.display,
@@ -1253,7 +1603,12 @@ export function hasLocalCustomizations(local: WorkspaceState): boolean {
   );
   if (totalDrawings > 0) return true;
   if (local.display.priceScale !== 'normal') return true;
-  if (local.watchlistFlags && Object.keys(local.watchlistFlags).length > 0) return true;
+  if (
+    local.watchlistFlags &&
+    Object.values(local.watchlistFlags).some((c) => c !== null && c !== undefined)
+  ) {
+    return true;
+  }
   if (local.watchlist.length !== DEFAULT_WATCHLIST.length) return true;
   return local.watchlist.some((sym, i) => sym !== DEFAULT_WATCHLIST[i]);
 }
@@ -1291,11 +1646,11 @@ export function hasUnmergedLocalDifferences(
     }
   }
 
-  // 3. Check for local watchlist flags not already set in cloud
+  // 3. Check for local watchlist flags not already set (or explicitly cleared to null) in cloud
   if (local.watchlistFlags) {
     const cloudFlags = cloud.watchlistFlags ?? {};
     for (const [sym, color] of Object.entries(local.watchlistFlags)) {
-      if (color && !cloudFlags[sym]) {
+      if (color !== null && color !== undefined && cloudFlags[sym] === undefined) {
         return true;
       }
     }
@@ -1339,28 +1694,190 @@ export function clearLocalMigrationKeys(): void {
   try {
     window.localStorage.removeItem(LOCAL_STORAGE_KEY);
     window.localStorage.removeItem(LEGACY_LOCAL_STORAGE_KEY);
+    window.localStorage.removeItem(LOCAL_WATCHLIST_BACKUP_KEY);
     window.localStorage.removeItem(LOCAL_PORTFOLIO_KEY);
   } catch {
     // Ignore storage errors cleanly
   }
 }
 
-export function loadLocalWorkspace(): WorkspaceState {
+type StorageReader = Pick<Storage, 'getItem'>;
+type StorageReadWriter = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>;
+
+function getDefaultStorage(): Storage | null {
   try {
-    const raw =
-      window.localStorage.getItem(LOCAL_STORAGE_KEY) ??
-      window.localStorage.getItem(LEGACY_LOCAL_STORAGE_KEY);
-    if (!raw) return createDefaultWorkspace();
-    return sanitizeWorkspace(JSON.parse(raw));
+    return typeof window !== 'undefined' && window.localStorage ? window.localStorage : null;
   } catch {
-    return createDefaultWorkspace();
+    return null;
   }
 }
 
-export function saveLocalWorkspace(workspace: WorkspaceState): void {
+function readBackupWatchlist(storage: StorageReader | null): string[] | null {
+  if (!storage) return null;
   try {
-    window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(workspace));
+    const rawBackup = storage.getItem(LOCAL_WATCHLIST_BACKUP_KEY);
+    if (!rawBackup) return null;
+    const parsed = JSON.parse(rawBackup);
+    if (!Array.isArray(parsed)) return null;
+    const cleaned = sanitizeWatchlist(parsed);
+    return cleaned.length > 0 ? cleaned : null;
+  } catch {
+    return null;
+  }
+}
+
+function readExistingSavedWatchlist(storage: StorageReader | null): string[] | null {
+  if (!storage) return null;
+  try {
+    const raw =
+      storage.getItem(LOCAL_STORAGE_KEY) ?? storage.getItem(LEGACY_LOCAL_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { watchlist?: unknown } | null;
+      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.watchlist)) {
+        const cleaned = sanitizeWatchlist(parsed.watchlist);
+        if (cleaned.length > 0) return cleaned;
+      }
+    }
+  } catch {
+    // Fall through to dedicated watchlist backup
+  }
+  return readBackupWatchlist(storage);
+}
+
+export function loadLocalWorkspace(storageArg?: StorageReader): WorkspaceState {
+  const storage = storageArg ?? getDefaultStorage();
+  if (!storage) return createDefaultWorkspace();
+
+  try {
+    const raw =
+      storage.getItem(LOCAL_STORAGE_KEY) ?? storage.getItem(LEGACY_LOCAL_STORAGE_KEY);
+    if (!raw) {
+      const backup = readBackupWatchlist(storage);
+      const defaults = createDefaultWorkspace();
+      return backup ? { ...defaults, watchlist: backup } : defaults;
+    }
+
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const backup = readBackupWatchlist(storage);
+      const defaults = createDefaultWorkspace();
+      return backup ? { ...defaults, watchlist: backup } : defaults;
+    }
+
+    const sanitized = sanitizeWorkspace(parsed);
+    const rawWatchlist = (parsed as { watchlist?: unknown }).watchlist;
+
+    // If the stored watchlist array was non-empty but every item failed sanitization (corrupted entries),
+    // or if watchlist was missing/invalid, recover from last-known-good backup before falling back to defaults.
+    if (
+      !Array.isArray(rawWatchlist) ||
+      (rawWatchlist.length > 0 && sanitized.watchlist.length === 0)
+    ) {
+      const backup = readBackupWatchlist(storage);
+      return {
+        ...sanitized,
+        watchlist: backup ?? [...DEFAULT_WATCHLIST],
+      };
+    }
+
+    return sanitized;
+  } catch {
+    const backup = readBackupWatchlist(storage);
+    const defaults = createDefaultWorkspace();
+    return backup ? { ...defaults, watchlist: backup } : defaults;
+  }
+}
+
+export interface SaveLocalWorkspaceOptions {
+  allowEmptyWatchlist?: boolean;
+  storage?: StorageReadWriter;
+}
+
+export function saveLocalWorkspace(
+  workspace: WorkspaceState,
+  options?: SaveLocalWorkspaceOptions
+): void {
+  const storage = options?.storage ?? getDefaultStorage();
+  if (!storage || !workspace || typeof workspace !== 'object') return;
+
+  try {
+    const hasWatchlistArray = Array.isArray(workspace.watchlist);
+    const cleanedWatchlist = hasWatchlistArray ? sanitizeWatchlist(workspace.watchlist) : [];
+
+    // Protect saved watchlist tickers from accidental empty overwrites during partial refreshes or errors.
+    // Only allow persisting an empty watchlist when explicitly triggered by removing the final ticker.
+    let watchlistToPersist = cleanedWatchlist;
+    if (!hasWatchlistArray || (cleanedWatchlist.length === 0 && !options?.allowEmptyWatchlist)) {
+      const existing = readExistingSavedWatchlist(storage);
+      if (existing && existing.length > 0) {
+        watchlistToPersist = existing;
+      }
+    }
+
+    const safeWorkspace: WorkspaceState = {
+      ...workspace,
+      watchlist: watchlistToPersist,
+    };
+
+    storage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(safeWorkspace));
+    if (watchlistToPersist.length > 0) {
+      storage.setItem(LOCAL_WATCHLIST_BACKUP_KEY, JSON.stringify(watchlistToPersist));
+    } else if (options?.allowEmptyWatchlist) {
+      if (typeof storage.removeItem === 'function') {
+        storage.removeItem(LOCAL_WATCHLIST_BACKUP_KEY);
+      } else {
+        storage.setItem(LOCAL_WATCHLIST_BACKUP_KEY, '[]');
+      }
+    }
   } catch {
     // Ignore storage quota errors cleanly
   }
 }
+
+export function sanitizeCompareOverlays(raw: unknown): CompareOverlayItem[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const cleaned: CompareOverlayItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const normalized = normalizeWatchlistSymbol(obj.symbol);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    const color =
+      typeof obj.color === 'string' && HEX_COLOR_REGEX.test(obj.color)
+        ? obj.color.toLowerCase()
+        : COMPARE_OVERLAY_COLORS[cleaned.length % COMPARE_OVERLAY_COLORS.length];
+    const visible = typeof obj.visible === 'boolean' ? obj.visible : true;
+    cleaned.push({ symbol: normalized, color, visible });
+    if (cleaned.length >= MAX_COMPARE_OVERLAYS) break;
+  }
+  return cleaned;
+}
+
+export function loadCompareOverlays(storageArg?: StorageReader): CompareOverlayItem[] {
+  const storage = storageArg ?? getDefaultStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(LOCAL_COMPARE_OVERLAYS_KEY);
+    if (!raw) return [];
+    return sanitizeCompareOverlays(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+export function saveCompareOverlays(
+  overlays: readonly CompareOverlayItem[],
+  storageArg?: StorageReadWriter
+): void {
+  const storage = storageArg ?? getDefaultStorage();
+  if (!storage) return;
+  try {
+    const cleaned = sanitizeCompareOverlays(overlays);
+    storage.setItem(LOCAL_COMPARE_OVERLAYS_KEY, JSON.stringify(cleaned));
+  } catch {
+    // Ignore storage errors
+  }
+}
+

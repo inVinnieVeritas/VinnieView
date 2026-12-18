@@ -1,4 +1,4 @@
-import { registerOverlay, type KLineData } from 'klinecharts';
+import { registerFigure, registerOverlay, type KLineData } from 'klinecharts';
 import type {
   AlertType,
   EmaAlertTriggerOn,
@@ -7,6 +7,11 @@ import type {
   TimeframeInterval,
 } from '../types/trading';
 import { isLightHexColor, resolveHorizontalLineLabel } from './chartChrome';
+import {
+  getChartMarkerCanvasImage,
+  getChartMarkerIconDefinition,
+  preloadChartMarkerImages,
+} from './chartMarkerIcons';
 import { formatTimeframeBadge } from './cronAlerts';
 import { formatPrice } from './market';
 import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
@@ -321,20 +326,86 @@ function resolveOverlayLineStyle(
   return { lineColor, lineSize, lineStyle, dashedValue };
 }
 
+interface VectorMarkerAttrs {
+  x: number;
+  y: number;
+  symbol: string;
+  size: number;
+  onImageReady?: () => void;
+}
+
+interface VectorMarkerStyles {
+  color?: string;
+}
+
 let overlaysRegistered = false;
 
 export function registerCustomOverlays(): void {
   if (overlaysRegistered) return;
   overlaysRegistered = true;
 
-  // 1. Custom 1-point Emoji & Icon Marker overlay
+  preloadChartMarkerImages();
+
+  // Custom high-DPI vector SVG marker figure for crisp cross-platform chart annotations
+  registerFigure<VectorMarkerAttrs | VectorMarkerAttrs[], VectorMarkerStyles>({
+    name: 'vectorMarker',
+    checkEventOn: (coordinate, rawAttrs) => {
+      const items = Array.isArray(rawAttrs) ? rawAttrs : [rawAttrs];
+      for (const item of items) {
+        if (!item) continue;
+        const drawSize = Math.max(14, item.size || DEFAULT_EMOJI_FONT_SIZE);
+        const half = Math.max(12, drawSize / 2 + 5);
+        if (
+          coordinate.x >= item.x - half &&
+          coordinate.x <= item.x + half &&
+          coordinate.y >= item.y - half &&
+          coordinate.y <= item.y + half
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    draw: (ctx, rawAttrs, styles) => {
+      const items = Array.isArray(rawAttrs) ? rawAttrs : [rawAttrs];
+      for (const item of items) {
+        if (!item) continue;
+        const drawSize = Math.max(14, item.size || DEFAULT_EMOJI_FONT_SIZE);
+        const half = drawSize / 2;
+        const img = getChartMarkerCanvasImage(item.symbol, item.onImageReady);
+
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+        ctx.shadowBlur = Math.max(3, Math.round(drawSize * 0.18));
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = Math.max(1, Math.round(drawSize * 0.05));
+
+        if (img) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(img, item.x - half, item.y - half, drawSize, drawSize);
+        } else if (!getChartMarkerIconDefinition(item.symbol)) {
+          // Graceful fallback for any legacy/custom Unicode marker outside the vector set
+          ctx.font = `${drawSize}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = styles?.color ?? DEFAULT_EMOJI_COLOR;
+          ctx.fillText(item.symbol, item.x, item.y);
+        }
+
+        ctx.restore();
+      }
+    },
+  });
+
+  // 1. Custom 1-point Vector Icon / Emoji Marker overlay (preserves saved emojiMarker IDs)
   registerOverlay<EmojiMarkerExtendData>({
     name: 'emojiMarker',
     totalStep: 2,
     needDefaultPointFigure: true,
     needDefaultXAxisFigure: false,
     needDefaultYAxisFigure: false,
-    createPointFigures: ({ coordinates, overlay }) => {
+    createPointFigures: ({ chart, coordinates, overlay }) => {
       if (coordinates.length === 0) return [];
       const data = sanitizeEmojiExtendData(overlay.extendData) ?? {
         symbol: '🚀',
@@ -342,27 +413,25 @@ export function registerCustomOverlays(): void {
         color: DEFAULT_EMOJI_COLOR,
       };
       const coord = coordinates[0];
+      const overlayId = overlay.id;
       return [
         {
-          type: 'text',
+          type: 'vectorMarker',
           attrs: {
             x: coord.x,
             y: coord.y,
-            text: data.symbol,
-            align: 'center',
-            baseline: 'middle',
+            symbol: data.symbol,
+            size: data.fontSize,
+            onImageReady: () => {
+              try {
+                chart.overrideOverlay({ id: overlayId });
+              } catch {
+                // Ignore if chart instance has already been disposed
+              }
+            },
           },
           styles: {
             color: data.color,
-            size: data.fontSize,
-            family: '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif',
-            backgroundColor: 'transparent',
-            borderColor: 'transparent',
-            borderSize: 0,
-            paddingLeft: 4,
-            paddingRight: 4,
-            paddingTop: 4,
-            paddingBottom: 4,
           },
         },
       ];

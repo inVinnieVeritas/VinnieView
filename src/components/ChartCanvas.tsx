@@ -16,9 +16,12 @@ import { binanceWs } from '../services/binanceWs';
 import { okxWs } from '../services/okxWs';
 import type {
   ChartDisplaySettings,
+  CompareOverlayItem,
   DrawingToolId,
   EmaAlertSnapshot,
   EmojiMarkerExtendData,
+  GifMarkerExtendData,
+  GiphySearchItem,
   IndicatorKey,
   IndicatorLegendTypography,
   IndicatorLineStyle,
@@ -48,6 +51,10 @@ import {
 } from '../utils/emaHitTest';
 import { registerCustomIndicators } from '../utils/customIndicators';
 import { registerCustomOverlays, type PriceAlertOverlayData } from '../utils/customOverlays';
+import { getChartMarkerLabel } from '../utils/chartMarkerIcons';
+import { isRatioSymbol } from '../utils/ratio';
+import { ChartMarkerIcon } from './ChartMarkerIcon';
+import { CompareOverlayLayer } from './CompareOverlayLayer';
 import {
   arePointsEqual,
   cloneDrawing,
@@ -99,9 +106,13 @@ import {
   DEFAULT_EMA_COLORS,
   DEFAULT_EMOJI_COLOR,
   DEFAULT_EMOJI_FONT_SIZE,
+  DEFAULT_GIF_OPACITY,
+  DEFAULT_GIF_WIDTH,
   DEFAULT_SMA_COLORS,
   getIndicatorFontFamilyCss,
   hexToRgba,
+  MAX_GIF_WIDTH,
+  MIN_GIF_WIDTH,
   resolveBollStyle,
   resolveIndicatorLegendTypography,
   resolveMacdStyle,
@@ -111,11 +122,17 @@ import {
   resolveVwapStyle,
   sanitizeDrawing,
   sanitizeEmojiExtendData,
+  sanitizeGifExtendData,
 } from '../utils/storage';
 import { ChartAlertPopover, type ChartAlertEditPatch } from './ChartAlertPopover';
 import { ChartIndicatorLegend } from './ChartIndicatorLegend';
 import { EmaLinePopover } from './EmaLinePopover';
 import { FloatingDrawingToolbar } from './FloatingDrawingToolbar';
+import {
+  convertCanvasPixelToPoint,
+  getCandlePaneRect,
+  GifOverlayLayer,
+} from './GifOverlayLayer';
 import type { ActiveBarsSummary } from './SymbolDetailsCard';
 import { TextNotePopover } from './TextNotePopover';
 
@@ -176,6 +193,7 @@ interface ChartCanvasProps {
   stayInDrawingMode: boolean;
   drawingsHidden: boolean;
   selectedEmoji: string;
+  selectedGif?: GiphySearchItem | null;
   savedDrawings: SerializedDrawing[];
   drawingsRevision: number;
   disableShortcuts?: boolean;
@@ -200,6 +218,11 @@ interface ChartCanvasProps {
   onToggleAlert?: (alertId: string) => void;
   onRearmAlert?: (alertId: string) => void;
   onDeleteAlert?: (alertId: string) => void;
+  compareOverlays?: CompareOverlayItem[];
+  onToggleCompareVisibility?: (symbol: string) => void;
+  onRemoveCompareOverlay?: (symbol: string) => void;
+  onClearCompareOverlays?: () => void;
+  onOpenRatioFromCompare?: (ratioSymbol: string) => void;
 }
 
 interface PendingCtrlDragClone {
@@ -661,6 +684,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       stayInDrawingMode,
       drawingsHidden,
       selectedEmoji,
+      selectedGif = null,
       savedDrawings,
       drawingsRevision,
       disableShortcuts = false,
@@ -685,6 +709,11 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       onToggleAlert,
       onRearmAlert,
       onDeleteAlert,
+      compareOverlays = [],
+      onToggleCompareVisibility,
+      onRemoveCompareOverlay,
+      onClearCompareOverlays,
+      onOpenRatioFromCompare,
     },
     ref
   ) {
@@ -705,6 +734,24 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const [activeRangeId, setActiveRangeId] = useState<QuickRangeId | null>(null);
     const [clockText, setClockText] = useState(() => formatLiveClock(new Date()));
     const [priceAxisHover, setPriceAxisHover] = useState<PriceAxisHoverState | null>(null);
+    const [gifDrawings, setGifDrawings] = useState<SerializedDrawing[]>([]);
+    const [gifProjectionTick, setGifProjectionTick] = useState(0);
+
+    const gifDrawingsRef = useRef<SerializedDrawing[]>([]);
+    const gifProjectionRafRef = useRef<number | null>(null);
+    const selectedGifRef = useRef<GiphySearchItem | null>(selectedGif);
+    selectedGifRef.current = selectedGif;
+
+    const scheduleGifProjection = useCallback(() => {
+      if (gifDrawingsRef.current.length === 0) return;
+      if (gifProjectionRafRef.current !== null) return;
+      gifProjectionRafRef.current = window.requestAnimationFrame(() => {
+        gifProjectionRafRef.current = null;
+        setGifProjectionTick((t) => (t + 1) % 1_000_000);
+      });
+    }, []);
+    const scheduleGifProjectionRef = useRef(scheduleGifProjection);
+    scheduleGifProjectionRef.current = scheduleGifProjection;
 
     const onUpdateAlertRef = useRef(onUpdateAlert);
     onUpdateAlertRef.current = onUpdateAlert;
@@ -849,6 +896,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         if (pendingNewNoteId && ov.id === pendingNewNoteId) continue;
         const item = serializeOverlay(ov);
         if (item) serialized.push(item);
+      }
+      for (const gif of gifDrawingsRef.current) {
+        serialized.push(cloneDrawing(gif));
       }
       return serialized;
     }, []);
@@ -1125,8 +1175,17 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           ctrlDragCloneRef.current = null;
 
           const callbacks = buildOverlayCallbacks();
+          const nextGifs: SerializedDrawing[] = [];
           let nextSelected: SerializedDrawing | null = null;
           for (const item of list) {
+            if (item.name === 'gifMarker') {
+              const clonedGif = cloneDrawing(item);
+              nextGifs.push(clonedGif);
+              if (preserveSelectedId && item.id === preserveSelectedId) {
+                nextSelected = cloneDrawing(item);
+              }
+              continue;
+            }
             const overlayConfig: OverlayCreate = {
               id: item.id,
               name: item.name,
@@ -1147,7 +1206,12 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               nextSelected = cloneDrawing(item);
             }
           }
+          gifDrawingsRef.current = nextGifs;
+          setGifDrawings(nextGifs);
           setSelectedDrawing(nextSelected);
+          if (nextGifs.length > 0) {
+            scheduleGifProjectionRef.current();
+          }
         } finally {
           isRestoringRef.current = false;
         }
@@ -1225,6 +1289,16 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         const cloned = cloneDrawingWithOffset(source, priceOffset, { unlock: true });
         if (!cloned) return null;
 
+        if (cloned.name === 'gifMarker') {
+          const nextGifs = [...gifDrawingsRef.current, cloned];
+          gifDrawingsRef.current = nextGifs;
+          setGifDrawings(nextGifs);
+          setSelectedDrawing(cloned);
+          commitCurrentOverlays();
+          scheduleGifProjectionRef.current();
+          return cloned;
+        }
+
         const callbacks = buildOverlayCallbacks();
         chart.createOverlay({
           id: cloned.id,
@@ -1259,6 +1333,16 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       const chart = chartRef.current;
       const id = selectedIdRef.current;
       if (!chart || !id) return;
+
+      if (selectedDrawingRef.current?.name === 'gifMarker') {
+        const nextGifs = gifDrawingsRef.current.filter((item) => item.id !== id);
+        gifDrawingsRef.current = nextGifs;
+        setGifDrawings(nextGifs);
+        setSelectedDrawing(null);
+        commitCurrentOverlays();
+        return;
+      }
+
       isRestoringRef.current = true;
       try {
         chart.removeOverlay({ id });
@@ -1275,6 +1359,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       isRestoringRef.current = true;
       try {
         chart.removeOverlay({ groupId: USER_DRAWINGS_GROUP });
+        gifDrawingsRef.current = [];
+        setGifDrawings([]);
         pendingOverlayIdRef.current = null;
         ctrlDragCloneRef.current = null;
         setSelectedDrawing(null);
@@ -1294,11 +1380,76 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         groupId: USER_DRAWINGS_GROUP,
         lock: shouldLock,
       });
+      if (gifDrawingsRef.current.length > 0) {
+        const nextGifs = gifDrawingsRef.current.map((item) => ({
+          ...item,
+          lock: shouldLock,
+        }));
+        gifDrawingsRef.current = nextGifs;
+        setGifDrawings(nextGifs);
+      }
       if (selectedDrawingRef.current) {
         setSelectedDrawing({ ...selectedDrawingRef.current, lock: shouldLock });
       }
       commitCurrentOverlays();
     }, [readCurrentSerializedOverlays, commitCurrentOverlays]);
+
+    const handleSelectGifMarker = useCallback((drawing: SerializedDrawing) => {
+      lastOverlayInteractionAtRef.current = Date.now();
+      setSelectedAlertId(null);
+      setSelectedEmaLine(null);
+      setSelectedDrawing(drawing);
+    }, []);
+
+    const handleMoveGifCommit = useCallback(
+      (id: string, nextPoint: SerializedPoint) => {
+        let updatedItem: SerializedDrawing | null = null;
+        const nextGifs = gifDrawingsRef.current.map((item) => {
+          if (item.id !== id) return item;
+          updatedItem = {
+            ...item,
+            points: [nextPoint],
+          };
+          return updatedItem;
+        });
+        if (!updatedItem) return;
+        gifDrawingsRef.current = nextGifs;
+        setGifDrawings(nextGifs);
+        if (selectedIdRef.current === id) {
+          setSelectedDrawing(updatedItem);
+        }
+        commitCurrentOverlays();
+      },
+      [commitCurrentOverlays]
+    );
+
+    const handleResizeGifCommit = useCallback(
+      (id: string, nextWidth: number) => {
+        const clampedWidth = Math.max(MIN_GIF_WIDTH, Math.min(MAX_GIF_WIDTH, Math.round(nextWidth)));
+        let updatedItem: SerializedDrawing | null = null;
+        const nextGifs = gifDrawingsRef.current.map((item) => {
+          if (item.id !== id) return item;
+          const gifData = sanitizeGifExtendData(item.extendData);
+          if (!gifData) return item;
+          updatedItem = {
+            ...item,
+            extendData: {
+              ...gifData,
+              width: clampedWidth,
+            },
+          };
+          return updatedItem;
+        });
+        if (!updatedItem) return;
+        gifDrawingsRef.current = nextGifs;
+        setGifDrawings(nextGifs);
+        if (selectedIdRef.current === id) {
+          setSelectedDrawing(updatedItem);
+        }
+        commitCurrentOverlays();
+      },
+      [commitCurrentOverlays]
+    );
 
     const applyCandleYAxis = useCallback((chart: Chart, scaleOverride?: string) => {
       const effectiveName =
@@ -1545,6 +1696,80 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           return;
         }
 
+        // Click-to-place GIPHY GIF or transparent sticker at the exact clicked (timestamp, price)
+        if (
+          activeToolRef.current === 'gifMarker' &&
+          selectedGifRef.current &&
+          !textNoteEditorRef.current &&
+          !loadingBars
+        ) {
+          const chart = chartRef.current;
+          const el = containerRef.current;
+          if (!chart || !el) return;
+          const rect = el.getBoundingClientRect();
+          const localX = e.clientX - rect.left;
+          const localY = e.clientY - rect.top;
+          const paneRect = getCandlePaneRect(chart, el);
+          if (
+            !paneRect ||
+            localX < paneRect.left ||
+            localX >= paneRect.left + paneRect.width ||
+            localY < paneRect.top ||
+            localY > paneRect.top + paneRect.height
+          ) {
+            return;
+          }
+
+          const point = convertCanvasPixelToPoint(chart, localX, localY);
+          if (!point) return;
+
+          const picked = selectedGifRef.current;
+          const extendData = sanitizeGifExtendData({
+            giphyId: picked.id,
+            url: picked.url,
+            previewUrl: picked.previewUrl,
+            title: picked.title,
+            mediaType: picked.mediaType,
+            width: DEFAULT_GIF_WIDTH,
+            aspectRatio: picked.aspectRatio,
+            opacity: DEFAULT_GIF_OPACITY,
+          });
+          if (!extendData) return;
+
+          const newDrawing: SerializedDrawing = {
+            id: generateDrawingId(),
+            name: 'gifMarker',
+            points: [point],
+            styles: {
+              color: DEFAULT_DRAWING_COLOR,
+              lineStyle: 'solid',
+              lineWidth: 2,
+            },
+            lock: false,
+            extendData,
+          };
+
+          const nextGifs = [...gifDrawingsRef.current, newDrawing];
+          gifDrawingsRef.current = nextGifs;
+          setGifDrawings(nextGifs);
+          setSelectedAlertId(null);
+          setSelectedEmaLine(null);
+          commitCurrentOverlays();
+          scheduleGifProjectionRef.current();
+
+          if (stayInDrawingModeRef.current) {
+            setSelectedDrawing(null);
+          } else {
+            onActiveToolChangeRef.current('cursor');
+            setSelectedDrawing(newDrawing);
+          }
+          return;
+        }
+
+        if (selectedDrawingRef.current?.name === 'gifMarker') {
+          setSelectedDrawing(null);
+        }
+
         if (activeToolRef.current !== 'cursor' || textNoteEditorRef.current || loadingBars) {
           setSelectedEmaLine(null);
           return;
@@ -1723,7 +1948,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           setSelectedEmaLine(null);
         }
       },
-      [indicators.ema, loadingBars]
+      [indicators.ema, loadingBars, commitCurrentOverlays]
     );
 
     const handleUpdateSelectedEmaLine = useCallback(
@@ -1806,6 +2031,15 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       chart.setOffsetRightDistance(computeDefaultRightOffsetPx(10));
       applyCandleYAxis(chart, display.priceScale);
 
+      const onChartViewportAction = () => {
+        scheduleGifProjectionRef.current();
+      };
+      chart.subscribeAction('onZoom', onChartViewportAction);
+      chart.subscribeAction('onScroll', onChartViewportAction);
+      chart.subscribeAction('onVisibleRangeChange', onChartViewportAction);
+      chart.subscribeAction('onPaneDrag', onChartViewportAction);
+      chart.subscribeAction('onCrosshairChange', onChartViewportAction);
+
       const stopDexPoll = () => {
         if (dexPollTimerRef.current !== null) {
           window.clearInterval(dexPollTimerRef.current);
@@ -1824,15 +2058,20 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       chart.setDataLoader({
         getBars: async ({ type, timestamp, symbol: sym, period, callback }) => {
           const reqInterval = periodToInterval(period);
-          const isStock = isStockSymbol(sym.ticker);
-          const isDex = isDexSymbol(sym.ticker);
-          const isKraken = isKrakenSymbol(sym.ticker);
+          const isRatio = isRatioSymbol(sym.ticker);
+          const isStock = !isRatio && isStockSymbol(sym.ticker);
+          const isDex = !isRatio && isDexSymbol(sym.ticker);
+          const isKraken = !isRatio && isKrakenSymbol(sym.ticker);
           const parsedKraken = isKraken ? parseKrakenSymbol(sym.ticker) : null;
-          const isKucoin = isKucoinSymbol(sym.ticker);
+          const isKucoin = !isRatio && isKucoinSymbol(sym.ticker);
           const parsedKucoin = isKucoin ? parseKucoinSymbol(sym.ticker) : null;
-          const isOkx = isOkxSymbol(sym.ticker);
+          const isOkx = !isRatio && isOkxSymbol(sym.ticker);
           const parsedOkx = isOkx ? parseOkxSymbol(sym.ticker) : null;
-          const endpointBase = isStock ? '/api/stocks/klines' : '/api/klines';
+          const endpointBase = isRatio
+            ? '/api/ratio/klines'
+            : isStock
+              ? '/api/stocks/klines'
+              : '/api/klines';
 
           if (type === 'init') {
             setLoadingBars(true);
@@ -1840,13 +2079,15 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
             try {
               const requestUrl =
-                isKraken && parsedKraken
-                  ? `/api/kraken/klines?pair=${encodeURIComponent(parsedKraken.pairId)}&interval=${encodeURIComponent(reqInterval)}`
-                  : isKucoin && parsedKucoin
-                    ? `/api/kucoin/klines?instId=${encodeURIComponent(parsedKucoin.instId)}&interval=${encodeURIComponent(reqInterval)}`
-                    : isOkx && parsedOkx
-                      ? `/api/okx/klines?instId=${encodeURIComponent(parsedOkx.instId)}&bar=${encodeURIComponent(intervalToOkxBar(reqInterval))}`
-                      : `${endpointBase}?symbol=${encodeURIComponent(sym.ticker)}&interval=${encodeURIComponent(reqInterval)}`;
+                isRatio
+                  ? `/api/ratio/klines?symbol=${encodeURIComponent(sym.ticker)}&interval=${encodeURIComponent(reqInterval)}`
+                  : isKraken && parsedKraken
+                    ? `/api/kraken/klines?pair=${encodeURIComponent(parsedKraken.pairId)}&interval=${encodeURIComponent(reqInterval)}`
+                    : isKucoin && parsedKucoin
+                      ? `/api/kucoin/klines?instId=${encodeURIComponent(parsedKucoin.instId)}&interval=${encodeURIComponent(reqInterval)}`
+                      : isOkx && parsedOkx
+                        ? `/api/okx/klines?instId=${encodeURIComponent(parsedOkx.instId)}&bar=${encodeURIComponent(intervalToOkxBar(reqInterval))}`
+                        : `${endpointBase}?symbol=${encodeURIComponent(sym.ticker)}&interval=${encodeURIComponent(reqInterval)}`;
 
               const response = await fetch(requestUrl);
               const data = (await response.json()) as {
@@ -1877,7 +2118,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
               const canPaginateLeft = isKraken
                 ? false
-                : isStock || isOkx || isKucoin
+                : isRatio || isStock || isOkx || isKucoin
                   ? Boolean(data.hasMore)
                   : bars.length >= (isDex ? 50 : BINANCE_PAGE_LIMIT);
 
@@ -1898,6 +2139,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                   applyAutoFit(bars.length, 0);
                 }
                 renderOverlaysFromSnapshot(savedDrawingsRef.current);
+                scheduleGifProjectionRef.current();
               });
             } catch (err) {
               const msg = err instanceof Error ? err.message : 'Unable to load candles.';
@@ -1948,13 +2190,14 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                 setBarCount((prev) => prev + olderBars.length);
               }
               const hasMoreOlder =
-                isStock || isOkx || isKucoin
+                isRatio || isStock || isOkx || isKucoin
                   ? Boolean(data.hasMore && olderBars.length > 0)
                   : rawCount >= (isDex ? 50 : BINANCE_PAGE_LIMIT) && olderBars.length > 0;
               callback(olderBars, {
                 forward: hasMoreOlder,
                 backward: false,
               });
+              scheduleGifProjectionRef.current();
             } catch (err) {
               console.error('Failed to load older klines:', err);
               callback([], { forward: false, backward: false });
@@ -1970,6 +2213,42 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           stopDexPoll();
           stopStockPoll();
           const reqInterval = periodToInterval(period);
+
+          if (isRatioSymbol(sym.ticker)) {
+            const pollLiveRatioBar = async () => {
+              try {
+                const res = await fetch(
+                  `/api/ratio/quotes?symbols=${encodeURIComponent(sym.ticker)}`
+                );
+                if (!res.ok) return;
+                const payload = (await res.json()) as {
+                  quotes?: Record<string, { price?: number }>;
+                };
+                const livePrice = payload.quotes?.[sym.ticker]?.price;
+                if (typeof livePrice !== 'number' || !Number.isFinite(livePrice) || livePrice <= 0) {
+                  return;
+                }
+                const list = chart.getDataList();
+                if (list.length === 0) return;
+                const last = list[list.length - 1];
+                const updated: OhlcBar = {
+                  timestamp: last.timestamp,
+                  open: last.open,
+                  high: Math.max(last.high, livePrice),
+                  low: Math.min(last.low, livePrice),
+                  close: livePrice,
+                  volume: last.volume ?? 0,
+                };
+                callback(updated);
+                onLatestBarRef.current?.(updated);
+                scheduleGifProjectionRef.current();
+              } catch {
+                // Ignore transient ratio quote polling errors
+              }
+            };
+            stockPollTimerRef.current = window.setInterval(pollLiveRatioBar, 15000);
+            return;
+          }
 
           if (isStockSymbol(sym.ticker)) {
             const pollLiveStockBar = async () => {
@@ -2094,6 +2373,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           stopDexPoll();
           stopStockPoll();
           if (
+            isRatioSymbol(sym.ticker) ||
             isDexSymbol(sym.ticker) ||
             isStockSymbol(sym.ticker) ||
             isKrakenSymbol(sym.ticker) ||
@@ -2163,11 +2443,13 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           if (gen !== resizeGeneration) return;
           pendingResizeSnapshot = null;
           isResizingRef.current = false;
+          scheduleGifProjectionRef.current();
         };
 
         if (!plan) {
           chart.resize();
           applyCandleYAxis(chart);
+          scheduleGifProjectionRef.current();
           Promise.resolve().then(finishResizeCycle);
           return;
         }
@@ -2214,6 +2496,15 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       return () => {
         resizeGeneration++;
         isResizingRef.current = false;
+        if (gifProjectionRafRef.current !== null) {
+          window.cancelAnimationFrame(gifProjectionRafRef.current);
+          gifProjectionRafRef.current = null;
+        }
+        chart.unsubscribeAction('onZoom', onChartViewportAction);
+        chart.unsubscribeAction('onScroll', onChartViewportAction);
+        chart.unsubscribeAction('onVisibleRangeChange', onChartViewportAction);
+        chart.unsubscribeAction('onPaneDrag', onChartViewportAction);
+        chart.unsubscribeAction('onCrosshairChange', onChartViewportAction);
         observer.disconnect();
         stopDexPoll();
         stopStockPoll();
@@ -2606,6 +2897,11 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       setSelectedDrawing(null);
       setSelectedEmaLine(null);
 
+      // GIF / Sticker markers are HTML overlays placed on chart click (not klinecharts canvas overlays)
+      if (activeTool === 'gifMarker') {
+        return;
+      }
+
       // Temporary TradingView-style Measuring Tape / Ruler (never persisted to Firestore or Undo/Redo)
       if (activeTool === 'measureTool') {
         const overlayId = chart.createOverlay({
@@ -2701,8 +2997,43 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       });
       if (drawingsHidden) {
         setSelectedDrawing(null);
+      } else if (gifDrawingsRef.current.length > 0) {
+        scheduleGifProjectionRef.current();
       }
     }, [drawingsHidden]);
+
+    // Keep placed GIF/sticker HTML overlays synchronized across scale/pane/data changes & Y-axis drags
+    const hasGifDrawings = gifDrawings.length > 0;
+    useEffect(() => {
+      if (!hasGifDrawings) return;
+      scheduleGifProjectionRef.current();
+    }, [
+      hasGifDrawings,
+      barCount,
+      symbol,
+      interval,
+      display.priceScale,
+      percentageScale,
+      indicators,
+      hiddenIndicators,
+    ]);
+
+    useEffect(() => {
+      if (!hasGifDrawings) return;
+      const el = containerRef.current;
+      if (!el) return;
+      const syncOnInteract = () => {
+        scheduleGifProjectionRef.current();
+      };
+      el.addEventListener('pointermove', syncOnInteract, { passive: true });
+      el.addEventListener('pointerup', syncOnInteract, { passive: true });
+      el.addEventListener('wheel', syncOnInteract, { passive: true });
+      return () => {
+        el.removeEventListener('pointermove', syncOnInteract);
+        el.removeEventListener('pointerup', syncOnInteract);
+        el.removeEventListener('wheel', syncOnInteract);
+      };
+    }, [hasGifDrawings]);
 
     // Keyboard shortcuts: Undo/Redo, Copy/Paste, Escape, Delete/Backspace
     // Always ignored when focus is inside an input/textarea or when any modal is open
@@ -2801,7 +3132,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       resetChartView,
     ]);
 
-    // Handle updates from FloatingDrawingToolbar (color, line style, thickness, lock, note text, emoji size)
+    // Handle updates from FloatingDrawingToolbar (color, line style, thickness, lock, note text, emoji size, GIF opacity)
     const handleUpdateSelected = useCallback(
       (
         patch: Partial<{
@@ -2809,7 +3140,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           lineStyle: LineStyleType;
           lineWidth: number;
           lock: boolean;
-          extendData: string | EmojiMarkerExtendData;
+          extendData: string | EmojiMarkerExtendData | GifMarkerExtendData;
         }>
       ) => {
         const chart = chartRef.current;
@@ -2823,6 +3154,24 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         const nextLock = patch.lock !== undefined ? patch.lock : selectedDrawing.lock;
         const nextExtendData =
           patch.extendData !== undefined ? patch.extendData : selectedDrawing.extendData;
+
+        if (selectedDrawing.name === 'gifMarker') {
+          const sanitizedGif = sanitizeGifExtendData(nextExtendData);
+          if (!sanitizedGif) return;
+          const updated: SerializedDrawing = {
+            ...selectedDrawing,
+            lock: nextLock,
+            extendData: sanitizedGif,
+          };
+          const nextGifs = gifDrawingsRef.current.map((item) =>
+            item.id === selectedDrawing.id ? updated : item
+          );
+          gifDrawingsRef.current = nextGifs;
+          setGifDrawings(nextGifs);
+          setSelectedDrawing(updated);
+          commitCurrentOverlays();
+          return;
+        }
 
         lastStyleRef.current = nextStyles;
 
@@ -3092,7 +3441,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                       </span>
                       {snapVal && snapVal > 0 ? (
                         <span className="tabular-nums opacity-90">
-                          ${formatPrice(snapVal, pricePrecision)}
+                          {isRatioSymbol(symbol) ? '' : '$'}
+                          {formatPrice(snapVal, pricePrecision)}
                         </span>
                       ) : null}
                       <span className="rounded bg-[#0b0e11]/70 px-1 text-[9px] text-[#94a3b8]">
@@ -3212,18 +3562,41 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
           {/* Active Drawing Hint */}
           {activeTool !== 'cursor' && !selectedDrawing && !textNoteEditor && (
-            <div className="pointer-events-none absolute bottom-9 left-1/2 z-20 -translate-x-1/2 rounded border border-[#2a2e39] bg-[#131722]/95 px-3 py-1 text-[11px] text-[#d1d4dc]">
-              {activeTool === 'emojiMarker'
-                ? `Click on chart to place ${selectedEmoji}`
-                : activeTool === 'measureTool'
-                  ? 'Click start and end points to measure'
-                  : activeTool === 'brush'
-                    ? 'Click and drag on chart to draw freehand'
-                    : activeTool === 'simpleAnnotation'
-                      ? 'Click on chart to place text note'
-                      : 'Click on chart to place drawing'}
-              {stayInDrawingMode && activeTool !== 'measureTool' && ' (Continuous)'} · Press{' '}
-              <span className="font-mono text-white">Esc</span> to cancel
+            <div className="pointer-events-none absolute bottom-9 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded border border-[#2a2e39] bg-[#131722]/95 px-3 py-1 text-[11px] text-[#d1d4dc]">
+              {activeTool === 'gifMarker' && selectedGif ? (
+                <>
+                  <span>Click on chart to place</span>
+                  <img
+                    src={selectedGif.previewUrl}
+                    alt={selectedGif.title}
+                    referrerPolicy="no-referrer"
+                    className="h-4 w-4 rounded-sm object-contain"
+                  />
+                  <span className="max-w-[140px] truncate font-medium text-white">
+                    {selectedGif.title}
+                  </span>
+                </>
+              ) : activeTool === 'emojiMarker' ? (
+                <>
+                  <span>Click on chart to place</span>
+                  <ChartMarkerIcon symbol={selectedEmoji} size={15} />
+                  <span className="font-medium text-white">
+                    {getChartMarkerLabel(selectedEmoji)}
+                  </span>
+                </>
+              ) : activeTool === 'measureTool' ? (
+                'Click start and end points to measure'
+              ) : activeTool === 'brush' ? (
+                'Click and drag on chart to draw freehand'
+              ) : activeTool === 'simpleAnnotation' ? (
+                'Click on chart to place text note'
+              ) : (
+                'Click on chart to place drawing'
+              )}
+              {stayInDrawingMode && activeTool !== 'measureTool' && ' (Continuous)'}
+              <span>· Press</span>
+              <span className="font-mono text-white">Esc</span>
+              <span>to cancel</span>
             </div>
           )}
 
@@ -3266,8 +3639,42 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               onClick={handleCanvasClick}
               onDoubleClick={handleCanvasDoubleClick}
               className={`h-full w-full touch-none bg-transparent ${
-                activeTool === 'simpleAnnotation' ? 'cursor-text' : ''
+                activeTool === 'simpleAnnotation'
+                  ? 'cursor-text'
+                  : activeTool === 'gifMarker'
+                    ? 'cursor-crosshair'
+                    : ''
               }`}
+            />
+
+            {/* Clipped % Performance Compare Overlay Layer & Top-Left Legend */}
+            {compareOverlays.length > 0 && (
+              <CompareOverlayLayer
+                chart={chartRef.current}
+                containerEl={containerRef.current}
+                activeSymbol={symbol}
+                interval={interval}
+                overlays={compareOverlays}
+                projectionTick={gifProjectionTick}
+                barCount={barCount}
+                onToggleVisibility={(sym) => onToggleCompareVisibility?.(sym)}
+                onRemoveOverlay={(sym) => onRemoveCompareOverlay?.(sym)}
+                onClearAll={() => onClearCompareOverlays?.()}
+                onOpenRatio={onOpenRatioFromCompare}
+              />
+            )}
+
+            {/* Clipped Interactive HTML Overlay Layer for Placed GIPHY GIFs & Transparent Stickers */}
+            <GifOverlayLayer
+              chart={chartRef.current}
+              containerEl={containerRef.current}
+              drawings={gifDrawings}
+              selectedId={selectedDrawing?.name === 'gifMarker' ? selectedDrawing.id : null}
+              drawingsHidden={drawingsHidden}
+              projectionTick={gifProjectionTick}
+              onSelect={handleSelectGifMarker}
+              onMoveCommit={handleMoveGifCommit}
+              onResizeCommit={handleResizeGifCommit}
             />
 
             {/* Hovering Price-Axis '+' Quick-Draw Button for Horizontal Line */}

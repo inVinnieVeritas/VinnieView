@@ -1,23 +1,32 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendWatchlistSymbol,
   areDrawingsEqual,
   buildWorkspaceBackup,
   createDefaultWorkspace,
   DEFAULT_EMA_COLORS,
   DEFAULT_SMA_COLORS,
   getWatchlistSectionKey,
+  hasLocalCustomizations,
   hasUnmergedLocalDifferences,
   hexToRgba,
   isValidSymbol,
+  loadLocalWorkspace,
+  LOCAL_STORAGE_KEY,
+  LOCAL_WATCHLIST_BACKUP_KEY,
   MAX_BRUSH_POINTS,
+  mergeBootstrappedCloudWorkspace,
   mergeWorkspaces,
   migrateLegacyInterval,
   migrateLegacySymbol,
   nextWatchlistFlagColor,
   normalizeWatchlistSymbol,
   reconcileRemoteWatchlist,
+  reconcileRemoteWatchlistFlags,
+  removeWatchlistSymbol,
   resolveBollStyle,
+  WATCHLIST_FLAG_CYCLE,
   resolveIndicatorLegendTypography,
   resolveMacdStyle,
   resolveMovingAverageColors,
@@ -32,8 +41,10 @@ import {
   sanitizeDrawing,
   sanitizeIndicatorColors,
   sanitizeIndicators,
+  sanitizeWatchlist,
   sanitizeWatchlistFlags,
   sanitizeWorkspace,
+  saveLocalWorkspace,
   stripUndefinedDeep,
   symbolToDocKey,
   validateWorkspaceBackup,
@@ -531,6 +542,66 @@ describe('Workspace migration, sanitization, and backup validation', () => {
     assert.deepEqual(mergedNewerLocal.collapsedWatchlistSections, { stocks: true });
   });
 
+  it('preserves explicit null ("none") watchlist flags across cycle, JSON storage, merges, and remote reconciliation', () => {
+    // Cycle explicitly includes null ("none") and returns to null after amber
+    assert.deepEqual(WATCHLIST_FLAG_CYCLE, [null, 'red', 'blue', 'green', 'amber']);
+    assert.equal(nextWatchlistFlagColor(undefined), 'red');
+    assert.equal(nextWatchlistFlagColor(null), 'red');
+    assert.equal(nextWatchlistFlagColor('red'), 'blue');
+    assert.equal(nextWatchlistFlagColor('blue'), 'green');
+    assert.equal(nextWatchlistFlagColor('green'), 'amber');
+    assert.equal(nextWatchlistFlagColor('amber'), null);
+
+    // sanitizeWatchlistFlags retains explicit null entries (never strips null as falsy/invalid)
+    const cleared = sanitizeWatchlistFlags(
+      { BTCUSDT: null, ETHUSDT: 'blue', AAPL: 'invalid' },
+      ['BTCUSDT', 'ETHUSDT', 'AAPL']
+    );
+    assert.deepEqual(cleared, { BTCUSDT: null, ETHUSDT: 'blue' });
+
+    // Only explicit null entry is preserved through sanitizeWorkspace + JSON round-trip (localStorage)
+    const wsWithCleared = sanitizeWorkspace({
+      activeSymbol: 'BTCUSDT',
+      watchlist: ['BTCUSDT', 'ETHUSDT'],
+      watchlistFlags: { BTCUSDT: null },
+    });
+    assert.deepEqual(wsWithCleared.watchlistFlags, { BTCUSDT: null });
+    const roundTripped = sanitizeWorkspace(JSON.parse(JSON.stringify(wsWithCleared)));
+    assert.deepEqual(roundTripped.watchlistFlags, { BTCUSDT: null });
+
+    // Explicit null in cloud overrides stale color in local during mergeWorkspaces
+    const cloudCleared = createDefaultWorkspace();
+    cloudCleared.watchlist = ['BTCUSDT', 'ETHUSDT'];
+    cloudCleared.watchlistFlags = { BTCUSDT: null, ETHUSDT: 'green' };
+
+    const localPriorColor = createDefaultWorkspace();
+    localPriorColor.watchlist = ['BTCUSDT', 'ETHUSDT'];
+    localPriorColor.watchlistFlags = { BTCUSDT: 'red', ETHUSDT: 'green' };
+
+    const mergedAfterClear = mergeWorkspaces(cloudCleared, localPriorColor);
+    assert.equal(mergedAfterClear.watchlistFlags?.BTCUSDT, null);
+    assert.equal(mergedAfterClear.watchlistFlags?.ETHUSDT, 'green');
+
+    // Explicit cloud null is recognized as intentional clear, not "missing", in hasUnmergedLocalDifferences
+    assert.equal(hasUnmergedLocalDifferences(localPriorColor, cloudCleared), false);
+
+    // A default workspace with only explicit null flags does not count as customized
+    const defaultWithNullFlag = createDefaultWorkspace();
+    defaultWithNullFlag.watchlistFlags = { BTCUSDT: null };
+    assert.equal(hasLocalCustomizations(defaultWithNullFlag), false);
+
+    // Stale remote snapshot with old color cannot overwrite a pending local clear (null)
+    const pendingClear = new Map<string, 'red' | 'blue' | 'green' | 'amber' | null>([
+      ['BTCUSDT', null],
+    ]);
+    const reconciled = reconcileRemoteWatchlistFlags(
+      { BTCUSDT: 'amber', ETHUSDT: 'blue' },
+      pendingClear,
+      ['BTCUSDT', 'ETHUSDT']
+    );
+    assert.deepEqual(reconciled, { BTCUSDT: null, ETHUSDT: 'blue' });
+  });
+
   it('suppresses local-merge banner when local data matches default seed symbols or is already synced in cloud', () => {
     const cloud = createDefaultWorkspace();
     cloud.watchlist = ['NVDA', 'BTCUSDT'];
@@ -793,5 +864,173 @@ describe('Workspace migration, sanitization, and backup validation', () => {
     });
     assert.deepEqual(cleaned.items, ['ES1!', { a: 1 }]);
   });
+
+  it('removes only an unmapped ticker like DCTR without dropping other watchlist items', () => {
+    const initial = ['BTCUSDT', 'ETHUSDT', 'DCTR', 'SOLUSDT', 'AAPL'];
+    const afterRemove = removeWatchlistSymbol(initial, 'DCTR');
+    assert.deepEqual(afterRemove, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'AAPL']);
+
+    // Case-insensitive and whitespace-tolerant single removal
+    const afterLower = removeWatchlistSymbol(initial, ' dctr ');
+    assert.deepEqual(afterLower, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'AAPL']);
+
+    // Removing a symbol not present leaves the entire watchlist intact
+    const afterMissing = removeWatchlistSymbol(afterRemove, 'NONEXISTENT');
+    assert.deepEqual(afterMissing, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'AAPL']);
+  });
+
+  it('isolates corrupted watchlist entries in sanitizeWatchlist without dropping valid tickers', () => {
+    const throwingObj = Object.defineProperty({}, 'symbol', {
+      enumerable: true,
+      get() {
+        throw new Error('corrupted getter');
+      },
+    });
+    const cleaned = sanitizeWatchlist([
+      'BTCUSDT',
+      null,
+      undefined,
+      12345,
+      '',
+      'INVALID///BAD',
+      throwingObj,
+      'DCTR',
+      'ETHUSDT',
+      'BTCUSDT',
+    ]);
+    assert.deepEqual(cleaned, ['BTCUSDT', 'DCTR', 'ETHUSDT']);
+  });
+
+  it('prevents accidental empty remote watchlist overwrites while removing a single unmapped ticker', () => {
+    const localAfterRemovingDctr = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'];
+    const reconciled = reconcileRemoteWatchlist(
+      [],
+      {
+        adds: new Set(),
+        removals: new Set(['DCTR']),
+      },
+      localAfterRemovingDctr
+    );
+    assert.deepEqual(reconciled, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+  });
+
+  it('guards localStorage against accidental empty overwrites and recovers from corrupted entries', () => {
+    const store = new Map<string, string>();
+    const mockStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        store.set(key, val);
+      },
+    };
+
+    const ws = createDefaultWorkspace();
+    ws.watchlist = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DCTR'];
+    saveLocalWorkspace(ws, { storage: mockStorage });
+    assert.equal(store.has(LOCAL_WATCHLIST_BACKUP_KEY), true);
+
+    // Accidental empty overwrite (without allowEmptyWatchlist) must NOT wipe saved tickers
+    saveLocalWorkspace({ ...ws, watchlist: [] }, { storage: mockStorage });
+    const afterAccidentalEmpty = loadLocalWorkspace(mockStorage);
+    assert.deepEqual(afterAccidentalEmpty.watchlist, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DCTR']);
+
+    // Removing DCTR leaves the remaining 3 symbols cleanly persisted
+    const afterRemovingDctr = { ...ws, watchlist: removeWatchlistSymbol(ws.watchlist, 'DCTR') };
+    saveLocalWorkspace(afterRemovingDctr, { storage: mockStorage });
+    assert.deepEqual(loadLocalWorkspace(mockStorage).watchlist, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+
+    // Corrupted main workspace JSON recovers saved tickers from backup instead of wiping to 0
+    store.set(LOCAL_STORAGE_KEY, '{not-valid-json');
+    assert.deepEqual(loadLocalWorkspace(mockStorage).watchlist, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+
+    // Corrupted watchlist entries in main JSON recover saved tickers from backup
+    store.set(
+      LOCAL_STORAGE_KEY,
+      JSON.stringify({ ...afterRemovingDctr, watchlist: [null, 'BAD///TICKER', {}] })
+    );
+    assert.deepEqual(loadLocalWorkspace(mockStorage).watchlist, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+
+    // Explicit empty save (when user removes the very last symbol) is honored
+    saveLocalWorkspace({ ...ws, watchlist: [] }, { allowEmptyWatchlist: true, storage: mockStorage });
+    assert.deepEqual(loadLocalWorkspace(mockStorage).watchlist, []);
+  });
+
+  it('immutably appends and deduplicates watchlist symbols without dropping existing items', () => {
+    const initial = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'];
+    const appended = appendWatchlistSymbol(initial, 'doge/usdt');
+    assert.equal(appended.changed, true);
+    assert.equal(appended.addedSymbol, 'DOGEUSDT');
+    assert.deepEqual(appended.watchlist, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']);
+    // Original array must not be mutated
+    assert.deepEqual(initial, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+
+    // Appending an already-present symbol (even via alias) is a no-op and preserves all items
+    const duplicate = appendWatchlistSymbol(appended.watchlist, 'BTC/USD');
+    assert.equal(duplicate.changed, false);
+    assert.equal(duplicate.addedSymbol, 'BTCUSDT');
+    assert.deepEqual(duplicate.watchlist, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']);
+
+    // Invalid symbol does not mutate or empty existing items
+    const invalid = appendWatchlistSymbol(appended.watchlist, 'INVALID///BAD');
+    assert.equal(invalid.changed, false);
+    assert.equal(invalid.addedSymbol, null);
+    assert.deepEqual(invalid.watchlist, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']);
+  });
+
+  it('prevents an empty remote snapshot + pending add from collapsing the watchlist to a single item', () => {
+    const localWithAdded = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT'];
+    const reconciled = reconcileRemoteWatchlist(
+      [],
+      {
+        adds: new Set(['DOGEUSDT']),
+        removals: new Set(),
+      },
+      localWithAdded
+    );
+    assert.deepEqual(reconciled, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'DOGEUSDT']);
+
+    // Single-item local watchlist is also protected against accidental empty remote snapshot
+    const singlePreserved = reconcileRemoteWatchlist(
+      [],
+      { adds: new Set(), removals: new Set() },
+      ['BTCUSDT']
+    );
+    assert.deepEqual(singlePreserved, ['BTCUSDT']);
+
+    // Explicit removal of the final item still resolves to []
+    const explicitLastRemoval = reconcileRemoteWatchlist(
+      [],
+      { adds: new Set(), removals: new Set(['BTCUSDT']) },
+      ['BTCUSDT']
+    );
+    assert.deepEqual(explicitLastRemoval, []);
+  });
+
+  it('preserves non-empty local watchlist and pending edits when bootstrapping against an empty or stale cloud doc', () => {
+    const localWs = createDefaultWorkspace();
+    localWs.watchlist = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'];
+    localWs.watchlistFlags = { BTCUSDT: 'green' };
+
+    const emptyCloudWs = createDefaultWorkspace();
+    emptyCloudWs.watchlist = [];
+
+    const mergedFromEmptyCloud = mergeBootstrappedCloudWorkspace(emptyCloudWs, localWs);
+    assert.deepEqual(mergedFromEmptyCloud.workspace.watchlist, ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+    assert.equal(mergedFromEmptyCloud.workspace.watchlistFlags?.BTCUSDT, 'green');
+    assert.equal(mergedFromEmptyCloud.shouldSyncCloudWatchlist, true);
+
+    const populatedCloudWs = createDefaultWorkspace();
+    populatedCloudWs.watchlist = ['BTCUSDT', 'ETHUSDT', 'DCTR'];
+    const mergedWithPending = mergeBootstrappedCloudWorkspace(populatedCloudWs, localWs, {
+      adds: new Set(['DOGEUSDT']),
+      removals: new Set(['DCTR']),
+    });
+    assert.deepEqual(mergedWithPending.workspace.watchlist, ['BTCUSDT', 'ETHUSDT', 'DOGEUSDT']);
+    assert.equal(mergedWithPending.shouldSyncCloudWatchlist, true);
+
+    const cleanCloudMerge = mergeBootstrappedCloudWorkspace(populatedCloudWs, localWs);
+    assert.deepEqual(cleanCloudMerge.workspace.watchlist, ['BTCUSDT', 'ETHUSDT', 'DCTR']);
+    assert.equal(cleanCloudMerge.shouldSyncCloudWatchlist, false);
+  });
 });
+
 

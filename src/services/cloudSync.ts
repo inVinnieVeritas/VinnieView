@@ -31,7 +31,7 @@ import type {
   SerializedDrawing,
   TimeframeInterval,
   WatchlistCollapsedSections,
-  WatchlistFlagColor,
+  WatchlistFlagValue,
   WorkspaceState,
 } from '../types/trading';
 import {
@@ -42,8 +42,10 @@ import {
 import { sanitizeMarketBriefSettings } from '../utils/marketBrief';
 import { sanitizeHoldingsList } from '../utils/portfolio';
 import {
+  appendWatchlistSymbol,
   createDefaultWorkspace,
   MAX_DRAWINGS_PER_SYMBOL,
+  MAX_WATCHLIST_ITEMS,
   migrateLegacyInterval,
   migrateLegacySymbol,
   normalizeWatchlistSymbol,
@@ -71,13 +73,18 @@ export interface RemoteWorkspaceMeta {
   activeSymbol: string;
   activeInterval: TimeframeInterval;
   watchlist: string[];
-  watchlistFlags?: Record<string, WatchlistFlagColor>;
+  watchlistFlags?: Record<string, WatchlistFlagValue>;
   collapsedWatchlistSections?: WatchlistCollapsedSections;
   indicators: IndicatorSettings;
   display: ChartDisplaySettings;
   marketBrief?: MarketBriefSettings;
   pushSubscription?: PushSubscriptionRecord | null;
   updatedAt: number;
+  fromCache?: boolean;
+}
+
+export interface SaveCloudWatchlistOptions {
+  allowEmptyWatchlist?: boolean;
 }
 
 function buildWorkspaceCreatePayload(uid: string, workspace: WorkspaceState) {
@@ -91,6 +98,7 @@ function buildWorkspaceCreatePayload(uid: string, workspace: WorkspaceState) {
     collapsedWatchlistSections: {
       crypto: Boolean(clean.collapsedWatchlistSections?.crypto),
       stocks: Boolean(clean.collapsedWatchlistSections?.stocks),
+      ratios: Boolean(clean.collapsedWatchlistSections?.ratios),
     },
     indicators: clean.indicators,
     display: clean.display,
@@ -100,16 +108,21 @@ function buildWorkspaceCreatePayload(uid: string, workspace: WorkspaceState) {
   });
 }
 
-function buildWorkspaceUpdatePayload(workspace: WorkspaceState) {
+function buildWorkspaceUpdatePayload(
+  workspace: WorkspaceState,
+  options?: SaveCloudWatchlistOptions
+) {
   const clean = sanitizeWorkspace(workspace);
+  const includeWatchlist = clean.watchlist.length > 0 || Boolean(options?.allowEmptyWatchlist);
   return stripUndefinedDeep({
     activeSymbol: clean.activeSymbol,
     activeInterval: clean.activeInterval,
-    watchlist: clean.watchlist,
+    ...(includeWatchlist ? { watchlist: clean.watchlist } : {}),
     watchlistFlags: clean.watchlistFlags ?? {},
     collapsedWatchlistSections: {
       crypto: Boolean(clean.collapsedWatchlistSections?.crypto),
       stocks: Boolean(clean.collapsedWatchlistSections?.stocks),
+      ratios: Boolean(clean.collapsedWatchlistSections?.ratios),
     },
     indicators: clean.indicators,
     display: clean.display,
@@ -233,36 +246,46 @@ export function subscribeToWorkspaceMeta(
       if (!snapshot.exists()) return;
 
       knownUserDocs.add(uid);
-      const data = snapshot.data();
-      const defaults = createDefaultWorkspace();
-      const watchlist = Array.isArray(data.watchlist)
-        ? sanitizeWatchlist(data.watchlist)
-        : defaults.watchlist;
-      const watchlistFlags = sanitizeWatchlistFlags(data.watchlistFlags, watchlist);
-      const collapsedWatchlistSections = sanitizeCollapsedWatchlistSections(
-        data.collapsedWatchlistSections
-      );
-      const marketBrief = data.marketBrief
-        ? sanitizeMarketBriefSettings(data.marketBrief)
-        : undefined;
-      const meta: RemoteWorkspaceMeta = {
-        activeSymbol: migrateLegacySymbol(data.activeSymbol) ?? defaults.activeSymbol,
-        activeInterval: migrateLegacyInterval(data.activeInterval),
-        watchlist,
-        ...(watchlistFlags ? { watchlistFlags } : {}),
-        ...(collapsedWatchlistSections ? { collapsedWatchlistSections } : {}),
-        indicators: sanitizeIndicators(data.indicators),
-        display: sanitizeDisplay(data.display),
-        ...(marketBrief ? { marketBrief } : {}),
-        ...(data.pushSubscription !== undefined
-          ? { pushSubscription: parsePushSubscriptionRecord(data.pushSubscription) }
-          : {}),
-        updatedAt:
-          data.updatedAt && typeof data.updatedAt.toMillis === 'function'
-            ? data.updatedAt.toMillis()
-            : Date.now(),
-      };
-      onRemoteUpdate(meta);
+      try {
+        const data = snapshot.data();
+        const defaults = createDefaultWorkspace();
+        const rawWatchlist = data.watchlist;
+        const sanitizedWatchlist = Array.isArray(rawWatchlist)
+          ? sanitizeWatchlist(rawWatchlist)
+          : defaults.watchlist;
+        const watchlist =
+          Array.isArray(rawWatchlist) && rawWatchlist.length > 0 && sanitizedWatchlist.length === 0
+            ? defaults.watchlist
+            : sanitizedWatchlist;
+        const watchlistFlags = sanitizeWatchlistFlags(data.watchlistFlags, watchlist);
+        const collapsedWatchlistSections = sanitizeCollapsedWatchlistSections(
+          data.collapsedWatchlistSections
+        );
+        const marketBrief = data.marketBrief
+          ? sanitizeMarketBriefSettings(data.marketBrief)
+          : undefined;
+        const meta: RemoteWorkspaceMeta = {
+          activeSymbol: migrateLegacySymbol(data.activeSymbol) ?? defaults.activeSymbol,
+          activeInterval: migrateLegacyInterval(data.activeInterval),
+          watchlist,
+          ...(watchlistFlags !== undefined ? { watchlistFlags } : {}),
+          ...(collapsedWatchlistSections ? { collapsedWatchlistSections } : {}),
+          indicators: sanitizeIndicators(data.indicators),
+          display: sanitizeDisplay(data.display),
+          ...(marketBrief ? { marketBrief } : {}),
+          ...(data.pushSubscription !== undefined
+            ? { pushSubscription: parsePushSubscriptionRecord(data.pushSubscription) }
+            : {}),
+          updatedAt:
+            data.updatedAt && typeof data.updatedAt.toMillis === 'function'
+              ? data.updatedAt.toMillis()
+              : Date.now(),
+          fromCache: Boolean(snapshot.metadata.fromCache),
+        };
+        onRemoteUpdate(meta);
+      } catch (err) {
+        onError?.(err);
+      }
     },
     (error) => {
       onError?.(error);
@@ -329,7 +352,9 @@ async function upsertUserWorkspaceFields(
   const userDocRef = doc(db, 'users', uid);
 
   // Strip undefined recursively and always include ownerId so both initial creation
-  // and subsequent updates succeed atomically via setDoc(..., { merge: true }).
+  // and subsequent updates succeed atomically. Use mergeFields on the top-level keys
+  // being written so map fields like watchlistFlags replace cleanly instead of deep-merging
+  // stale keys back from Firestore.
   const sanitizedFields = stripUndefinedDeep({
     ...(knownUserDocs.has(uid) ? {} : buildWorkspaceCreatePayload(uid, workspaceFallback)),
     ownerId: uid,
@@ -337,7 +362,9 @@ async function upsertUserWorkspaceFields(
   });
 
   try {
-    await setDoc(userDocRef, sanitizedFields, { merge: true });
+    await setDoc(userDocRef, sanitizedFields, {
+      mergeFields: Object.keys(sanitizedFields),
+    });
     knownUserDocs.add(uid);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, userDocPath);
@@ -346,11 +373,12 @@ async function upsertUserWorkspaceFields(
 
 export async function saveCloudWorkspaceMeta(
   uid: string,
-  workspace: WorkspaceState
+  workspace: WorkspaceState,
+  options?: SaveCloudWatchlistOptions
 ): Promise<void> {
   if (!isAuthenticatedOwner(uid)) return;
   return enqueueUserWorkspaceWrite(uid, async () => {
-    await upsertUserWorkspaceFields(uid, buildWorkspaceUpdatePayload(workspace), workspace);
+    await upsertUserWorkspaceFields(uid, buildWorkspaceUpdatePayload(workspace, options), workspace);
   });
 }
 
@@ -408,9 +436,10 @@ export async function saveCloudMarketBrief(
 }
 
 /**
- * Atomically appends a normalized symbol to the user's Firestore watchlist using
- * updateDoc / setDoc + arrayUnion so concurrent device edits or pending
- * metadata saves cannot drop the newly added ticker.
+ * Atomically appends a normalized symbol alongside the current local watchlist
+ * using arrayUnion(...merged) so Firestore never collapses to a single-item list
+ * even if the remote document was previously empty or missing entries, while
+ * preserving concurrent additions from other devices.
  */
 export async function addCloudWatchlistSymbol(
   uid: string,
@@ -424,33 +453,52 @@ export async function addCloudWatchlistSymbol(
     return;
   }
 
+  const fallbackWatchlist = Array.isArray(workspaceFallback?.watchlist)
+    ? sanitizeWatchlist(workspaceFallback.watchlist)
+    : [];
+  const mergedWatchlist = appendWatchlistSymbol(fallbackWatchlist, normalized).watchlist.slice(
+    0,
+    MAX_WATCHLIST_ITEMS
+  );
+  if (mergedWatchlist.length === 0) return;
+
+  const safeFallback: WorkspaceState = {
+    ...workspaceFallback,
+    activeSymbol: normalized,
+    watchlist: mergedWatchlist,
+  };
+
   return enqueueUserWorkspaceWrite(uid, async () => {
     await upsertUserWorkspaceFields(
       uid,
       stripUndefinedDeep({
-        watchlist: arrayUnion(normalized),
+        activeSymbol: normalized,
+        watchlist: arrayUnion(...mergedWatchlist),
         updatedAt: serverTimestamp(),
       }),
-      workspaceFallback
+      safeFallback
     );
   });
 }
 
 /**
  * Immediately persists Watchlist removals, reordering, or flag changes via
- * serialized top-level field update.
+ * serialized top-level field update, refusing accidental empty overwrites unless
+ * explicitly permitted (deleting the final remaining ticker).
  */
 export async function saveCloudWatchlistUpdate(
   uid: string,
-  workspace: WorkspaceState
+  workspace: WorkspaceState,
+  options?: SaveCloudWatchlistOptions
 ): Promise<void> {
   if (!isAuthenticatedOwner(uid)) return;
   const clean = sanitizeWorkspace(workspace);
+  const allowWatchlistWrite = clean.watchlist.length > 0 || Boolean(options?.allowEmptyWatchlist);
   return enqueueUserWorkspaceWrite(uid, async () => {
     await upsertUserWorkspaceFields(
       uid,
       stripUndefinedDeep({
-        watchlist: clean.watchlist,
+        ...(allowWatchlistWrite ? { watchlist: clean.watchlist } : {}),
         watchlistFlags: clean.watchlistFlags ?? {},
         updatedAt: serverTimestamp(),
       }),

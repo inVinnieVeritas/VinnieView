@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { AssetType } from '../types/trading';
 import { extractBaseTicker, isFuturesSymbol, isStockSymbol } from '../utils/market';
+import { parseRatioSymbol } from '../utils/ratio';
 
 interface AssetIconProps {
   symbol: string;
@@ -86,10 +87,54 @@ export function AssetIcon({
   size = 20,
   className = '',
 }: AssetIconProps) {
-  const resolvedType: AssetType = assetType ?? (isStockSymbol(symbol) ? 'stock' : 'crypto');
+  const safeSymbol = typeof symbol === 'string' ? symbol : '';
+  const parsedRatio = useMemo(() => parseRatioSymbol(safeSymbol), [safeSymbol]);
+
+  if (parsedRatio) {
+    const legSize = Math.max(12, Math.round(size * 0.74));
+    const totalWidth = Math.round(legSize * 1.58);
+    return (
+      <span
+        aria-hidden="true"
+        style={{ width: totalWidth, height: size }}
+        className={`relative inline-flex shrink-0 items-center select-none ${className}`}
+      >
+        <AssetIcon
+          symbol={parsedRatio.numerator}
+          size={legSize}
+          className="relative z-10 ring-1 ring-[#131722]"
+        />
+        <AssetIcon
+          symbol={parsedRatio.denominator}
+          size={legSize}
+          className="-ml-1.5 relative z-0 opacity-95 ring-1 ring-[#131722]"
+        />
+      </span>
+    );
+  }
+
+  return (
+    <SingleAssetIcon
+      symbol={safeSymbol}
+      assetType={assetType}
+      logoUrl={logoUrl}
+      size={size}
+      className={className}
+    />
+  );
+}
+
+function SingleAssetIcon({
+  symbol: safeSymbol,
+  assetType,
+  logoUrl,
+  size = 20,
+  className = '',
+}: AssetIconProps) {
+  const resolvedType: AssetType = assetType ?? (isStockSymbol(safeSymbol) ? 'stock' : 'crypto');
   const baseTicker = useMemo(
-    () => extractBaseTicker(symbol, resolvedType).toUpperCase(),
-    [symbol, resolvedType]
+    () => extractBaseTicker(safeSymbol, resolvedType).toUpperCase(),
+    [safeSymbol, resolvedType]
   );
 
   const directCandidates = useMemo(() => {
@@ -99,7 +144,7 @@ export function AssetIcon({
     }
 
     if (resolvedType === 'stock') {
-      const fullTicker = symbol.trim().toUpperCase();
+      const fullTicker = safeSymbol.trim().toUpperCase();
       // Skip market indices (e.g. ^GSPC) and continuous futures (e.g. ES1!, ES=F) that don't have company logos
       if (
         fullTicker &&
@@ -128,7 +173,7 @@ export function AssetIcon({
     }
 
     return urls;
-  }, [baseTicker, logoUrl, resolvedType, symbol]);
+  }, [baseTicker, logoUrl, resolvedType, safeSymbol]);
 
   const [stage, setStage] = useState(0);
   const [backendUrl, setBackendUrl] = useState<string | null>(() => {
@@ -141,7 +186,7 @@ export function AssetIcon({
     setStage(0);
     setBackendFailed(false);
     setBackendUrl(resolvedType === 'crypto' ? (resolvedBackendIcons.get(baseTicker) ?? null) : null);
-  }, [symbol, logoUrl, resolvedType, baseTicker]);
+  }, [safeSymbol, logoUrl, resolvedType, baseTicker]);
 
   // Only invoke cached /api/icon/:symbol if all direct candidates (DEX logo + Elbstream) failed
   const directExhausted = stage >= directCandidates.length;
@@ -169,8 +214,8 @@ export function AssetIcon({
       ? backendUrl
       : undefined;
 
-  const badgeColor = useMemo(() => hashTickerColor(baseTicker || symbol), [baseTicker, symbol]);
-  const initials = (baseTicker || symbol.replace(/[^a-zA-Z0-9]/g, '') || '?')
+  const badgeColor = useMemo(() => hashTickerColor(baseTicker || safeSymbol), [baseTicker, safeSymbol]);
+  const initials = (baseTicker || safeSymbol.replace(/[^a-zA-Z0-9]/g, '') || '?')
     .slice(0, size >= 24 ? 3 : 2)
     .toUpperCase();
   const fontSize = Math.max(8, Math.round(size * (initials.length >= 3 ? 0.34 : 0.42)));

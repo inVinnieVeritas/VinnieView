@@ -1,6 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { sanitizeDrawing } from './storage';
+import {
+  isValidGiphyMediaUrl,
+  sanitizeDrawing,
+  sanitizeGifExtendData,
+} from './storage';
 import { cloneDrawingWithOffset } from './drawingHistory';
 
 if (typeof globalThis.window === 'undefined') {
@@ -18,6 +22,15 @@ const {
   formatMeasureElapsed,
 } = await import('./customOverlays');
 
+const {
+  ALL_CHART_MARKER_IDS,
+  getChartMarkerDataUri,
+  getChartMarkerIconDefinition,
+  getChartMarkerLabel,
+  getChartMarkerSvgString,
+  normalizeChartMarkerSymbol,
+} = await import('./chartMarkerIcons');
+
 describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', () => {
   it('includes all curated emoji categories with expected symbols', () => {
     assert.equal(EMOJI_CATEGORIES.length, 3);
@@ -29,6 +42,36 @@ describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', (
     assert.equal(EMOJI_CATEGORIES[2].label, 'Currency & Finance');
     assert.ok(EMOJI_CATEGORIES[2].items.includes('💰'));
     assert.ok(EMOJI_CATEGORIES[2].items.includes('🐂'));
+  });
+
+  it('provides crisp vector SVG assets for every curated chart marker and preserves legacy IDs', () => {
+    const allCategoryItems = EMOJI_CATEGORIES.flatMap((c) => [...c.items]);
+    assert.equal(allCategoryItems.length, ALL_CHART_MARKER_IDS.length);
+
+    for (const id of allCategoryItems) {
+      const def = getChartMarkerIconDefinition(id);
+      assert.ok(def, `Missing vector icon definition for ${id}`);
+      assert.equal(def.id, id);
+      assert.ok(getChartMarkerLabel(id).length > 0);
+
+      const svg = getChartMarkerSvgString(id, 144);
+      assert.ok(svg && svg.startsWith('<svg ') && svg.includes('viewBox="0 0 36 36"'));
+      assert.ok(svg.endsWith('</svg>'));
+
+      const uri = getChartMarkerDataUri(id);
+      assert.ok(uri && uri.startsWith('data:image/svg+xml;charset=utf-8,'));
+    }
+
+    // Variation-selector-stripped legacy IDs resolve to canonical vector definitions
+    assert.equal(normalizeChartMarkerSymbol('⚠'), '⚠️');
+    assert.equal(normalizeChartMarkerSymbol('✈'), '✈️');
+    assert.equal(normalizeChartMarkerSymbol('⬆'), '⬆️');
+    assert.ok(getChartMarkerDataUri('⚠')?.startsWith('data:image/svg+xml;charset=utf-8,'));
+
+    // Unknown custom legacy emojis degrade cleanly without throwing
+    assert.equal(getChartMarkerIconDefinition('🦊'), null);
+    assert.equal(getChartMarkerDataUri('🦊'), null);
+    assert.equal(getChartMarkerLabel('🦊'), '🦊');
   });
 
   it('sanitizes valid emojiMarker drawings and rejects measureTool from persistence', () => {
@@ -176,6 +219,90 @@ describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', (
         2
       ),
       '1W EMA 50 ±1.5% 88,400.00 (Live) · Chart 4h'
+    );
+  });
+
+  it('strictly validates GIPHY HTTPS CDN URLs and blocks untrusted schemes or hosts', () => {
+    assert.equal(isValidGiphyMediaUrl('https://media.giphy.com/media/abc123/200.gif'), true);
+    assert.equal(isValidGiphyMediaUrl('https://media3.giphy.com/media/xyz/giphy.webp'), true);
+    assert.equal(isValidGiphyMediaUrl('https://i.giphy.com/media/abc/200.gif'), true);
+
+    assert.equal(isValidGiphyMediaUrl('http://media.giphy.com/media/abc123/200.gif'), false);
+    assert.equal(isValidGiphyMediaUrl('javascript:alert(1)'), false);
+    assert.equal(isValidGiphyMediaUrl('data:image/svg+xml,<svg/>'), false);
+    assert.equal(isValidGiphyMediaUrl('https://evil.com/media/abc/200.gif'), false);
+    assert.equal(isValidGiphyMediaUrl('https://giphy.com.evil.com/media/abc/200.gif'), false);
+    assert.equal(isValidGiphyMediaUrl(''), false);
+  });
+
+  it('sanitizes, clamps, and clones gifMarker drawings safely', () => {
+    const validGif = sanitizeDrawing({
+      id: 'drw_gif_1',
+      name: 'gifMarker',
+      points: [{ timestamp: 1700000000000, value: 94500 }],
+      styles: { color: '#2962ff', lineStyle: 'solid', lineWidth: 2 },
+      lock: true,
+      extendData: {
+        giphyId: 'abc123XYZ',
+        url: 'https://media.giphy.com/media/abc123XYZ/200.gif',
+        previewUrl: 'https://media.giphy.com/media/abc123XYZ/100.gif',
+        title: 'Bullish Rocket Sticker',
+        mediaType: 'sticker',
+        width: 999,
+        aspectRatio: 10,
+        opacity: 0.02,
+      },
+    });
+    assert.ok(validGif);
+    assert.equal(validGif.name, 'gifMarker');
+    assert.deepEqual(validGif.extendData, {
+      giphyId: 'abc123XYZ',
+      url: 'https://media.giphy.com/media/abc123XYZ/200.gif',
+      previewUrl: 'https://media.giphy.com/media/abc123XYZ/100.gif',
+      title: 'Bullish Rocket Sticker',
+      mediaType: 'sticker',
+      width: 420,
+      aspectRatio: 1,
+      opacity: 0.15,
+    });
+
+    // Cloned gifMarker preserves independent extendData and offsets price
+    const cloned = cloneDrawingWithOffset(validGif, 125, { unlock: true });
+    assert.ok(cloned);
+    assert.equal(cloned.lock, false);
+    assert.equal(cloned.points[0].value, 94625);
+    assert.deepEqual(cloned.extendData, validGif.extendData);
+    assert.notEqual(cloned.extendData, validGif.extendData);
+
+    // Rejects gifMarker with non-GIPHY or non-HTTPS URLs
+    assert.equal(
+      sanitizeGifExtendData({
+        giphyId: 'bad1',
+        url: 'https://example.com/spoof.gif',
+        mediaType: 'gif',
+        width: 120,
+        aspectRatio: 1,
+        opacity: 1,
+      }),
+      null
+    );
+    assert.equal(
+      sanitizeDrawing({
+        id: 'drw_gif_bad',
+        name: 'gifMarker',
+        points: [{ timestamp: 1700000000000, value: 94500 }],
+        styles: { color: '#2962ff', lineStyle: 'solid', lineWidth: 2 },
+        lock: false,
+        extendData: {
+          giphyId: 'bad1',
+          url: 'http://media.giphy.com/media/bad1/200.gif',
+          mediaType: 'sticker',
+          width: 120,
+          aspectRatio: 1,
+          opacity: 1,
+        },
+      }),
+      null
     );
   });
 });

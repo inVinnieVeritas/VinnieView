@@ -32,7 +32,7 @@ export interface MarketPair {
   pricePrecision: number;
   volumePrecision: number;
   assetType?: AssetType;
-  source?: 'binance' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'yahoo';
+  source?: 'binance' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'yahoo' | 'ratio';
   instId?: string;
   name?: string;
   exchange?: string;
@@ -47,6 +47,8 @@ export interface MarketPair {
   volume24hUsd?: number;
   priceUsd?: number;
   change24h?: number;
+  utcDayOpen?: number;
+  utcDayKey?: string;
   high24h?: number;
   low24h?: number;
   logoUrl?: string;
@@ -74,7 +76,10 @@ export interface TickerQuote {
   symbol: string;
   price: number;
   changePct: number;
+  priceChange?: number;
   change24h?: number;
+  utcDayOpen?: number;
+  utcDayKey?: string;
   previousClose?: number;
   currency?: string;
   name?: string;
@@ -157,7 +162,8 @@ export type PersistedDrawingToolId =
   | 'priceRange'
   | 'brush'
   | 'simpleAnnotation'
-  | 'emojiMarker';
+  | 'emojiMarker'
+  | 'gifMarker';
 
 export type DrawingToolId = 'cursor' | PersistedDrawingToolId | 'measureTool';
 
@@ -165,10 +171,34 @@ export type MagnetMode = 'normal' | 'weak_magnet';
 
 export type LineStyleType = 'solid' | 'dashed' | 'dotted';
 
+export type GiphyMediaType = 'sticker' | 'gif';
+
+export interface GiphySearchItem {
+  id: string;
+  title: string;
+  url: string;
+  previewUrl: string;
+  width: number;
+  height: number;
+  aspectRatio: number;
+  mediaType: GiphyMediaType;
+}
+
 export interface EmojiMarkerExtendData {
   symbol: string;
   fontSize: number;
   color: string;
+}
+
+export interface GifMarkerExtendData {
+  giphyId: string;
+  url: string;
+  previewUrl: string;
+  title: string;
+  mediaType: GiphyMediaType;
+  width: number;
+  aspectRatio: number;
+  opacity: number;
 }
 
 export interface SerializedPoint {
@@ -189,7 +219,7 @@ export interface SerializedDrawing {
   points: SerializedPoint[];
   styles: SerializedDrawingStyles;
   lock: boolean;
-  extendData?: string | EmojiMarkerExtendData;
+  extendData?: string | EmojiMarkerExtendData | GifMarkerExtendData;
 }
 
 export type IndicatorKey = 'ema' | 'sma' | 'boll' | 'vwap' | 'vol' | 'rsi' | 'macd';
@@ -293,20 +323,35 @@ export interface ChartDisplaySettings {
 
 export type WatchlistFlagColor = 'red' | 'blue' | 'green' | 'amber';
 
-export type WatchlistSectionKey = 'crypto' | 'stocks';
+export type WatchlistFlagValue = WatchlistFlagColor | null;
+
+export type WatchlistSectionKey = 'crypto' | 'stocks' | 'ratios';
 
 export type WatchlistCollapsedSections = Partial<Record<WatchlistSectionKey, boolean>>;
 
 export interface WatchlistItem {
   symbol: string;
-  flagColor?: WatchlistFlagColor | null;
+  flagColor?: WatchlistFlagValue;
+}
+
+export interface CompareOverlayItem {
+  symbol: string;
+  color: string;
+  visible: boolean;
+}
+
+export interface ParsedRatioSymbol {
+  numerator: string;
+  denominator: string;
+  canonical: string;
+  displayLabel: string;
 }
 
 export interface WorkspaceState {
   activeSymbol: string;
   activeInterval: TimeframeInterval;
   watchlist: string[];
-  watchlistFlags?: Record<string, WatchlistFlagColor>;
+  watchlistFlags?: Record<string, WatchlistFlagValue>;
   collapsedWatchlistSections?: WatchlistCollapsedSections;
   indicators: IndicatorSettings;
   display: ChartDisplaySettings;
@@ -335,7 +380,7 @@ export type PriceAlertCondition = StaticPriceAlertCondition | EmaAlertCondition;
 
 export type EmaAlertTriggerOn = 'candle_close' | 'live_price';
 
-export type PriceAlertSource = 'binance' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'yahoo';
+export type PriceAlertSource = 'binance' | 'kraken' | 'kucoin' | 'okx' | 'dex' | 'yahoo' | 'ratio';
 
 export interface PriceAlert {
   id: string;
