@@ -105,13 +105,15 @@ import {
   DEFAULT_DRAWING_COLOR,
   DEFAULT_EMA_COLORS,
   DEFAULT_EMOJI_COLOR,
-  DEFAULT_EMOJI_FONT_SIZE,
   DEFAULT_GIF_OPACITY,
   DEFAULT_GIF_WIDTH,
+  DEFAULT_NEW_EMOJI_FONT_SIZE,
   DEFAULT_SMA_COLORS,
   getIndicatorFontFamilyCss,
   hexToRgba,
+  MAX_EMOJI_FONT_SIZE,
   MAX_GIF_WIDTH,
+  MIN_EMOJI_FONT_SIZE,
   MIN_GIF_WIDTH,
   resolveBollStyle,
   resolveIndicatorLegendTypography,
@@ -132,6 +134,7 @@ import {
   convertCanvasPixelToPoint,
   getCandlePaneRect,
   GifOverlayLayer,
+  type StickerTransformPatch,
 } from './GifOverlayLayer';
 import type { ActiveBarsSummary } from './SymbolDetailsCard';
 import { TextNotePopover } from './TextNotePopover';
@@ -140,6 +143,10 @@ const USER_DRAWINGS_GROUP = 'user_drawings';
 const MEASURE_GROUP = 'temporary_measure';
 const PRICE_ALERTS_GROUP = 'price_alerts';
 const BINANCE_PAGE_LIMIT = 1000;
+
+function isHtmlStickerDrawing(name: string | undefined): boolean {
+  return name === 'gifMarker' || name === 'emojiMarker';
+}
 
 function computeRecentBarsSummary(bars: OhlcBar[]): ActiveBarsSummary | null {
   if (bars.length === 0) return null;
@@ -741,6 +748,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const gifProjectionRafRef = useRef<number | null>(null);
     const selectedGifRef = useRef<GiphySearchItem | null>(selectedGif);
     selectedGifRef.current = selectedGif;
+    const selectedEmojiRef = useRef<string>(selectedEmoji);
+    selectedEmojiRef.current = selectedEmoji;
 
     const scheduleGifProjection = useCallback(() => {
       if (gifDrawingsRef.current.length === 0) return;
@@ -1178,9 +1187,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           const nextGifs: SerializedDrawing[] = [];
           let nextSelected: SerializedDrawing | null = null;
           for (const item of list) {
-            if (item.name === 'gifMarker') {
-              const clonedGif = cloneDrawing(item);
-              nextGifs.push(clonedGif);
+            if (isHtmlStickerDrawing(item.name)) {
+              const clonedSticker = cloneDrawing(item);
+              nextGifs.push(clonedSticker);
               if (preserveSelectedId && item.id === preserveSelectedId) {
                 nextSelected = cloneDrawing(item);
               }
@@ -1289,7 +1298,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         const cloned = cloneDrawingWithOffset(source, priceOffset, { unlock: true });
         if (!cloned) return null;
 
-        if (cloned.name === 'gifMarker') {
+        if (isHtmlStickerDrawing(cloned.name)) {
           const nextGifs = [...gifDrawingsRef.current, cloned];
           gifDrawingsRef.current = nextGifs;
           setGifDrawings(nextGifs);
@@ -1334,7 +1343,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       const id = selectedIdRef.current;
       if (!chart || !id) return;
 
-      if (selectedDrawingRef.current?.name === 'gifMarker') {
+      if (isHtmlStickerDrawing(selectedDrawingRef.current?.name)) {
         const nextGifs = gifDrawingsRef.current.filter((item) => item.id !== id);
         gifDrawingsRef.current = nextGifs;
         setGifDrawings(nextGifs);
@@ -1423,26 +1432,64 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       [commitCurrentOverlays]
     );
 
-    const handleResizeGifCommit = useCallback(
-      (id: string, nextWidth: number) => {
-        const clampedWidth = Math.max(MIN_GIF_WIDTH, Math.min(MAX_GIF_WIDTH, Math.round(nextWidth)));
+    const handleTransformStickerCommit = useCallback(
+      (id: string, patch: StickerTransformPatch) => {
         let updatedItem: SerializedDrawing | null = null;
-        const nextGifs = gifDrawingsRef.current.map((item) => {
+        const nextStickers = gifDrawingsRef.current.map((item) => {
           if (item.id !== id) return item;
-          const gifData = sanitizeGifExtendData(item.extendData);
-          if (!gifData) return item;
-          updatedItem = {
-            ...item,
-            extendData: {
-              ...gifData,
-              width: clampedWidth,
-            },
-          };
-          return updatedItem;
+          const nextLock = patch.lock !== undefined ? patch.lock : item.lock;
+
+          if (item.name === 'emojiMarker') {
+            const existing = sanitizeEmojiExtendData(item.extendData);
+            if (!existing) return item;
+            const nextFontSize =
+              patch.size !== undefined
+                ? Math.max(MIN_EMOJI_FONT_SIZE, Math.min(MAX_EMOJI_FONT_SIZE, Math.round(patch.size)))
+                : existing.fontSize;
+            const merged = sanitizeEmojiExtendData({
+              ...existing,
+              fontSize: nextFontSize,
+              rotation: patch.rotation !== undefined ? patch.rotation : existing.rotation ?? 0,
+              flipX: patch.flipX !== undefined ? patch.flipX : Boolean(existing.flipX),
+              opacity: patch.opacity !== undefined ? patch.opacity : existing.opacity ?? 1,
+            });
+            if (!merged) return item;
+            updatedItem = {
+              ...item,
+              lock: nextLock,
+              extendData: merged,
+            };
+            return updatedItem;
+          }
+
+          if (item.name === 'gifMarker') {
+            const existing = sanitizeGifExtendData(item.extendData);
+            if (!existing) return item;
+            const nextWidth =
+              patch.size !== undefined
+                ? Math.max(MIN_GIF_WIDTH, Math.min(MAX_GIF_WIDTH, Math.round(patch.size)))
+                : existing.width;
+            const merged = sanitizeGifExtendData({
+              ...existing,
+              width: nextWidth,
+              rotation: patch.rotation !== undefined ? patch.rotation : existing.rotation ?? 0,
+              flipX: patch.flipX !== undefined ? patch.flipX : Boolean(existing.flipX),
+              opacity: patch.opacity !== undefined ? patch.opacity : existing.opacity,
+            });
+            if (!merged) return item;
+            updatedItem = {
+              ...item,
+              lock: nextLock,
+              extendData: merged,
+            };
+            return updatedItem;
+          }
+
+          return item;
         });
         if (!updatedItem) return;
-        gifDrawingsRef.current = nextGifs;
-        setGifDrawings(nextGifs);
+        gifDrawingsRef.current = nextStickers;
+        setGifDrawings(nextStickers);
         if (selectedIdRef.current === id) {
           setSelectedDrawing(updatedItem);
         }
@@ -1698,8 +1745,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
         // Click-to-place GIPHY GIF or transparent sticker at the exact clicked (timestamp, price)
         if (
-          activeToolRef.current === 'gifMarker' &&
-          selectedGifRef.current &&
+          (activeToolRef.current === 'emojiMarker' ||
+            (activeToolRef.current === 'gifMarker' && selectedGifRef.current)) &&
           !textNoteEditorRef.current &&
           !loadingBars
         ) {
@@ -1723,50 +1770,71 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
           const point = convertCanvasPixelToPoint(chart, localX, localY);
           if (!point) return;
 
-          const picked = selectedGifRef.current;
-          const extendData = sanitizeGifExtendData({
-            giphyId: picked.id,
-            url: picked.url,
-            previewUrl: picked.previewUrl,
-            title: picked.title,
-            mediaType: picked.mediaType,
-            width: DEFAULT_GIF_WIDTH,
-            aspectRatio: picked.aspectRatio,
-            opacity: DEFAULT_GIF_OPACITY,
-          });
-          if (!extendData) return;
+          let newDrawing: SerializedDrawing | null = null;
 
-          const newDrawing: SerializedDrawing = {
-            id: generateDrawingId(),
-            name: 'gifMarker',
-            points: [point],
-            styles: {
-              color: DEFAULT_DRAWING_COLOR,
-              lineStyle: 'solid',
-              lineWidth: 2,
-            },
-            lock: false,
-            extendData,
-          };
+          if (activeToolRef.current === 'emojiMarker') {
+            const extendData = sanitizeEmojiExtendData({
+              symbol: selectedEmojiRef.current,
+              fontSize: DEFAULT_NEW_EMOJI_FONT_SIZE,
+              color: DEFAULT_EMOJI_COLOR,
+            });
+            if (!extendData) return;
+            newDrawing = {
+              id: generateDrawingId(),
+              name: 'emojiMarker',
+              points: [point],
+              styles: {
+                color: DEFAULT_DRAWING_COLOR,
+                lineStyle: 'solid',
+                lineWidth: 2,
+              },
+              lock: false,
+              extendData,
+            };
+          } else if (selectedGifRef.current) {
+            const picked = selectedGifRef.current;
+            const extendData = sanitizeGifExtendData({
+              giphyId: picked.id,
+              url: picked.url,
+              previewUrl: picked.previewUrl,
+              title: picked.title,
+              mediaType: picked.mediaType,
+              width: DEFAULT_GIF_WIDTH,
+              aspectRatio: picked.aspectRatio,
+              opacity: DEFAULT_GIF_OPACITY,
+            });
+            if (!extendData) return;
+            newDrawing = {
+              id: generateDrawingId(),
+              name: 'gifMarker',
+              points: [point],
+              styles: {
+                color: DEFAULT_DRAWING_COLOR,
+                lineStyle: 'solid',
+                lineWidth: 2,
+              },
+              lock: false,
+              extendData,
+            };
+          }
 
-          const nextGifs = [...gifDrawingsRef.current, newDrawing];
-          gifDrawingsRef.current = nextGifs;
-          setGifDrawings(nextGifs);
+          if (!newDrawing) return;
+
+          const nextStickers = [...gifDrawingsRef.current, newDrawing];
+          gifDrawingsRef.current = nextStickers;
+          setGifDrawings(nextStickers);
           setSelectedAlertId(null);
           setSelectedEmaLine(null);
           commitCurrentOverlays();
           scheduleGifProjectionRef.current();
 
-          if (stayInDrawingModeRef.current) {
-            setSelectedDrawing(null);
-          } else {
-            onActiveToolChangeRef.current('cursor');
-            setSelectedDrawing(newDrawing);
-          }
+          // Immediately select placed emoji/GIF so resize/rotate handles & toolbar are ready right away
+          onActiveToolChangeRef.current('cursor');
+          setSelectedDrawing(newDrawing);
           return;
         }
 
-        if (selectedDrawingRef.current?.name === 'gifMarker') {
+        if (isHtmlStickerDrawing(selectedDrawingRef.current?.name)) {
           setSelectedDrawing(null);
         }
 
@@ -2897,8 +2965,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       setSelectedDrawing(null);
       setSelectedEmaLine(null);
 
-      // GIF / Sticker markers are HTML overlays placed on chart click (not klinecharts canvas overlays)
-      if (activeTool === 'gifMarker') {
+      // Emoji & GIF / Sticker markers are HTML overlays placed on chart click (not klinecharts canvas overlays)
+      if (activeTool === 'gifMarker' || activeTool === 'emojiMarker') {
         return;
       }
 
@@ -2942,16 +3010,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       }
 
       const callbacks = buildOverlayCallbacks();
-      const extendData =
-        activeTool === 'simpleAnnotation'
-          ? ''
-          : activeTool === 'emojiMarker'
-            ? {
-                symbol: selectedEmoji,
-                fontSize: DEFAULT_EMOJI_FONT_SIZE,
-                color: DEFAULT_EMOJI_COLOR,
-              }
-            : undefined;
+      const extendData = activeTool === 'simpleAnnotation' ? '' : undefined;
 
       const overlayId = chart.createOverlay({
         name: activeTool,
@@ -3155,19 +3214,22 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         const nextExtendData =
           patch.extendData !== undefined ? patch.extendData : selectedDrawing.extendData;
 
-        if (selectedDrawing.name === 'gifMarker') {
-          const sanitizedGif = sanitizeGifExtendData(nextExtendData);
-          if (!sanitizedGif) return;
+        if (isHtmlStickerDrawing(selectedDrawing.name)) {
+          const sanitizedExtend =
+            selectedDrawing.name === 'gifMarker'
+              ? sanitizeGifExtendData(nextExtendData)
+              : sanitizeEmojiExtendData(nextExtendData);
+          if (!sanitizedExtend) return;
           const updated: SerializedDrawing = {
             ...selectedDrawing,
             lock: nextLock,
-            extendData: sanitizedGif,
+            extendData: sanitizedExtend,
           };
-          const nextGifs = gifDrawingsRef.current.map((item) =>
+          const nextStickers = gifDrawingsRef.current.map((item) =>
             item.id === selectedDrawing.id ? updated : item
           );
-          gifDrawingsRef.current = nextGifs;
-          setGifDrawings(nextGifs);
+          gifDrawingsRef.current = nextStickers;
+          setGifDrawings(nextStickers);
           setSelectedDrawing(updated);
           commitCurrentOverlays();
           return;
@@ -3472,21 +3534,24 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             </div>
           )}
 
-          {/* Floating Drawing Properties Toolbar */}
-          {selectedDrawing && !textNoteEditor && !selectedChartAlert && (
-            <FloatingDrawingToolbar
-              drawing={selectedDrawing}
-              onUpdate={handleUpdateSelected}
-              onClone={handleCloneSelected}
-              onDelete={deleteSelectedDrawing}
-              onCreateAlertAtLevel={
-                onCreateAlertAtPrice
-                  ? (price, note) => onCreateAlertAtPrice(symbol, price, note)
-                  : undefined
-              }
-              onClose={() => setSelectedDrawing(null)}
-            />
-          )}
+          {/* Floating Drawing Properties Toolbar (non-sticker vector drawings) */}
+          {selectedDrawing &&
+            !isHtmlStickerDrawing(selectedDrawing.name) &&
+            !textNoteEditor &&
+            !selectedChartAlert && (
+              <FloatingDrawingToolbar
+                drawing={selectedDrawing}
+                onUpdate={handleUpdateSelected}
+                onClone={handleCloneSelected}
+                onDelete={deleteSelectedDrawing}
+                onCreateAlertAtLevel={
+                  onCreateAlertAtPrice
+                    ? (price, note) => onCreateAlertAtPrice(symbol, price, note)
+                    : undefined
+                }
+                onClose={() => setSelectedDrawing(null)}
+              />
+            )}
 
           {/* Quick-Edit Popover for Clicked Price / EMA Alert Line/Badge on Chart */}
           {selectedChartAlert && !textNoteEditor && onUpdateAlert && onDeleteAlert && (
@@ -3641,7 +3706,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               className={`h-full w-full touch-none bg-transparent ${
                 activeTool === 'simpleAnnotation'
                   ? 'cursor-text'
-                  : activeTool === 'gifMarker'
+                  : activeTool === 'gifMarker' || activeTool === 'emojiMarker'
                     ? 'cursor-crosshair'
                     : ''
               }`}
@@ -3664,17 +3729,23 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               />
             )}
 
-            {/* Clipped Interactive HTML Overlay Layer for Placed GIPHY GIFs & Transparent Stickers */}
+            {/* Clipped Interactive HTML Overlay Layer for Placed Fluent 3D Emojis, Icons & GIPHY GIFs */}
             <GifOverlayLayer
               chart={chartRef.current}
               containerEl={containerRef.current}
               drawings={gifDrawings}
-              selectedId={selectedDrawing?.name === 'gifMarker' ? selectedDrawing.id : null}
+              selectedId={
+                isHtmlStickerDrawing(selectedDrawing?.name) && selectedDrawing
+                  ? selectedDrawing.id
+                  : null
+              }
               drawingsHidden={drawingsHidden}
               projectionTick={gifProjectionTick}
               onSelect={handleSelectGifMarker}
               onMoveCommit={handleMoveGifCommit}
-              onResizeCommit={handleResizeGifCommit}
+              onTransformCommit={handleTransformStickerCommit}
+              onClone={handleCloneSelected}
+              onDelete={deleteSelectedDrawing}
             />
 
             {/* Hovering Price-Axis '+' Quick-Draw Button for Horizontal Line */}

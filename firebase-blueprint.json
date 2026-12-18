@@ -95,7 +95,7 @@
         },
         "drawings": {
           "type": "array",
-          "description": "List of serialized klinecharts overlay definitions including trendlines, rayLine, horizontal/vertical/extended lines, infoLine, crossline, parallelStraightLine, priceChannelLine, fibonacciLine, rectBox, priceRange, brush (up to 200 sampled points), simpleAnnotation, and emojiMarker with native extendData map { symbol, fontSize, color } and solid/dashed/dotted lineStyle (up to 500 items; temporary measureTool is never persisted)."
+          "description": "List of serialized chart overlay definitions including trendlines, rayLine, horizontal/vertical/extended lines, infoLine, crossline, parallelStraightLine, priceChannelLine, fibonacciLine, rectBox, priceRange, brush (up to 200 sampled points), simpleAnnotation, emojiMarker with extendData { symbol, fontSize (16-240), color, rotation?, flipX?, opacity?, label? }, and gifMarker with extendData { giphyId, url, previewUrl, title, mediaType, width, aspectRatio, opacity, rotation?, flipX? } (up to 500 items; temporary measureTool is never persisted)."
         },
         "createdAt": {
           "type": "string",

@@ -102,6 +102,7 @@ import {
   MAX_PORTFOLIO_HOLDINGS,
   mergeHoldings,
   recalculateFromTransactions,
+  reconcileRemotePortfolioHoldings,
   sanitizeHolding,
   sanitizeHoldingsList,
   sanitizeTransaction,
@@ -253,6 +254,8 @@ function VinnieViewApp() {
   const pendingMetaSyncRef = useRef(false);
   const pendingDisplaySyncRef = useRef<ChartDisplaySettings | null>(null);
   const portfolioSaveTimerRef = useRef<number | null>(null);
+  const inFlightPortfolioWritesRef = useRef(0);
+  const explicitEmptyPortfolioRef = useRef(false);
   const userRef = useRef<User | null>(null);
   userRef.current = user;
   const authReadyRef = useRef(false);
@@ -859,7 +862,7 @@ function VinnieViewApp() {
   }, [workspace]);
 
   useEffect(() => {
-    saveLocalPortfolio(portfolio);
+    saveLocalPortfolio(portfolio, { allowEmpty: explicitEmptyPortfolioRef.current });
   }, [portfolio]);
 
   useEffect(() => {
@@ -1365,16 +1368,23 @@ function VinnieViewApp() {
           setWorkspace(mergedCloudWorkspace);
           setDrawingsRevision((r) => r + 1);
 
-          if (cloudPortfolio.exists) {
+          const currentLocalPortfolio =
+            portfolioRef.current.length > 0 ? portfolioRef.current : localPortfolioSnapshot;
+          if (cloudPortfolio.exists && cloudPortfolio.holdings.length > 0) {
+            explicitEmptyPortfolioRef.current = false;
+            portfolioRef.current = cloudPortfolio.holdings;
             setPortfolio(cloudPortfolio.holdings);
-          } else if (localPortfolioSnapshot.length > 0) {
+          } else if (currentLocalPortfolio.length > 0) {
+            explicitEmptyPortfolioRef.current = false;
+            portfolioRef.current = currentLocalPortfolio;
             await saveCloudPortfolioHoldings(
               nextUser.uid,
-              localPortfolioSnapshot,
+              currentLocalPortfolio,
               mergedCloudWorkspace
             );
-            setPortfolio(localPortfolioSnapshot);
+            setPortfolio(currentLocalPortfolio);
           } else {
+            portfolioRef.current = [];
             setPortfolio([]);
           }
 
@@ -1512,6 +1522,12 @@ function VinnieViewApp() {
           displaySaveTimerRef.current = null;
         }
         inFlightMetaWritesRef.current = 0;
+        if (portfolioSaveTimerRef.current !== null) {
+          window.clearTimeout(portfolioSaveTimerRef.current);
+          portfolioSaveTimerRef.current = null;
+        }
+        inFlightPortfolioWritesRef.current = 0;
+        explicitEmptyPortfolioRef.current = false;
         pendingMetaSyncRef.current = false;
         pendingDisplaySyncRef.current = null;
         pendingWatchlistAddsRef.current.clear();
@@ -1719,8 +1735,22 @@ function VinnieViewApp() {
     const unsubscribe = subscribeToPortfolioHoldings(
       user.uid,
       (remoteHoldings) => {
-        if (areHoldingsEqual(portfolioRef.current, remoteHoldings)) return;
-        setPortfolio(remoteHoldings);
+        const { holdings: reconciled, acceptedRemote } = reconcileRemotePortfolioHoldings(
+          portfolioRef.current,
+          remoteHoldings,
+          {
+            allowEmptyRemote: explicitEmptyPortfolioRef.current,
+            hasPendingLocalWrite:
+              portfolioSaveTimerRef.current !== null || inFlightPortfolioWritesRef.current > 0,
+          }
+        );
+        if (!acceptedRemote) return;
+        if (areHoldingsEqual(portfolioRef.current, reconciled)) return;
+        if (reconciled.length > 0) {
+          explicitEmptyPortfolioRef.current = false;
+        }
+        portfolioRef.current = reconciled;
+        setPortfolio(reconciled);
         setSaveStatus('synced');
       },
       (err) => {
@@ -1878,7 +1908,7 @@ function VinnieViewApp() {
   }, []);
 
   // Debounced cloud sync for portfolio holdings
-  const scheduleCloudPortfolioSave = useCallback((nextHoldings: PortfolioHolding[]) => {
+  const scheduleCloudPortfolioSave = useCallback(() => {
     const currentUser = userRef.current;
     if (!currentUser) {
       setSaveStatus('local');
@@ -1891,16 +1921,24 @@ function VinnieViewApp() {
     }
     portfolioSaveTimerRef.current = window.setTimeout(async () => {
       portfolioSaveTimerRef.current = null;
+      const activeUser = userRef.current;
+      if (!activeUser) return;
+      inFlightPortfolioWritesRef.current += 1;
       try {
         await saveCloudPortfolioHoldings(
-          currentUser.uid,
-          nextHoldings,
-          workspaceRef.current
+          activeUser.uid,
+          portfolioRef.current,
+          workspaceRef.current,
+          { allowEmpty: explicitEmptyPortfolioRef.current }
         );
-        setSaveStatus('synced');
+        if (portfolioSaveTimerRef.current === null && inFlightPortfolioWritesRef.current <= 1) {
+          setSaveStatus('synced');
+        }
       } catch (err) {
         console.error('Failed to sync portfolio holdings:', err);
         setSaveStatus('error');
+      } finally {
+        inFlightPortfolioWritesRef.current = Math.max(0, inFlightPortfolioWritesRef.current - 1);
       }
     }, 300);
   }, []);
@@ -1923,11 +1961,12 @@ function VinnieViewApp() {
 
   const updatePortfolio = useCallback(
     (updater: (prev: PortfolioHolding[]) => PortfolioHolding[]) => {
-      setPortfolio((prev) => {
-        const next = sanitizeHoldingsList(updater(prev));
-        scheduleCloudPortfolioSave(next);
-        return next;
-      });
+      const next = sanitizeHoldingsList(updater(portfolioRef.current));
+      explicitEmptyPortfolioRef.current = next.length === 0;
+      portfolioRef.current = next;
+      saveLocalPortfolio(next, { allowEmpty: explicitEmptyPortfolioRef.current });
+      setPortfolio(next);
+      scheduleCloudPortfolioSave();
     },
     [scheduleCloudPortfolioSave]
   );

@@ -1,10 +1,30 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Clock, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
 import type { GiphyMediaType, GiphySearchItem } from '../types/trading';
-import { EMOJI_CATEGORIES } from '../utils/customOverlays';
+import type {
+  EmojiCatalogCategoryId,
+  EmojiCatalogItem,
+} from '../utils/emojiCatalog';
 import { getChartMarkerLabel, normalizeChartMarkerSymbol } from '../utils/chartMarkerIcons';
 import { isValidGiphyMediaUrl } from '../utils/storage';
 import { ChartMarkerIcon } from './ChartMarkerIcon';
+
+type EmojiCatalogModule = typeof import('../utils/emojiCatalog');
+type IconPickerCategoryTab = 'trading' | 'recent' | 'smileys' | 'symbols' | 'animals';
+
+let cachedEmojiCatalogModule: EmojiCatalogModule | null = null;
+
+const ICON_CATEGORY_TABS: readonly {
+  id: IconPickerCategoryTab;
+  label: string;
+  fullLabel: string;
+}[] = [
+  { id: 'trading', label: 'Trading', fullLabel: 'Trading & Crypto' },
+  { id: 'recent', label: 'Recent', fullLabel: 'Recently Used' },
+  { id: 'smileys', label: 'Smileys', fullLabel: 'Smileys & Gestures' },
+  { id: 'symbols', label: 'Symbols', fullLabel: 'Symbols & Objects' },
+  { id: 'animals', label: 'Nature', fullLabel: 'Animals & Nature' },
+];
 
 const GIPHY_PRESETS = [
   'bullish',
@@ -110,6 +130,14 @@ export function EmojiPickerPopover({
   const normalizedSelected = normalizeChartMarkerSymbol(selectedEmoji);
 
   const [activeTab, setActiveTab] = useState<'icons' | 'gifs'>('icons');
+  const [iconCategory, setIconCategory] = useState<IconPickerCategoryTab>('trading');
+  const [iconSearchInput, setIconSearchInput] = useState('');
+  const [catalogModule, setCatalogModule] = useState<EmojiCatalogModule | null>(
+    () => cachedEmojiCatalogModule
+  );
+  const [hoveredIcon, setHoveredIcon] = useState<{ symbol: string; name: string } | null>(null);
+  const iconSearchRef = useRef<HTMLInputElement>(null);
+
   const [mediaType, setMediaType] = useState<GiphyMediaType>('sticker');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -122,6 +150,51 @@ export function EmojiPickerPopover({
   const [apiConfigured, setApiConfigured] = useState(true);
   const [apiMessage, setApiMessage] = useState<string | null>(null);
   const [fetchNonce, setFetchNonce] = useState(0);
+
+  // Lazy-load the full Fluent 3D emoji catalog on demand when Icons tab opens
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'icons' || catalogModule) return;
+    let cancelled = false;
+    import('../utils/emojiCatalog')
+      .then((mod) => {
+        cachedEmojiCatalogModule = mod;
+        if (!cancelled) {
+          setCatalogModule(mod);
+        }
+      })
+      .catch(() => {
+        // Ignore dynamic import error; recent/fallback controls still work
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeTab, catalogModule]);
+
+  const iconSearchQuery = iconSearchInput.trim();
+
+  const filteredCatalogItems = useMemo<EmojiCatalogItem[]>(() => {
+    if (!catalogModule) return [];
+    if (iconSearchQuery) {
+      return catalogModule.searchEmojiCatalog(iconSearchQuery, 'all');
+    }
+    if (iconCategory === 'recent') {
+      return recentEmojis.map((symbol) => {
+        const canonical = normalizeChartMarkerSymbol(symbol);
+        const match =
+          catalogModule.getCatalogItemBySymbol(canonical) ??
+          catalogModule.getCatalogItemBySymbol(symbol);
+        return (
+          match ?? {
+            symbol: canonical,
+            name: getChartMarkerLabel(canonical),
+            keywords: [],
+            category: 'trading' as EmojiCatalogCategoryId,
+          }
+        );
+      });
+    }
+    return [...catalogModule.getCatalogItemsByCategory(iconCategory)];
+  }, [catalogModule, iconSearchQuery, iconCategory, recentEmojis]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -283,9 +356,7 @@ export function EmojiPickerPopover({
       role="dialog"
       aria-label="Chart annotation icons and GIFs picker"
       data-testid="emoji-picker-popover"
-      className={`absolute -top-24 left-11 z-40 flex max-h-[min(540px,calc(100vh-190px))] flex-col overflow-hidden rounded-md border border-[#2a2e39] bg-[#131722] shadow-2xl transition-[width] duration-150 ${
-        activeTab === 'gifs' ? 'w-[324px]' : 'w-[268px]'
-      }`}
+      className="absolute -top-24 left-11 z-40 flex max-h-[min(540px,calc(100vh-190px))] w-[324px] flex-col overflow-hidden rounded-md border border-[#2a2e39] bg-[#131722] shadow-2xl"
     >
       {/* Top Segmented Tab Bar: Icons | GIFs */}
       <div className="border-b border-[#2a2e39] px-2.5 pt-2 pb-2">
@@ -326,65 +397,211 @@ export function EmojiPickerPopover({
       </div>
 
       {activeTab === 'icons' ? (
-        <div className="overflow-y-auto p-2.5">
-          {recentEmojis.length > 0 && (
-            <div className="mb-2.5 border-b border-[#2a2e39] pb-2" data-testid="recent-emojis-section">
-              <div className="mb-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
-                Recently Used
-              </div>
-              <div className="grid grid-cols-8 gap-1">
-                {recentEmojis.map((emoji) => {
-                  const label = getChartMarkerLabel(emoji);
-                  const isSelected = normalizeChartMarkerSymbol(emoji) === normalizedSelected;
-                  return (
-                    <button
-                      key={`recent-${emoji}`}
-                      type="button"
-                      title={label}
-                      aria-label={`Place ${label} marker`}
-                      aria-pressed={isSelected}
-                      onClick={() => onSelectEmoji(emoji)}
-                      className={`flex h-7 w-7 items-center justify-center rounded transition-transform duration-150 hover:scale-105 hover:bg-[#1e222d] focus-visible:outline-2 focus-visible:outline-[#2962ff] ${
-                        isSelected ? 'bg-[#2962ff]/20 ring-1 ring-[#2962ff]/70' : ''
-                      }`}
-                    >
-                      <ChartMarkerIcon symbol={emoji} size={18} />
-                    </button>
-                  );
-                })}
-              </div>
+        <div className="flex min-h-0 flex-1 flex-col" data-testid="icons-picker-panel">
+          {/* Search Input & Compact Category Tabs */}
+          <div className="space-y-2 border-b border-[#2a2e39] p-2.5">
+            <div className="relative flex items-center">
+              <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[#787b86]" />
+              <label htmlFor="emoji-catalog-search-input" className="sr-only">
+                Search chart emojis and icons
+              </label>
+              <input
+                ref={iconSearchRef}
+                id="emoji-catalog-search-input"
+                data-testid="emoji-search-input"
+                type="text"
+                value={iconSearchInput}
+                onChange={(e) => setIconSearchInput(e.target.value)}
+                placeholder="Search emojis (rocket, bull, target...)"
+                className="h-7 w-full rounded border border-[#2a2e39] bg-[#0b0e11] pl-7 pr-6 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
+              />
+              {iconSearchInput && (
+                <button
+                  type="button"
+                  aria-label="Clear emoji search"
+                  onClick={() => {
+                    setIconSearchInput('');
+                    iconSearchRef.current?.focus();
+                  }}
+                  className="absolute right-1.5 text-[#787b86] hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
             </div>
-          )}
 
-          <div className="space-y-2.5">
-            {EMOJI_CATEGORIES.map((category) => (
-              <div key={category.id}>
-                <div className="mb-1.5 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
-                  {category.label}
-                </div>
-                <div className="grid grid-cols-6 gap-1">
-                  {category.items.map((emoji) => {
-                    const label = getChartMarkerLabel(emoji);
-                    const isSelected = normalizeChartMarkerSymbol(emoji) === normalizedSelected;
-                    return (
-                      <button
-                        key={`${category.id}-${emoji}`}
-                        type="button"
-                        title={label}
-                        aria-label={`Select ${label}`}
-                        aria-pressed={isSelected}
-                        onClick={() => onSelectEmoji(emoji)}
-                        className={`flex h-9 w-9 items-center justify-center rounded transition-transform duration-150 hover:scale-105 hover:bg-[#1e222d] focus-visible:outline-2 focus-visible:outline-[#2962ff] ${
-                          isSelected ? 'bg-[#2962ff]/20 ring-1 ring-[#2962ff]/70' : ''
-                        }`}
-                      >
-                        <ChartMarkerIcon symbol={emoji} size={22} />
-                      </button>
-                    );
-                  })}
-                </div>
+            <div
+              role="tablist"
+              aria-label="Emoji categories"
+              className="grid grid-cols-5 gap-0.5 rounded bg-[#0b0e11] p-0.5"
+            >
+              {ICON_CATEGORY_TABS.map((tab) => {
+                const isActive = !iconSearchQuery && iconCategory === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    data-testid={`emoji-cat-${tab.id}`}
+                    aria-selected={isActive}
+                    title={tab.fullLabel}
+                    onClick={() => {
+                      setIconCategory(tab.id);
+                      if (iconSearchInput) setIconSearchInput('');
+                    }}
+                    className={`rounded px-1 py-1 text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                      isActive
+                        ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                        : 'text-[#868993] hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Scrollable Emoji Grid */}
+          <div className="min-h-[220px] max-h-[340px] flex-1 overflow-y-auto p-2.5">
+            {!catalogModule ? (
+              <div className="grid grid-cols-7 gap-1" aria-busy="true" aria-label="Loading emojis">
+                {Array.from({ length: 28 }).map((_, idx) => (
+                  <div
+                    key={`emoji-skel-${idx}`}
+                    className="h-9 w-9 animate-pulse rounded bg-[#1e222d]/70"
+                  />
+                ))}
               </div>
-            ))}
+            ) : (
+              <>
+                {/* Quick Recently Used strip when viewing pinned Trading & Crypto */}
+                {!iconSearchQuery && iconCategory === 'trading' && recentEmojis.length > 0 && (
+                  <div
+                    className="mb-2.5 border-b border-[#2a2e39] pb-2"
+                    data-testid="recent-emojis-section"
+                  >
+                    <div className="mb-1.5 flex items-center gap-1 text-[10px] font-semibold tracking-wider text-[#787b86] uppercase">
+                      <Clock className="h-2.5 w-2.5" />
+                      <span>Recently Used</span>
+                    </div>
+                    <div className="grid grid-cols-8 gap-1">
+                      {recentEmojis.slice(0, 8).map((emoji) => {
+                        const canonical = normalizeChartMarkerSymbol(emoji);
+                        const catalogMatch =
+                          catalogModule.getCatalogItemBySymbol(canonical) ??
+                          catalogModule.getCatalogItemBySymbol(emoji);
+                        const label = catalogMatch?.name ?? getChartMarkerLabel(canonical);
+                        const isSelected = canonical === normalizedSelected;
+                        return (
+                          <button
+                            key={`recent-${emoji}`}
+                            type="button"
+                            title={label}
+                            aria-label={`Place ${label} marker`}
+                            aria-pressed={isSelected}
+                            onMouseEnter={() => setHoveredIcon({ symbol: canonical, name: label })}
+                            onMouseLeave={() => setHoveredIcon(null)}
+                            onClick={() => onSelectEmoji(canonical)}
+                            className={`flex h-8 w-8 items-center justify-center rounded transition-transform duration-150 hover:scale-110 hover:bg-[#1e222d] focus-visible:outline-2 focus-visible:outline-[#2962ff] ${
+                              isSelected ? 'bg-[#2962ff]/20 ring-1 ring-[#2962ff]/70' : ''
+                            }`}
+                          >
+                            <ChartMarkerIcon symbol={canonical} size={20} labelOverride={label} />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Section Header */}
+                <div className="mb-1.5 flex items-center justify-between text-[10px] text-[#787b86]">
+                  <span className="font-semibold tracking-wider uppercase">
+                    {iconSearchQuery
+                      ? `Search · "${iconSearchQuery}"`
+                      : ICON_CATEGORY_TABS.find((t) => t.id === iconCategory)?.fullLabel ??
+                        'Trading & Crypto'}
+                  </span>
+                  <span className="font-mono tabular-nums">{filteredCatalogItems.length}</span>
+                </div>
+
+                {filteredCatalogItems.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center rounded border border-[#2a2e39] bg-[#0b0e11] px-3 py-7 text-center">
+                    <p className="text-xs text-[#868993]">
+                      {iconSearchQuery
+                        ? `No emojis matched "${iconSearchQuery}".`
+                        : 'No recently used emojis yet.'}
+                    </p>
+                    {iconSearchQuery ? (
+                      <button
+                        type="button"
+                        onClick={() => setIconSearchInput('')}
+                        className="mt-2 text-[11px] font-medium text-[#5b8cff] hover:underline"
+                      >
+                        Clear search
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setIconCategory('trading')}
+                        className="mt-2 text-[11px] font-medium text-[#5b8cff] hover:underline"
+                      >
+                        Browse Trading &amp; Crypto
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-7 gap-1">
+                    {filteredCatalogItems.map((item) => {
+                      const canonical = normalizeChartMarkerSymbol(item.symbol);
+                      const isSelected = canonical === normalizedSelected;
+                      return (
+                        <button
+                          key={`${item.category}-${item.symbol}`}
+                          type="button"
+                          title={item.name}
+                          aria-label={`Select ${item.name}`}
+                          aria-pressed={isSelected}
+                          onMouseEnter={() =>
+                            setHoveredIcon({ symbol: canonical, name: item.name })
+                          }
+                          onMouseLeave={() => setHoveredIcon(null)}
+                          onClick={() => onSelectEmoji(canonical)}
+                          className={`flex h-9 w-9 items-center justify-center rounded transition-transform duration-150 hover:scale-110 hover:bg-[#1e222d] focus-visible:outline-2 focus-visible:outline-[#2962ff] ${
+                            isSelected ? 'bg-[#2962ff]/20 ring-1 ring-[#2962ff]/70' : ''
+                          }`}
+                        >
+                          <ChartMarkerIcon
+                            symbol={canonical}
+                            size={24}
+                            labelOverride={item.name}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Subtle Hover Preview Footer */}
+          <div className="flex h-8 items-center justify-between border-t border-[#2a2e39] bg-[#0b0e11]/80 px-2.5 text-[11px] text-[#787b86]">
+            {hoveredIcon ? (
+              <div className="flex min-w-0 items-center gap-1.5">
+                <ChartMarkerIcon
+                  symbol={hoveredIcon.symbol}
+                  size={18}
+                  labelOverride={hoveredIcon.name}
+                  loading="eager"
+                />
+                <span className="truncate font-medium text-[#d1d4dc]">{hoveredIcon.name}</span>
+              </div>
+            ) : (
+              <span className="text-[10px]">Click any sticker, then click chart</span>
+            )}
+            <span className="shrink-0 text-[10px] font-medium text-[#5d606b]">Fluent 3D</span>
           </div>
         </div>
       ) : (

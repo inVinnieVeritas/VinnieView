@@ -188,6 +188,10 @@ export interface EmojiMarkerExtendData {
   symbol: string;
   fontSize: number;
   color: string;
+  rotation?: number;
+  flipX?: boolean;
+  opacity?: number;
+  label?: string;
 }
 
 export interface GifMarkerExtendData {
@@ -199,6 +203,8 @@ export interface GifMarkerExtendData {
   width: number;
   aspectRatio: number;
   opacity: number;
+  rotation?: number;
+  flipX?: boolean;
 }
 
 export interface SerializedPoint {

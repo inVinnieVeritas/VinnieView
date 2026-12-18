@@ -15,10 +15,13 @@ import {
   deleteTransactionFromHolding,
   escapeCsvCell,
   formatCompactHoldingQuantity,
+  formatTransactionDateTime,
+  getChronologicalTransactionsForHolding,
   getEffectiveTransactionsForHolding,
   mergeHoldings,
   normalizePortfolioMatchKey,
   recalculateFromTransactions,
+  reconcileRemotePortfolioHoldings,
   resolveWatchlistHoldingBadge,
   sanitizeHolding,
   sanitizeHoldingsList,
@@ -521,6 +524,112 @@ describe('Portfolio & Holdings utilities', () => {
     assert.equal(esFutBadge.tooltip, 'In Portfolio: 2 ES1! ($12,000.00)');
     // And ES=F still does not collide with ES1!
     assert.equal(resolveWatchlistHoldingBadge('ES=F', lookupWithFuture), null);
+  });
+
+  it('formats transaction timestamps as DD/MM/YYYY HH:mm and orders per-asset history newest-first', () => {
+    assert.equal(formatTransactionDateTime(0), 'Legacy / Initial');
+    assert.equal(formatTransactionDateTime(NaN), 'Legacy / Initial');
+
+    const localSample = new Date(2026, 2, 5, 9, 7, 0, 0).getTime(); // 05/03/2026 09:07 local
+    assert.equal(formatTransactionDateTime(localSample), '05/03/2026 09:07');
+
+    const newerTs = new Date(2026, 11, 18, 14, 35, 0, 0).getTime(); // 18/12/2026 14:35 local
+    const holding: PortfolioHolding = {
+      id: 'h_nvda',
+      symbol: 'NVDA',
+      assetType: 'stock',
+      quantity: 3,
+      avgBuyPrice: 120,
+      currency: 'USD',
+      transactions: [
+        { id: 'tx_old', type: 'buy', quantity: 1, price: 100, fee: 0, date: localSample, notes: 'First lot' },
+        { id: 'tx_new', type: 'buy', quantity: 2, price: 130, fee: 0, date: newerTs, notes: 'Added on dip' },
+      ],
+    };
+
+    const ordered = getChronologicalTransactionsForHolding(holding);
+    assert.equal(ordered.length, 2);
+    assert.equal(ordered[0].transaction.id, 'tx_new');
+    assert.equal(ordered[1].transaction.id, 'tx_old');
+
+    // CSV includes both formatted local DD/MM/YYYY HH:mm and UTC ISO timestamp + Record Type
+    const csv = buildTransactionsCsv([holding]);
+    assert.ok(csv.includes('Date & Time,Date (UTC),Asset,Symbol,Side,Quantity,Price,Fee,Currency,Total,Record Type,Notes'));
+    assert.ok(csv.includes('18/12/2026 14:35'));
+    assert.ok(csv.includes('05/03/2026 09:07'));
+    assert.ok(csv.includes('Recorded'));
+  });
+
+  it('upgrades Legacy / Initial holdings safely and protects transactions against stale or empty remote syncs', () => {
+    const legacyHolding: PortfolioHolding = {
+      id: 'h_legacy',
+      symbol: 'NVDA',
+      assetType: 'stock',
+      quantity: 1,
+      avgBuyPrice: 110,
+      currency: 'USD',
+    };
+
+    const legacyRows = getChronologicalTransactionsForHolding(legacyHolding);
+    assert.equal(legacyRows.length, 1);
+    assert.equal(legacyRows[0].isLegacySynthetic, true);
+    assert.equal(formatTransactionDateTime(legacyRows[0].transaction.date), 'Legacy / Initial');
+
+    // Editing the legacy synthetic row persists a real timestamped transaction without dropping the holding
+    const backdatedMs = new Date(2025, 4, 10, 15, 30, 0, 0).getTime();
+    const upgraded = updateTransactionInHolding(legacyHolding, 'legacy_h_legacy', {
+      type: 'buy',
+      quantity: 1,
+      price: 112,
+      fee: 2,
+      date: backdatedMs,
+      notes: 'Backdated fill',
+    });
+    assert.ok(upgraded);
+    assert.equal(upgraded.transactions?.length, 1);
+    assert.equal(upgraded.transactions?.[0].date, backdatedMs);
+    assert.equal(upgraded.avgBuyPrice, 114);
+
+    // Guard against empty remote snapshot wiping populated local holdings
+    const blockedEmpty = reconcileRemotePortfolioHoldings([upgraded], [], {
+      allowEmptyRemote: false,
+      hasPendingLocalWrite: false,
+    });
+    assert.equal(blockedEmpty.acceptedRemote, false);
+    assert.equal(blockedEmpty.holdings.length, 1);
+
+    // Guard against stale remote snapshot overwriting while a local save is pending
+    const blockedPending = reconcileRemotePortfolioHoldings([upgraded], [legacyHolding], {
+      allowEmptyRemote: false,
+      hasPendingLocalWrite: true,
+    });
+    assert.equal(blockedPending.acceptedRemote, false);
+    assert.equal(blockedPending.holdings[0].transactions?.length, 1);
+
+    // Intentional empty state allowed only when explicitly flagged
+    const allowedEmpty = reconcileRemotePortfolioHoldings([upgraded], [], {
+      allowEmptyRemote: true,
+      hasPendingLocalWrite: false,
+    });
+    assert.equal(allowedEmpty.acceptedRemote, true);
+    assert.equal(allowedEmpty.holdings.length, 0);
+
+    // Transaction-preserving mergeHoldings combines missing local fills on matching holding IDs
+    const secondLotMs = new Date(2025, 5, 1, 10, 0, 0, 0).getTime();
+    const localWithExtraTx = addTransactionToHolding(upgraded, {
+      type: 'buy',
+      quantity: 2,
+      price: 120,
+      fee: 0,
+      date: secondLotMs,
+    });
+    assert.ok(localWithExtraTx);
+    const merged = mergeHoldings([upgraded], [localWithExtraTx]);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].transactions?.length, 2);
+    assert.equal(merged[0].quantity, 3);
+    // (1 * 114 + 2 * 120) / 3 = 354 / 3 = 118
+    assert.equal(merged[0].avgBuyPrice, 118);
   });
 });
 

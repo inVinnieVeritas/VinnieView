@@ -278,6 +278,18 @@ export interface EffectiveTransactionRow {
   isLegacySynthetic: boolean;
 }
 
+export function formatTransactionDateTime(tsMs: number): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) {
+    return 'Legacy / Initial';
+  }
+  const d = new Date(tsMs);
+  if (!Number.isFinite(d.getTime())) {
+    return 'Legacy / Initial';
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 /**
  * Returns the effective transaction list for a holding.
  * Legacy holdings without a transactions array seamlessly surface as an initial Buy entry.
@@ -314,6 +326,20 @@ export function getEffectiveTransactionsForHolding(
       isLegacySynthetic: true,
     },
   ];
+}
+
+/**
+ * Returns effective transactions for a single holding sorted newest-first,
+ * keeping legacy un-timestamped entries (date === 0) cleanly at the bottom.
+ */
+export function getChronologicalTransactionsForHolding(
+  holding: PortfolioHolding
+): EffectiveTransactionRow[] {
+  return getEffectiveTransactionsForHolding(holding).sort((a, b) => {
+    const diff = b.transaction.date - a.transaction.date;
+    if (diff !== 0) return diff;
+    return b.transaction.id.localeCompare(a.transaction.id);
+  });
 }
 
 /**
@@ -763,6 +789,49 @@ export function computePortfolioDashboardSummary(
   };
 }
 
+function mergeHoldingTransactions(
+  cloudHolding: PortfolioHolding,
+  localHolding: PortfolioHolding
+): PortfolioHolding {
+  const cloudTxs = cloudHolding.transactions ?? [];
+  const localTxs = localHolding.transactions ?? [];
+  if (cloudTxs.length === 0 && localTxs.length === 0) {
+    return cloudHolding;
+  }
+
+  const byTxId = new Map<string, PortfolioTransaction>();
+  for (const tx of cloudTxs) {
+    byTxId.set(tx.id, tx);
+  }
+  let addedLocal = false;
+  for (const tx of localTxs) {
+    if (!byTxId.has(tx.id)) {
+      byTxId.set(tx.id, tx);
+      addedLocal = true;
+    }
+  }
+
+  if (!addedLocal) {
+    return cloudHolding;
+  }
+
+  const mergedTxs = sanitizeTransactionsList(Array.from(byTxId.values()));
+  const calc = recalculateFromTransactions(mergedTxs);
+  if (calc.quantity <= ZERO_QTY_EPSILON) {
+    return cloudHolding;
+  }
+
+  return (
+    sanitizeHolding({
+      ...cloudHolding,
+      quantity: calc.quantity,
+      avgBuyPrice: calc.avgBuyPrice,
+      realizedPnl: calc.realizedPnl,
+      transactions: mergedTxs,
+    }) ?? cloudHolding
+  );
+}
+
 export function mergeHoldings(
   cloud: PortfolioHolding[],
   local: PortfolioHolding[]
@@ -776,14 +845,43 @@ export function mergeHoldings(
   }
 
   for (const h of local) {
+    const existingById = byId.get(h.id);
+    if (existingById) {
+      byId.set(h.id, mergeHoldingTransactions(existingById, h));
+      continue;
+    }
     const sig = `${h.symbol}|${h.assetType}|${h.quantity}|${h.avgBuyPrice}`;
-    if (!byId.has(h.id) && !existingKeys.has(sig)) {
+    if (!existingKeys.has(sig)) {
       byId.set(h.id, h);
       existingKeys.add(sig);
     }
   }
 
   return Array.from(byId.values()).slice(0, MAX_PORTFOLIO_HOLDINGS);
+}
+
+export interface ReconcileRemotePortfolioOptions {
+  allowEmptyRemote?: boolean;
+  hasPendingLocalWrite?: boolean;
+}
+
+/**
+ * Safely reconciles an incoming cloud portfolio snapshot against current local holdings.
+ * Never allows an empty or stale remote snapshot to wipe populated local holdings or
+ * drop newly logged transactions while a local save is pending or in flight.
+ */
+export function reconcileRemotePortfolioHoldings(
+  localHoldings: PortfolioHolding[],
+  remoteHoldings: PortfolioHolding[],
+  options: ReconcileRemotePortfolioOptions = {}
+): { holdings: PortfolioHolding[]; acceptedRemote: boolean } {
+  if (options.hasPendingLocalWrite) {
+    return { holdings: localHoldings, acceptedRemote: false };
+  }
+  if (remoteHoldings.length === 0 && localHoldings.length > 0 && !options.allowEmptyRemote) {
+    return { holdings: localHoldings, acceptedRemote: false };
+  }
+  return { holdings: remoteHoldings, acceptedRemote: true };
 }
 
 export function formatQuantity(qty: number): string {
@@ -1065,15 +1163,17 @@ export function buildAssetsCsv(
 
 export function buildTransactionsCsv(holdings: PortfolioHolding[]): string {
   const headers = [
+    'Date & Time',
     'Date (UTC)',
     'Asset',
     'Symbol',
-    'Type',
+    'Side',
     'Quantity',
     'Price',
     'Fee',
     'Currency',
     'Total',
+    'Record Type',
     'Notes',
   ];
 
@@ -1081,15 +1181,21 @@ export function buildTransactionsCsv(holdings: PortfolioHolding[]): string {
     .flatMap((h) => getEffectiveTransactionsForHolding(h))
     .sort((a, b) => b.transaction.date - a.transaction.date);
 
-  const lines = allRows.map(({ symbol, currency, transaction }) => {
+  const lines = allRows.map(({ symbol, currency, transaction, isLegacySynthetic }) => {
     const total =
       transaction.type === 'buy'
         ? transaction.quantity * transaction.price + transaction.fee
-        : transaction.quantity * transaction.price - transaction.fee;
-    const dateStr =
-      transaction.date > 0 ? new Date(transaction.date).toISOString() : 'Initial Position';
+        : Math.max(0, transaction.quantity * transaction.price - transaction.fee);
+    const isLegacy = isLegacySynthetic || transaction.date <= 0;
+    const localDateTime = isLegacy
+      ? 'Legacy / Initial'
+      : formatTransactionDateTime(transaction.date);
+    const utcDateStr = isLegacy ? 'Initial Position' : new Date(transaction.date).toISOString();
+    const recordType = isLegacy ? 'Legacy / Initial' : 'Recorded';
+
     return [
-      dateStr,
+      localDateTime,
+      utcDateStr,
       formatSymbolDisplay(symbol),
       symbol,
       transaction.type.toUpperCase(),
@@ -1098,6 +1204,7 @@ export function buildTransactionsCsv(holdings: PortfolioHolding[]): string {
       transaction.fee,
       currency,
       Number(total.toFixed(4)),
+      recordType,
       transaction.notes ?? '',
     ]
       .map(escapeCsvCell)
@@ -1117,9 +1224,30 @@ export function loadLocalPortfolio(): PortfolioHolding[] {
   }
 }
 
-export function saveLocalPortfolio(holdings: PortfolioHolding[]): void {
+export interface SaveLocalPortfolioOptions {
+  allowEmpty?: boolean;
+}
+
+export function saveLocalPortfolio(
+  holdings: PortfolioHolding[],
+  options?: SaveLocalPortfolioOptions
+): void {
   try {
-    window.localStorage.setItem(LOCAL_PORTFOLIO_KEY, JSON.stringify(holdings));
+    const clean = sanitizeHoldingsList(holdings);
+    if (clean.length === 0 && !options?.allowEmpty) {
+      const existingRaw = window.localStorage.getItem(LOCAL_PORTFOLIO_KEY);
+      if (existingRaw) {
+        try {
+          const existing = sanitizeHoldingsList(JSON.parse(existingRaw));
+          if (existing.length > 0) {
+            return;
+          }
+        } catch {
+          // Existing entry corrupted; safe to overwrite
+        }
+      }
+    }
+    window.localStorage.setItem(LOCAL_PORTFOLIO_KEY, JSON.stringify(clean));
   } catch {
     // Ignore storage quota errors
   }

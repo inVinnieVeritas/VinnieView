@@ -677,9 +677,14 @@ export async function loadCloudPortfolio(uid: string): Promise<CloudPortfolioLoa
   return { exists: true, holdings };
 }
 
+export interface SaveCloudPortfolioOptions {
+  allowEmpty?: boolean;
+}
+
 /**
  * Live cross-device listener for /users/{uid}/portfolio/holdings.
- * Ignores snapshots triggered by local pending writes to prevent echo re-renders.
+ * Ignores snapshots triggered by local pending writes or empty offline cache misses
+ * so stale/empty responses never overwrite loaded holdings and transactions.
  */
 export function subscribeToPortfolioHoldings(
   uid: string,
@@ -692,6 +697,7 @@ export function subscribeToPortfolioHoldings(
     (snapshot) => {
       if (snapshot.metadata.hasPendingWrites) return;
       if (!snapshot.exists()) {
+        if (snapshot.metadata.fromCache) return;
         onRemoteHoldings([]);
         return;
       }
@@ -699,6 +705,7 @@ export function subscribeToPortfolioHoldings(
       const cleaned = Array.isArray(data.holdings)
         ? sanitizeHoldingsList(data.holdings)
         : [];
+      if (cleaned.length === 0 && snapshot.metadata.fromCache) return;
       onRemoteHoldings(cleaned);
     },
     (error) => {
@@ -710,7 +717,8 @@ export function subscribeToPortfolioHoldings(
 export async function saveCloudPortfolioHoldings(
   uid: string,
   holdings: PortfolioHolding[],
-  workspaceFallback: WorkspaceState
+  workspaceFallback: WorkspaceState,
+  options?: SaveCloudPortfolioOptions
 ): Promise<void> {
   if (!isAuthenticatedOwner(uid)) return;
   const userRef = doc(db, 'users', uid);
@@ -755,6 +763,15 @@ export async function saveCloudPortfolioHoldings(
   }
 
   if (existingSnap.exists()) {
+    if (cleaned.length === 0 && !options?.allowEmpty) {
+      const existingData = existingSnap.data();
+      const existingHoldings = Array.isArray(existingData?.holdings)
+        ? sanitizeHoldingsList(existingData.holdings)
+        : [];
+      if (existingHoldings.length > 0) {
+        return;
+      }
+    }
     try {
       await updateDoc(
         portfolioRef,

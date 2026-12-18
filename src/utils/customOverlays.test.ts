@@ -305,4 +305,129 @@ describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', (
       null
     );
   });
+
+  it('sanitizes, normalizes, and clones TradingView sticker transforms (size 16-240, rotation, flipX, opacity) with legacy backward compatibility', async () => {
+    const {
+      normalizeStickerRotation,
+      sanitizeEmojiExtendData,
+    } = await import('./storage');
+
+    assert.equal(normalizeStickerRotation(0), 0);
+    assert.equal(normalizeStickerRotation(360), 0);
+    assert.equal(normalizeStickerRotation(-45), 315);
+    assert.equal(normalizeStickerRotation(405), 45);
+    assert.equal(normalizeStickerRotation(Number.NaN), 0);
+
+    // Transformed emojiMarker clamps size (16..240), normalizes rotation, preserves flipX & opacity
+    const transformedEmoji = sanitizeDrawing({
+      id: 'drw_emoji_tx',
+      name: 'emojiMarker',
+      points: [{ timestamp: 1700000000000, value: 95000 }],
+      styles: { color: '#2962ff', lineStyle: 'solid', lineWidth: 2 },
+      lock: false,
+      extendData: {
+        symbol: '🚀',
+        fontSize: 320,
+        color: '#ffffff',
+        rotation: -30,
+        flipX: true,
+        opacity: 0.65,
+      },
+    });
+    assert.ok(transformedEmoji);
+    assert.deepEqual(transformedEmoji.extendData, {
+      symbol: '🚀',
+      fontSize: 240,
+      color: '#ffffff',
+      rotation: 330,
+      flipX: true,
+      opacity: 0.65,
+    });
+
+    // Minimum size clamp (16px) & omitting default rotation=0 / flipX=false / opacity=1
+    assert.deepEqual(
+      sanitizeEmojiExtendData({
+        symbol: '🎯',
+        fontSize: 8,
+        color: '#ffffff',
+        rotation: 360,
+        flipX: false,
+        opacity: 1,
+      }),
+      {
+        symbol: '🎯',
+        fontSize: 16,
+        color: '#ffffff',
+      }
+    );
+
+    // Cloned transformed emoji keeps rotation, flipX, opacity independently
+    const clonedEmoji = cloneDrawingWithOffset(transformedEmoji, 250);
+    assert.ok(clonedEmoji);
+    assert.deepEqual(clonedEmoji.extendData, transformedEmoji.extendData);
+    assert.notEqual(clonedEmoji.extendData, transformedEmoji.extendData);
+
+    // GIF marker preserves rotation and flipX alongside width and opacity
+    const rotatedGif = sanitizeGifExtendData({
+      giphyId: 'rotGif1',
+      url: 'https://media.giphy.com/media/rotGif1/200.gif',
+      previewUrl: 'https://media.giphy.com/media/rotGif1/100.gif',
+      title: 'Bullish Moon',
+      mediaType: 'sticker',
+      width: 150,
+      aspectRatio: 1.25,
+      opacity: 0.8,
+      rotation: 90,
+      flipX: true,
+    });
+    assert.deepEqual(rotatedGif, {
+      giphyId: 'rotGif1',
+      url: 'https://media.giphy.com/media/rotGif1/200.gif',
+      previewUrl: 'https://media.giphy.com/media/rotGif1/100.gif',
+      title: 'Bullish Moon',
+      mediaType: 'sticker',
+      width: 150,
+      aspectRatio: 1.25,
+      opacity: 0.8,
+      rotation: 90,
+      flipX: true,
+    });
+  });
+
+  it('resolves Microsoft Fluent 3D URLs with variation-selector fallback and searches the 300+ emoji catalog', async () => {
+    const {
+      emojiToCodepointHex,
+      getFluentEmojiCandidateUrls,
+    } = await import('./fluentEmoji');
+    const {
+      EMOJI_CATALOG,
+      EMOJI_CATALOG_CATEGORIES,
+      getCatalogItemsByCategory,
+      searchEmojiCatalog,
+    } = await import('./emojiCatalog');
+
+    assert.equal(emojiToCodepointHex('🚀'), '1f680');
+    assert.equal(emojiToCodepointHex('⚠️'), '26a0-fe0f');
+
+    // Legacy variation-selector-stripped warning sign upgrades cleanly to 26a0-fe0f first
+    const warnUrls = getFluentEmojiCandidateUrls('⚠');
+    assert.ok(warnUrls[0].endsWith('/26a0-fe0f.webp'));
+    assert.ok(warnUrls[1].endsWith('/26a0.webp'));
+
+    // Rich searchable catalog covers 250+ emojis across all 4 categories with Trading & Crypto pinned
+    assert.ok(EMOJI_CATALOG.length >= 250, `Expected >=250 catalog emojis, got ${EMOJI_CATALOG.length}`);
+    assert.equal(EMOJI_CATALOG_CATEGORIES[0].id, 'trading');
+
+    const tradingSymbols = new Set(getCatalogItemsByCategory('trading').map((i) => i.symbol));
+    for (const required of ['🚀', '🐂', '🐻', '💀', '🎯', '🚩', '💣', '⚠️', '💰', '👀', '🔥', '✅']) {
+      assert.ok(tradingSymbols.has(required), `Missing required trading sticker ${required}`);
+    }
+
+    const rocketMatches = searchEmojiCatalog('rocket');
+    assert.equal(rocketMatches[0]?.symbol, '🚀');
+
+    const rektMatches = searchEmojiCatalog('rekt');
+    assert.ok(rektMatches.some((item) => item.symbol === '💀'));
+  });
 });
+

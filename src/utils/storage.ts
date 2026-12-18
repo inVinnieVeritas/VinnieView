@@ -67,12 +67,17 @@ export const MAX_WATCHLIST_ITEMS = 200;
 export const MAX_DRAWINGS_PER_SYMBOL = 500;
 export const MAX_NOTE_LENGTH = 200;
 export const MAX_EMOJI_SYMBOL_LENGTH = 16;
+export const MIN_EMOJI_FONT_SIZE = 16;
+export const MAX_EMOJI_FONT_SIZE = 240;
 export const DEFAULT_EMOJI_FONT_SIZE = 24;
+export const DEFAULT_NEW_EMOJI_FONT_SIZE = 36;
 export const DEFAULT_EMOJI_COLOR = '#ffffff';
+export const DEFAULT_EMOJI_OPACITY = 1;
 export const DEFAULT_GIF_WIDTH = 120;
 export const MIN_GIF_WIDTH = 40;
 export const MAX_GIF_WIDTH = 420;
 export const DEFAULT_GIF_OPACITY = 1;
+export const MIN_STICKER_OPACITY = 0.15;
 export const GIF_OPACITY_PRESETS = [1, 0.75, 0.5, 0.25] as const;
 
 export const MAX_BRUSH_POINTS = 200;
@@ -931,6 +936,13 @@ export function resolveMacdStyle(config: MacdIndicatorConfig): ResolvedMacdStyle
   };
 }
 
+export function normalizeStickerRotation(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  const mod = Math.round(n) % 360;
+  return mod < 0 ? mod + 360 : mod;
+}
+
 export function sanitizeEmojiExtendData(raw: unknown): EmojiMarkerExtendData | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -940,7 +952,7 @@ export function sanitizeEmojiExtendData(raw: unknown): EmojiMarkerExtendData | n
 
   const rawSize = Number(obj.fontSize);
   const fontSize = Number.isFinite(rawSize)
-    ? Math.max(12, Math.min(64, Math.round(rawSize)))
+    ? Math.max(MIN_EMOJI_FONT_SIZE, Math.min(MAX_EMOJI_FONT_SIZE, Math.round(rawSize)))
     : DEFAULT_EMOJI_FONT_SIZE;
 
   const color =
@@ -948,7 +960,37 @@ export function sanitizeEmojiExtendData(raw: unknown): EmojiMarkerExtendData | n
       ? obj.color
       : DEFAULT_EMOJI_COLOR;
 
-  return { symbol, fontSize, color };
+  const result: EmojiMarkerExtendData = { symbol, fontSize, color };
+
+  if (obj.rotation !== undefined) {
+    const rotation = normalizeStickerRotation(obj.rotation);
+    if (rotation !== 0) {
+      result.rotation = rotation;
+    }
+  }
+
+  if (obj.flipX === true) {
+    result.flipX = true;
+  }
+
+  if (obj.opacity !== undefined) {
+    const rawOpacity = Number(obj.opacity);
+    if (Number.isFinite(rawOpacity)) {
+      const clamped = Math.max(
+        MIN_STICKER_OPACITY,
+        Math.min(1, Number(rawOpacity.toFixed(2)))
+      );
+      if (clamped < 1) {
+        result.opacity = clamped;
+      }
+    }
+  }
+
+  if (typeof obj.label === 'string' && obj.label.trim().length > 0) {
+    result.label = obj.label.trim().slice(0, 80);
+  }
+
+  return result;
 }
 
 export function isValidGiphyMediaUrl(rawUrl: unknown): rawUrl is string {
@@ -996,10 +1038,10 @@ export function sanitizeGifExtendData(raw: unknown): GifMarkerExtendData | null 
 
   const rawOpacity = Number(obj.opacity);
   const opacity = Number.isFinite(rawOpacity)
-    ? Math.max(0.15, Math.min(1, Number(rawOpacity.toFixed(2))))
+    ? Math.max(MIN_STICKER_OPACITY, Math.min(1, Number(rawOpacity.toFixed(2))))
     : DEFAULT_GIF_OPACITY;
 
-  return {
+  const result: GifMarkerExtendData = {
     giphyId,
     url,
     previewUrl,
@@ -1009,6 +1051,19 @@ export function sanitizeGifExtendData(raw: unknown): GifMarkerExtendData | null 
     aspectRatio,
     opacity,
   };
+
+  if (obj.rotation !== undefined) {
+    const rotation = normalizeStickerRotation(obj.rotation);
+    if (rotation !== 0) {
+      result.rotation = rotation;
+    }
+  }
+
+  if (obj.flipX === true) {
+    result.flipX = true;
+  }
+
+  return result;
 }
 
 export function sanitizeDrawing(raw: unknown): SerializedDrawing | null {

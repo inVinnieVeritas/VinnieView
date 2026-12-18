@@ -4,10 +4,13 @@ import {
   ArrowLeft,
   ArrowUp,
   ArrowUpDown,
+  ChevronDown,
   Download,
   ExternalLink,
   Eye,
   EyeOff,
+  FileSpreadsheet,
+  History,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -40,6 +43,8 @@ import {
   computeHoldingValuation,
   computePortfolioDashboardSummary,
   formatQuantity,
+  formatTransactionDateTime,
+  getChronologicalTransactionsForHolding,
   getEffectiveTransactionsForHolding,
 } from '../utils/portfolio';
 import { AssetIcon } from './AssetIcon';
@@ -104,17 +109,311 @@ function formatDeltaCell(value: number | null | undefined): React.ReactNode {
   );
 }
 
-function formatTxDate(ts: number): string {
-  if (!ts || ts <= 0) return 'Initial';
-  const d = new Date(ts);
-  return d.toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+interface AssetHistoryDrawerProps {
+  holding: PortfolioHolding;
+  displayLabel: string;
+  privacyMode: boolean;
+  confirmDeleteKey: string | null;
+  onRequestDelete: (txKey: string) => void;
+  onCancelDelete: () => void;
+  onConfirmDelete: (holdingId: string, txId: string) => void;
+  onEditTransaction: (holding: PortfolioHolding, transaction: PortfolioTransaction) => void;
+  variant: 'desktop' | 'mobile';
+}
+
+function AssetHistoryDrawer({
+  holding,
+  displayLabel,
+  privacyMode,
+  confirmDeleteKey,
+  onRequestDelete,
+  onCancelDelete,
+  onConfirmDelete,
+  onEditTransaction,
+  variant,
+}: AssetHistoryDrawerProps) {
+  const rows = useMemo(() => getChronologicalTransactionsForHolding(holding), [holding]);
+  const mask = (value: string) => (privacyMode ? '••••' : value);
+  const isSingleEntry = rows.length <= 1;
+
+  if (variant === 'desktop') {
+    return (
+      <div
+        data-testid={`asset-history-drawer-${holding.symbol}`}
+        onClick={(e) => e.stopPropagation()}
+        className="border-t border-[#1e222d] bg-[#0e121a] px-5 py-3"
+      >
+        <div className="mb-2 flex items-center justify-between text-[11px] text-[#787b86]">
+          <div className="flex items-center gap-2">
+            <span className="font-medium text-[#d1d4dc]">
+              {displayLabel} Transaction History
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums">
+              {rows.length} {rows.length === 1 ? 'entry' : 'entries'}
+            </span>
+          </div>
+          <span>Newest first</span>
+        </div>
+
+        <div className="overflow-x-auto rounded border border-[#1e222d] bg-[#0b0e11]">
+          <table className="w-full border-collapse text-left">
+            <thead>
+              <tr className="border-b border-[#1e222d] text-[10px] font-medium text-[#787b86]">
+                <th className="px-3 py-2">Side</th>
+                <th className="px-3 py-2">Date &amp; Time</th>
+                <th className="px-3 py-2 text-right">Quantity</th>
+                <th className="px-3 py-2 text-right">Exec. Price</th>
+                <th className="px-3 py-2 text-right">Total Value</th>
+                <th className="px-3 py-2">Fee / Note</th>
+                <th className="px-3 py-2 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1e222d] text-xs">
+              {rows.map((row) => {
+                const tx = row.transaction;
+                const isBuy = tx.type === 'buy';
+                const isLegacy = row.isLegacySynthetic || tx.date <= 0;
+                const pricePrec = inferPricePrecision(tx.price);
+                const total = isBuy
+                  ? tx.quantity * tx.price + tx.fee
+                  : Math.max(0, tx.quantity * tx.price - tx.fee);
+                const txKey = `${holding.id}:${tx.id}`;
+                const isConfirming = confirmDeleteKey === txKey;
+
+                return (
+                  <tr
+                    key={tx.id}
+                    data-testid={`inline-tx-row-${tx.id}`}
+                    className="transition-colors hover:bg-[#131722]"
+                  >
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <span
+                        className={`inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide ${
+                          isBuy
+                            ? 'bg-[#089981]/15 text-[#089981]'
+                            : 'bg-[#f23645]/15 text-[#f23645]'
+                        }`}
+                      >
+                        {isBuy ? 'BUY' : 'SELL'}
+                      </span>
+                    </td>
+
+                    <td className="px-3 py-2 font-mono text-[11px] tabular-nums whitespace-nowrap">
+                      {isLegacy ? (
+                        <span className="text-[#f59e0b]">Legacy / Initial</span>
+                      ) : (
+                        <span className="text-[#d1d4dc]">
+                          {formatTransactionDateTime(tx.date)}
+                        </span>
+                      )}
+                    </td>
+
+                    <td className="px-3 py-2 text-right font-mono text-[#d1d4dc] tabular-nums whitespace-nowrap">
+                      {mask(formatQuantity(tx.quantity))}
+                    </td>
+
+                    <td className="px-3 py-2 text-right font-mono text-[#d1d4dc] tabular-nums whitespace-nowrap">
+                      {formatCurrencyAmount(tx.price, holding.currency, pricePrec)}
+                    </td>
+
+                    <td className="px-3 py-2 text-right font-mono font-semibold text-white tabular-nums whitespace-nowrap">
+                      {mask(formatCurrencyAmount(total, holding.currency, 2))}
+                    </td>
+
+                    <td className="max-w-[220px] px-3 py-2 text-[11px] text-[#787b86]">
+                      <div className="truncate">
+                        {tx.fee > 0 && (
+                          <span className="font-mono tabular-nums text-[#868993]">
+                            Fee {mask(formatCurrencyAmount(tx.fee, holding.currency, 2))}
+                          </span>
+                        )}
+                        {tx.fee > 0 && tx.notes && (
+                          <span aria-hidden="true" className="mx-1.5 text-[#4b505d]">
+                            ·
+                          </span>
+                        )}
+                        {tx.notes && <span className="text-[#868993]">{tx.notes}</span>}
+                        {tx.fee <= 0 && !tx.notes && (
+                          <span className="text-[#4b505d]">—</span>
+                        )}
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-2 text-right whitespace-nowrap">
+                      {isConfirming ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          {isSingleEntry && (
+                            <span className="text-[10px] text-[#f59e0b]">
+                              Removes holding
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            data-testid={`confirm-delete-tx-${tx.id}`}
+                            onClick={() => onConfirmDelete(holding.id, tx.id)}
+                            className="rounded bg-[#f23645] px-2 py-0.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#d92d3b] whitespace-nowrap shrink-0"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`cancel-delete-tx-${tx.id}`}
+                            onClick={onCancelDelete}
+                            className="rounded border border-[#2a2e39] bg-[#131722] px-2 py-0.5 text-[11px] text-[#d1d4dc] transition-colors hover:text-white whitespace-nowrap shrink-0"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            data-testid={`edit-inline-tx-${tx.id}`}
+                            onClick={() => onEditTransaction(holding, tx)}
+                            aria-label={`Edit ${displayLabel} transaction`}
+                            title={isLegacy ? 'Edit legacy entry & set date/time' : 'Edit transaction'}
+                            className="rounded p-1 text-[#868993] transition-colors hover:bg-[#1e222d] hover:text-white"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`delete-inline-tx-${tx.id}`}
+                            onClick={() => onRequestDelete(txKey)}
+                            aria-label={`Delete ${displayLabel} transaction`}
+                            title="Delete transaction"
+                            className="rounded p-1 text-[#868993] transition-colors hover:bg-[#f23645]/15 hover:text-[#f23645]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  // Mobile inline drawer inside compact asset card
+  return (
+    <div
+      data-testid={`asset-history-drawer-mobile-${holding.symbol}`}
+      onClick={(e) => e.stopPropagation()}
+      className="mt-2.5 divide-y divide-[#1e222d] border-t border-[#1e222d] bg-[#0e121a] -mx-[var(--vv-portfolio-card-p)] px-[var(--vv-portfolio-card-p)] pt-1"
+    >
+      {rows.map((row) => {
+        const tx = row.transaction;
+        const isBuy = tx.type === 'buy';
+        const isLegacy = row.isLegacySynthetic || tx.date <= 0;
+        const pricePrec = inferPricePrecision(tx.price);
+        const total = isBuy
+          ? tx.quantity * tx.price + tx.fee
+          : Math.max(0, tx.quantity * tx.price - tx.fee);
+        const txKey = `${holding.id}:${tx.id}`;
+        const isConfirming = confirmDeleteKey === txKey;
+
+        return (
+          <div key={tx.id} data-testid={`mobile-tx-row-${tx.id}`} className="py-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide ${
+                    isBuy
+                      ? 'bg-[#089981]/15 text-[#089981]'
+                      : 'bg-[#f23645]/15 text-[#f23645]'
+                  }`}
+                >
+                  {isBuy ? 'BUY' : 'SELL'}
+                </span>
+                <span
+                  className={`truncate font-mono text-[11px] tabular-nums ${
+                    isLegacy ? 'text-[#f59e0b]' : 'text-[#868993]'
+                  }`}
+                >
+                  {isLegacy ? 'Legacy / Initial' : formatTransactionDateTime(tx.date)}
+                </span>
+              </div>
+
+              {isConfirming ? (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid={`mobile-confirm-delete-tx-${tx.id}`}
+                    onClick={() => onConfirmDelete(holding.id, tx.id)}
+                    className="rounded bg-[#f23645] px-2 py-0.5 text-[11px] font-semibold text-white whitespace-nowrap shrink-0"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`mobile-cancel-delete-tx-${tx.id}`}
+                    onClick={onCancelDelete}
+                    className="rounded border border-[#2a2e39] bg-[#131722] px-2 py-0.5 text-[11px] text-[#d1d4dc] whitespace-nowrap shrink-0"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    data-testid={`mobile-edit-tx-${tx.id}`}
+                    onClick={() => onEditTransaction(holding, tx)}
+                    aria-label={`Edit ${displayLabel} transaction`}
+                    className="rounded p-1.5 text-[#868993] hover:bg-[#1e222d] hover:text-white"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`mobile-delete-tx-${tx.id}`}
+                    onClick={() => onRequestDelete(txKey)}
+                    aria-label={`Delete ${displayLabel} transaction`}
+                    className="rounded p-1.5 text-[#868993] hover:bg-[#f23645]/15 hover:text-[#f23645]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-1.5 flex items-baseline justify-between gap-2 font-mono text-xs tabular-nums">
+              <div className="text-[#d1d4dc]">
+                <span>{mask(formatQuantity(tx.quantity))}</span>
+                <span className="mx-1 text-[#5d606b]">@</span>
+                <span>{formatCurrencyAmount(tx.price, holding.currency, pricePrec)}</span>
+              </div>
+              <div className="font-semibold text-white">
+                {mask(formatCurrencyAmount(total, holding.currency, 2))}
+              </div>
+            </div>
+
+            {(tx.fee > 0 || tx.notes || (isConfirming && isSingleEntry)) && (
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#787b86]">
+                {tx.fee > 0 && (
+                  <span className="font-mono tabular-nums">
+                    Fee {mask(formatCurrencyAmount(tx.fee, holding.currency, 2))}
+                  </span>
+                )}
+                {tx.notes && <span className="truncate">{tx.notes}</span>}
+                {isConfirming && isSingleEntry && (
+                  <span className="text-[10px] text-[#f59e0b]">
+                    Deleting the only entry removes this holding
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export function PortfolioView({
@@ -142,13 +441,45 @@ export function PortfolioView({
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [modal, setModal] = useState<PortfolioModalState>({ kind: 'none' });
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
+  const [confirmDeleteTxKey, setConfirmDeleteTxKey] = useState<string | null>(null);
 
   const [analytics, setAnalytics] = useState<PortfolioAnalyticsResponse | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
 
   const menuContainerRef = useRef<HTMLDivElement>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
   const handleCloseModal = useCallback(() => setModal({ kind: 'none' }), []);
+
+  const toggleHistoryDrawer = useCallback((holdingId: string) => {
+    setExpandedHistoryIds((prev) => {
+      const nextOpen = !prev[holdingId];
+      if (!nextOpen) {
+        setConfirmDeleteTxKey((currentKey) =>
+          currentKey?.startsWith(`${holdingId}:`) ? null : currentKey
+        );
+      }
+      return { ...prev, [holdingId]: nextOpen };
+    });
+  }, []);
+
+  const handleConfirmDeleteTransaction = useCallback(
+    (holdingId: string, txId: string) => {
+      setConfirmDeleteTxKey(null);
+      onDeleteTransaction(holdingId, txId);
+    },
+    [onDeleteTransaction]
+  );
+
+  const handleEditInlineTransaction = useCallback(
+    (holding: PortfolioHolding, transaction: PortfolioTransaction) => {
+      setConfirmDeleteTxKey(null);
+      setModal({ kind: 'editTransaction', holding, transaction });
+    },
+    []
+  );
 
   // Stable serialized holdings signature so live WebSocket quotes don't re-trigger historical candle fetches
   const holdingsSignature = useMemo(
@@ -220,11 +551,15 @@ export function PortfolioView({
     return () => controller.abort();
   }, [holdings.length, holdingsSignature, range]);
 
-  // Escape closes row menu -> inner modal -> Portfolio view
+  // Escape closes export menu / confirm delete -> row menu -> inner modal -> Portfolio view
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (openMenuId) {
+        if (exportMenuOpen) {
+          setExportMenuOpen(false);
+        } else if (confirmDeleteTxKey) {
+          setConfirmDeleteTxKey(null);
+        } else if (openMenuId) {
           setOpenMenuId(null);
         } else if (modal.kind !== 'none') {
           setModal({ kind: 'none' });
@@ -235,7 +570,7 @@ export function PortfolioView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [openMenuId, modal.kind, onClose]);
+  }, [exportMenuOpen, confirmDeleteTxKey, openMenuId, modal.kind, onClose]);
 
   // Close action popover on outside click
   useEffect(() => {
@@ -248,6 +583,18 @@ export function PortfolioView({
     document.addEventListener('mousedown', onMouseDown);
     return () => document.removeEventListener('mousedown', onMouseDown);
   }, [openMenuId]);
+
+  // Close Export CSV dropdown on outside click
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [exportMenuOpen]);
 
   const fxRatesToUsd = analytics?.fxRatesToUsd;
   const assetMetrics = analytics?.assetMetrics;
@@ -368,16 +715,7 @@ export function PortfolioView({
     );
   };
 
-  const handleExportCsv = () => {
-    const csv =
-      activeTab === 'transactions'
-        ? buildTransactionsCsv(holdings)
-        : buildAssetsCsv(holdings, effectiveQuotes, fxRatesToUsd, assetMetrics);
-    const filename =
-      activeTab === 'transactions'
-        ? `vinnieview-transactions-${new Date().toISOString().slice(0, 10)}.csv`
-        : `vinnieview-portfolio-${new Date().toISOString().slice(0, 10)}.csv`;
-
+  const triggerCsvDownload = useCallback((csv: string, filename: string) => {
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -387,6 +725,18 @@ export function PortfolioView({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  }, []);
+
+  const handleExportTransactionsCsv = () => {
+    setExportMenuOpen(false);
+    const csv = buildTransactionsCsv(holdings);
+    triggerCsvDownload(csv, `vinnieview-transactions-${new Date().toISOString().slice(0, 10)}.csv`);
+  };
+
+  const handleExportSummaryCsv = () => {
+    setExportMenuOpen(false);
+    const csv = buildAssetsCsv(holdings, effectiveQuotes, fxRatesToUsd, assetMetrics);
+    triggerCsvDownload(csv, `vinnieview-portfolio-${new Date().toISOString().slice(0, 10)}.csv`);
   };
 
   const dayChangePositive = dashboard.change24hUsd >= 0;
@@ -461,16 +811,68 @@ export function PortfolioView({
             <span className="hidden sm:inline">{privacyMode ? 'Hidden' : 'Privacy'}</span>
           </button>
 
-          <button
-            type="button"
-            data-testid="export-csv-btn"
-            onClick={handleExportCsv}
-            disabled={holdings.length === 0}
-            className="flex h-8 items-center gap-1.5 rounded border border-[#2a2e39] bg-[#0b0e11] px-2.5 text-xs font-medium text-[#d1d4dc] transition-colors hover:border-[#3b4150] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>Export CSV</span>
-          </button>
+          <div ref={exportMenuRef} className="relative">
+            <button
+              type="button"
+              data-testid="export-csv-btn"
+              onClick={() => setExportMenuOpen((open) => !open)}
+              disabled={holdings.length === 0}
+              aria-haspopup="menu"
+              aria-expanded={exportMenuOpen}
+              className={`flex h-8 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0 ${
+                exportMenuOpen
+                  ? 'border-[#2962ff]/60 bg-[#2962ff]/15 text-white'
+                  : 'border-[#2a2e39] bg-[#0b0e11] text-[#d1d4dc] hover:border-[#3b4150] hover:text-white'
+              }`}
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Export CSV</span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 text-[#868993] transition-transform duration-150 ${
+                  exportMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {exportMenuOpen && holdings.length > 0 && (
+              <div
+                role="menu"
+                data-testid="export-csv-menu"
+                className="absolute right-0 top-full z-40 mt-1.5 w-56 rounded border border-[#2a2e39] bg-[#131722] py-1 shadow-2xl"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="export-transactions-csv-btn"
+                  onClick={handleExportTransactionsCsv}
+                  className="flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-[#1e222d]"
+                >
+                  <History className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-white">Transactions CSV</div>
+                    <div className="text-[11px] text-[#787b86]">
+                      Full timestamped buy/sell ledger
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="export-summary-csv-btn"
+                  onClick={handleExportSummaryCsv}
+                  className="flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-[#1e222d]"
+                >
+                  <FileSpreadsheet className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#868993]" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-white">Summary CSV</div>
+                    <div className="text-[11px] text-[#787b86]">
+                      One-row-per-asset holdings snapshot
+                    </div>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
@@ -833,163 +1235,209 @@ export function PortfolioView({
                               ? `${chainBadge} DEX`
                               : getSymbolSourceLabel(h.symbol);
 
+                        const txCount = getEffectiveTransactionsForHolding(h).length;
+                        const isHistoryOpen = Boolean(expandedHistoryIds[h.id]);
+
                         return (
-                          <tr
-                            key={h.id}
-                            data-testid={`holding-row-${h.symbol}`}
-                            onClick={() => onOpenChart(h.symbol)}
-                            className="cursor-pointer transition-colors hover:bg-[#1e222d]"
-                          >
-                            <td className="px-4 py-[var(--vv-portfolio-table-py)]">
-                              <div className="flex min-w-0 items-center gap-2.5">
-                                <AssetIcon
-                                  symbol={h.symbol}
-                                  assetType={h.assetType}
-                                  logoUrl={dexPairs[h.symbol]?.logoUrl}
-                                  size={24}
-                                />
-                                <div className="min-w-0">
-                                  <div className="flex min-w-0 items-center gap-2">
-                                    <span className="max-w-[150px] lg:max-w-[190px] truncate font-mono font-semibold leading-tight text-white text-[length:var(--vv-ticker-size)]">
-                                      {displayLabel}
-                                    </span>
-                                    <span className="shrink-0 text-[11px] text-[#787b86]">{sourceLabel}</span>
-                                  </div>
-                                  {(stockInfo?.name || row.quote?.name || h.notes) && (
-                                    <div className="mt-0.5 max-w-[200px] truncate text-[11px] text-[#5d606b]">
-                                      {h.notes || stockInfo?.name || row.quote?.name}
-                                    </div>
-                                  )}
-                                </div>
-                              </div>
-                            </td>
-
-                            <td className="px-2.5 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight text-white tabular-nums text-[length:var(--vv-price-size)]">
-                              {val.livePrice !== null ? (
-                                formatCurrencyAmount(val.livePrice, h.currency, pricePrec)
-                              ) : (
-                                <span className="text-[#5d606b]">…</span>
-                              )}
-                            </td>
-
-                            <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
-                              {formatDeltaCell(row.change1h)}
-                            </td>
-
-                            <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
-                              {formatDeltaCell(row.change24h)}
-                            </td>
-
-                            <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
-                              {formatDeltaCell(row.change7d)}
-                            </td>
-
-                            <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
-                              {formatDeltaCell(row.change30d)}
-                            </td>
-
-                            <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono tabular-nums">
-                              <div className="font-semibold leading-tight text-white text-[length:var(--vv-price-size)]">
-                                {mask(formatCurrencyAmount(row.valueUsd, 'USD', 2))}
-                              </div>
-                              <div className="mt-0.5 text-[11px] text-[#787b86]">
-                                {mask(formatQuantity(h.quantity))} {displayLabel.split('/')[0]}
-                              </div>
-                            </td>
-
-                            <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight text-[#d1d4dc] tabular-nums text-[length:var(--vv-price-size)]">
-                              {formatCurrencyAmount(h.avgBuyPrice, h.currency, pricePrec)}
-                            </td>
-
-                            <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono tabular-nums">
-                              {val.totalPnlUsd !== null ? (
-                                <div className={pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}>
-                                  <div className="font-semibold leading-tight text-[length:var(--vv-price-size)]">
-                                    {mask(formatCurrencyAmount(val.totalPnlUsd, 'USD', 2, true))}
-                                  </div>
-                                  {val.totalPnlPct !== null && (
-                                    <div className="mt-0.5 leading-tight text-[length:var(--vv-pct-size)]">
-                                      {formatPercent(val.totalPnlPct)}
-                                    </div>
-                                  )}
-                                </div>
-                              ) : (
-                                <span className="text-[#5d606b]">—</span>
-                              )}
-                            </td>
-
-                            <td
-                              className="px-4 py-[var(--vv-portfolio-table-py)] text-right"
-                              onClick={(e) => e.stopPropagation()}
+                          <React.Fragment key={h.id}>
+                            <tr
+                              data-testid={`holding-row-${h.symbol}`}
+                              onClick={() => onOpenChart(h.symbol)}
+                              className="cursor-pointer transition-colors hover:bg-[#1e222d]"
                             >
-                              <div className="relative inline-flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  data-testid={`quick-add-tx-${h.symbol}`}
-                                  onClick={() =>
-                                    setModal({ kind: 'addTransaction', prefillHolding: h })
-                                  }
-                                  aria-label={`Add transaction for ${displayLabel}`}
-                                  title="Add transaction"
-                                  className="rounded border border-[#2a2e39] bg-[#131722] p-1.5 text-[#d1d4dc] transition-colors hover:border-[#2962ff] hover:text-white"
-                                >
-                                  <Plus className="h-3.5 w-3.5" />
-                                </button>
+                              <td className="px-4 py-[var(--vv-portfolio-table-py)]">
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <AssetIcon
+                                    symbol={h.symbol}
+                                    assetType={h.assetType}
+                                    logoUrl={dexPairs[h.symbol]?.logoUrl}
+                                    size={24}
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <span className="max-w-[150px] lg:max-w-[190px] truncate font-mono font-semibold leading-tight text-white text-[length:var(--vv-ticker-size)]">
+                                        {displayLabel}
+                                      </span>
+                                      <span className="shrink-0 text-[11px] text-[#787b86]">{sourceLabel}</span>
+                                    </div>
+                                    {(stockInfo?.name || row.quote?.name || h.notes) && (
+                                      <div className="mt-0.5 max-w-[200px] truncate text-[11px] text-[#5d606b]">
+                                        {h.notes || stockInfo?.name || row.quote?.name}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
 
-                                <button
-                                  type="button"
-                                  onClick={() => setOpenMenuId(menuOpen ? null : h.id)}
-                                  aria-label={`More actions for ${displayLabel}`}
-                                  title="More actions"
-                                  className="rounded border border-transparent p-1.5 text-[#868993] transition-colors hover:border-[#2a2e39] hover:bg-[#131722] hover:text-white"
-                                >
-                                  <MoreHorizontal className="h-3.5 w-3.5" />
-                                </button>
+                              <td className="px-2.5 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight text-white tabular-nums text-[length:var(--vv-price-size)]">
+                                {val.livePrice !== null ? (
+                                  formatCurrencyAmount(val.livePrice, h.currency, pricePrec)
+                                ) : (
+                                  <span className="text-[#5d606b]">…</span>
+                                )}
+                              </td>
 
-                                {menuOpen && (
-                                  <div
-                                    className={`absolute right-0 z-30 w-40 rounded border border-[#2a2e39] bg-[#131722] py-1 shadow-2xl ${
-                                      openUpward ? 'bottom-full mb-1' : 'top-full mt-1'
+                              <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
+                                {formatDeltaCell(row.change1h)}
+                              </td>
+
+                              <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
+                                {formatDeltaCell(row.change24h)}
+                              </td>
+
+                              <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
+                                {formatDeltaCell(row.change7d)}
+                              </td>
+
+                              <td className="px-2 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight tabular-nums text-[length:var(--vv-pct-size)]">
+                                {formatDeltaCell(row.change30d)}
+                              </td>
+
+                              <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono tabular-nums">
+                                <div className="font-semibold leading-tight text-white text-[length:var(--vv-price-size)]">
+                                  {mask(formatCurrencyAmount(row.valueUsd, 'USD', 2))}
+                                </div>
+                                <div className="mt-0.5 text-[11px] text-[#787b86]">
+                                  {mask(formatQuantity(h.quantity))} {displayLabel.split('/')[0]}
+                                </div>
+                              </td>
+
+                              <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono leading-tight text-[#d1d4dc] tabular-nums text-[length:var(--vv-price-size)]">
+                                {formatCurrencyAmount(h.avgBuyPrice, h.currency, pricePrec)}
+                              </td>
+
+                              <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono tabular-nums">
+                                {val.totalPnlUsd !== null ? (
+                                  <div className={pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}>
+                                    <div className="font-semibold leading-tight text-[length:var(--vv-price-size)]">
+                                      {mask(formatCurrencyAmount(val.totalPnlUsd, 'USD', 2, true))}
+                                    </div>
+                                    {val.totalPnlPct !== null && (
+                                      <div className="mt-0.5 leading-tight text-[length:var(--vv-pct-size)]">
+                                        {formatPercent(val.totalPnlPct)}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="text-[#5d606b]">—</span>
+                                )}
+                              </td>
+
+                              <td
+                                className="px-4 py-[var(--vv-portfolio-table-py)] text-right"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="relative inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    data-testid={`toggle-history-${h.symbol}`}
+                                    aria-expanded={isHistoryOpen}
+                                    onClick={() => toggleHistoryDrawer(h.id)}
+                                    title={`Toggle ${displayLabel} transaction history`}
+                                    className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                                      isHistoryOpen
+                                        ? 'border-[#2962ff]/50 bg-[#2962ff]/15 text-[#5b8cff]'
+                                        : 'border-[#2a2e39] bg-[#131722] text-[#868993] hover:border-[#3b4150] hover:text-white'
                                     }`}
                                   >
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setOpenMenuId(null);
-                                        setModal({ kind: 'editHolding', holding: h });
-                                      }}
-                                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                                    <span>History</span>
+                                    <span className="font-mono tabular-nums">({txCount})</span>
+                                    <ChevronDown
+                                      className={`h-3 w-3 transition-transform duration-150 ${
+                                        isHistoryOpen ? 'rotate-180' : ''
+                                      }`}
+                                    />
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    data-testid={`quick-add-tx-${h.symbol}`}
+                                    onClick={() =>
+                                      setModal({ kind: 'addTransaction', prefillHolding: h })
+                                    }
+                                    aria-label={`Add transaction for ${displayLabel}`}
+                                    title="Add transaction"
+                                    className="rounded border border-[#2a2e39] bg-[#131722] p-1.5 text-[#d1d4dc] transition-colors hover:border-[#2962ff] hover:text-white"
+                                  >
+                                    <Plus className="h-3.5 w-3.5" />
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => setOpenMenuId(menuOpen ? null : h.id)}
+                                    aria-label={`More actions for ${displayLabel}`}
+                                    title="More actions"
+                                    className="rounded border border-transparent p-1.5 text-[#868993] transition-colors hover:border-[#2a2e39] hover:bg-[#131722] hover:text-white"
+                                  >
+                                    <MoreHorizontal className="h-3.5 w-3.5" />
+                                  </button>
+
+                                  {menuOpen && (
+                                    <div
+                                      className={`absolute right-0 z-30 w-40 rounded border border-[#2a2e39] bg-[#131722] py-1 shadow-2xl ${
+                                        openUpward ? 'bottom-full mb-1' : 'top-full mt-1'
+                                      }`}
                                     >
-                                      <Pencil className="h-3.5 w-3.5 text-[#868993]" />
-                                      <span>Edit holding</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setOpenMenuId(null);
-                                        onOpenChart(h.symbol);
-                                      }}
-                                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
-                                    >
-                                      <ExternalLink className="h-3.5 w-3.5 text-[#868993]" />
-                                      <span>Open chart</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setOpenMenuId(null);
-                                        onDeleteHolding(h.id);
-                                      }}
-                                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#f23645] hover:bg-[#f23645]/10"
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5" />
-                                      <span>Remove</span>
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenMenuId(null);
+                                          setModal({ kind: 'editHolding', holding: h });
+                                        }}
+                                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                                      >
+                                        <Pencil className="h-3.5 w-3.5 text-[#868993]" />
+                                        <span>Edit holding</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenMenuId(null);
+                                          onOpenChart(h.symbol);
+                                        }}
+                                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                                      >
+                                        <ExternalLink className="h-3.5 w-3.5 text-[#868993]" />
+                                        <span>Open chart</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenMenuId(null);
+                                          onDeleteHolding(h.id);
+                                        }}
+                                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-[#f23645] hover:bg-[#f23645]/10"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                        <span>Remove</span>
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+
+                            {isHistoryOpen && (
+                              <tr
+                                data-testid={`holding-history-row-${h.symbol}`}
+                                className="bg-[#0e121a]"
+                              >
+                                <td colSpan={10} className="p-0">
+                                  <AssetHistoryDrawer
+                                    holding={h}
+                                    displayLabel={displayLabel}
+                                    privacyMode={privacyMode}
+                                    confirmDeleteKey={confirmDeleteTxKey}
+                                    onRequestDelete={setConfirmDeleteTxKey}
+                                    onCancelDelete={() => setConfirmDeleteTxKey(null)}
+                                    onConfirmDelete={handleConfirmDeleteTransaction}
+                                    onEditTransaction={handleEditInlineTransaction}
+                                    variant="desktop"
+                                  />
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
                         );
                       })}
                     </tbody>
@@ -1003,12 +1451,15 @@ export function PortfolioView({
                     const chainBadge = getSymbolChainBadge(h.symbol);
                     const pricePrec = inferPricePrecision(val.livePrice ?? h.avgBuyPrice);
                     const pnlUp = (val.totalPnlUsd ?? 0) >= 0;
+                    const txCount = getEffectiveTransactionsForHolding(h).length;
+                    const isHistoryOpen = Boolean(expandedHistoryIds[h.id]);
 
                     return (
                       <div
                         key={h.id}
+                        data-testid={`mobile-holding-card-${h.symbol}`}
                         onClick={() => onOpenChart(h.symbol)}
-                        className="rounded border border-[#2a2e39] bg-[#0b0e11] p-[var(--vv-portfolio-card-p)]"
+                        className="overflow-hidden rounded border border-[#2a2e39] bg-[#0b0e11] p-[var(--vv-portfolio-card-p)]"
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -1082,35 +1533,71 @@ export function PortfolioView({
                         </div>
 
                         <div
-                          className="mt-3 flex items-center justify-end gap-1.5 border-t border-[#1e222d] pt-2.5"
+                          className="mt-3 flex items-center justify-between gap-2 border-t border-[#1e222d] pt-2.5"
                           onClick={(e) => e.stopPropagation()}
                         >
                           <button
                             type="button"
-                            onClick={() =>
-                              setModal({ kind: 'addTransaction', prefillHolding: h })
-                            }
-                            className="inline-flex items-center gap-1 rounded border border-[#2962ff]/40 bg-[#2962ff]/15 px-2.5 py-1 text-xs font-medium text-[#5b8cff]"
+                            data-testid={`mobile-toggle-history-${h.symbol}`}
+                            aria-expanded={isHistoryOpen}
+                            onClick={() => toggleHistoryDrawer(h.id)}
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              isHistoryOpen
+                                ? 'border-[#2962ff]/50 bg-[#2962ff]/15 text-[#5b8cff]'
+                                : 'border-[#2a2e39] bg-[#131722] text-[#868993] hover:text-white'
+                            }`}
                           >
-                            <Plus className="h-3 w-3" />
-                            <span>Trade</span>
+                            <span>History</span>
+                            <span className="font-mono text-[11px] tabular-nums">({txCount})</span>
+                            <ChevronDown
+                              className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                                isHistoryOpen ? 'rotate-180' : ''
+                              }`}
+                            />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setModal({ kind: 'editHolding', holding: h })}
-                            className="rounded border border-[#2a2e39] px-2.5 py-1 text-xs text-[#d1d4dc]"
-                          >
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteHolding(h.id)}
-                            aria-label={`Remove ${displayLabel}`}
-                            className="rounded border border-[#2a2e39] p-1 text-[#868993] hover:text-[#f23645]"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setModal({ kind: 'addTransaction', prefillHolding: h })
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-[#2962ff]/40 bg-[#2962ff]/15 px-2.5 py-1 text-xs font-medium text-[#5b8cff] whitespace-nowrap shrink-0"
+                            >
+                              <Plus className="h-3 w-3" />
+                              <span>Trade</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setModal({ kind: 'editHolding', holding: h })}
+                              className="rounded border border-[#2a2e39] px-2.5 py-1 text-xs text-[#d1d4dc] whitespace-nowrap shrink-0"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteHolding(h.id)}
+                              aria-label={`Remove ${displayLabel}`}
+                              className="rounded border border-[#2a2e39] p-1 text-[#868993] hover:text-[#f23645]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </div>
+
+                        {isHistoryOpen && (
+                          <AssetHistoryDrawer
+                            holding={h}
+                            displayLabel={displayLabel}
+                            privacyMode={privacyMode}
+                            confirmDeleteKey={confirmDeleteTxKey}
+                            onRequestDelete={setConfirmDeleteTxKey}
+                            onCancelDelete={() => setConfirmDeleteTxKey(null)}
+                            onConfirmDelete={handleConfirmDeleteTransaction}
+                            onEditTransaction={handleEditInlineTransaction}
+                            variant="mobile"
+                          />
+                        )}
                       </div>
                     );
                   })}
@@ -1129,8 +1616,8 @@ export function PortfolioView({
                   <thead>
                     <tr className="border-b border-[#2a2e39] text-[11px] font-medium text-[#787b86]">
                       <th className="px-4 py-2.5">Asset</th>
-                      <th className="px-3 py-2.5">Type</th>
-                      <th className="px-3 py-2.5">Date / Time</th>
+                      <th className="px-3 py-2.5">Side</th>
+                      <th className="px-3 py-2.5">Date &amp; Time</th>
                       <th className="px-3 py-2.5 text-right">Quantity</th>
                       <th className="px-3 py-2.5 text-right">Price</th>
                       <th className="px-3 py-2.5 text-right">Fee</th>
@@ -1142,11 +1629,14 @@ export function PortfolioView({
                     {transactionRows.map((row) => {
                       const tx = row.transaction;
                       const isBuy = tx.type === 'buy';
+                      const isLegacy = row.isLegacySynthetic || tx.date <= 0;
                       const pricePrec = inferPricePrecision(tx.price);
                       const total = isBuy
                         ? tx.quantity * tx.price + tx.fee
                         : Math.max(0, tx.quantity * tx.price - tx.fee);
                       const displayLabel = formatSymbolDisplay(row.symbol);
+                      const txKey = `${row.holdingId}:${tx.id}`;
+                      const isConfirming = confirmDeleteTxKey === txKey;
 
                       return (
                         <tr
@@ -1179,14 +1669,26 @@ export function PortfolioView({
                             </button>
                           </td>
 
-                          <td className="px-3 py-2.5 font-mono text-xs font-semibold">
-                            <span className={isBuy ? 'text-[#089981]' : 'text-[#f23645]'}>
-                              {isBuy ? 'Buy' : 'Sell'}
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide ${
+                                isBuy
+                                  ? 'bg-[#089981]/15 text-[#089981]'
+                                  : 'bg-[#f23645]/15 text-[#f23645]'
+                              }`}
+                            >
+                              {isBuy ? 'BUY' : 'SELL'}
                             </span>
                           </td>
 
-                          <td className="px-3 py-2.5 font-mono text-[11px] text-[#868993] tabular-nums whitespace-nowrap">
-                            {formatTxDate(tx.date)}
+                          <td className="px-3 py-2.5 font-mono text-[11px] tabular-nums whitespace-nowrap">
+                            {isLegacy ? (
+                              <span className="text-[#f59e0b]">Legacy / Initial</span>
+                            ) : (
+                              <span className="text-[#868993]">
+                                {formatTransactionDateTime(tx.date)}
+                              </span>
+                            )}
                           </td>
 
                           <td className="px-3 py-2.5 text-right font-mono text-[#d1d4dc] tabular-nums">
@@ -1207,33 +1709,48 @@ export function PortfolioView({
                             {mask(formatCurrencyAmount(total, row.currency, 2))}
                           </td>
 
-                          <td className="px-4 py-2.5 text-right">
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setModal({
-                                    kind: 'editTransaction',
-                                    holding: row.holding,
-                                    transaction: tx,
-                                  })
-                                }
-                                aria-label={`Edit ${displayLabel} transaction`}
-                                title="Edit transaction"
-                                className="rounded p-1.5 text-[#868993] hover:bg-[#2a2e39] hover:text-white"
-                              >
-                                <Pencil className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onDeleteTransaction(row.holdingId, tx.id)}
-                                aria-label={`Delete ${displayLabel} transaction`}
-                                title="Delete transaction"
-                                className="rounded p-1.5 text-[#868993] hover:bg-[#f23645]/15 hover:text-[#f23645]"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                            {isConfirming ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleConfirmDeleteTransaction(row.holdingId, tx.id)
+                                  }
+                                  className="rounded bg-[#f23645] px-2 py-0.5 text-[11px] font-semibold text-white transition-colors hover:bg-[#d92d3b] whitespace-nowrap shrink-0"
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteTxKey(null)}
+                                  className="rounded border border-[#2a2e39] bg-[#131722] px-2 py-0.5 text-[11px] text-[#d1d4dc] transition-colors hover:text-white whitespace-nowrap shrink-0"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleEditInlineTransaction(row.holding, tx)}
+                                  aria-label={`Edit ${displayLabel} transaction`}
+                                  title="Edit transaction"
+                                  className="rounded p-1.5 text-[#868993] hover:bg-[#2a2e39] hover:text-white"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteTxKey(txKey)}
+                                  aria-label={`Delete ${displayLabel} transaction`}
+                                  title="Delete transaction"
+                                  className="rounded p-1.5 text-[#868993] hover:bg-[#f23645]/15 hover:text-[#f23645]"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            )}
                           </td>
                         </tr>
                       );

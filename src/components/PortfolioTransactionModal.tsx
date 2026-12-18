@@ -996,13 +996,19 @@ export function PortfolioTransactionModal({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-[#d1d4dc]">Date & Time</label>
+                <label className="block text-xs font-medium text-[#d1d4dc]">Date &amp; Time</label>
                 <input
                   type="datetime-local"
+                  data-testid="tx-datetime-input"
                   value={dateInput}
                   onChange={(e) => setDateInput(e.target.value)}
                   className="mt-1 w-full rounded border border-[#2a2e39] bg-[#0b0e11] px-2 py-1.5 font-mono text-[11px] text-white focus:border-[#2962ff] focus:outline-none"
                 />
+                {modal.kind === 'editTransaction' && modal.transaction.date <= 0 && (
+                  <p className="mt-1 text-[10px] text-[#f59e0b]">
+                    Legacy / Initial entry — set or backdate the exact fill time.
+                  </p>
+                )}
               </div>
             </div>
           ) : null}
