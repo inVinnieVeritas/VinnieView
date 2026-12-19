@@ -1,4 +1,9 @@
-import type { OhlcBar, TickerQuote, TimeframeInterval } from '../types/trading';
+import type {
+  FeedConnectionStatus,
+  OhlcBar,
+  TickerQuote,
+  TimeframeInterval,
+} from '../types/trading';
 import {
   intervalToOkxBar,
   parseOkxSymbol,
@@ -8,10 +13,13 @@ import {
 
 const OKX_WS_BUSINESS = 'wss://ws.okx.com:8443/ws/v5/business';
 const OKX_WS_PUBLIC = 'wss://ws.okx.com:8443/ws/v5/public';
-const PING_INTERVAL_MS = 25_000;
+const PING_INTERVAL_MS = 15_000;
+const WATCHDOG_INTERVAL_MS = 10_000;
+const STALE_THRESHOLD_MS = 25_000;
 
 type KlineListener = (bar: OhlcBar) => void;
 type TickerListener = (quote: TickerQuote) => void;
+type StatusListener = () => void;
 
 interface OkxCandlePayload {
   arg?: {
@@ -35,6 +43,9 @@ class OkxWebSocketManager {
   private klineReconnectTimer: number | null = null;
   private klinePingTimer: number | null = null;
   private klineReconnectDelay = 1500;
+  private klineLastMessageAt = 0;
+  private klineOpenedAt = 0;
+  private klineStatus: FeedConnectionStatus = 'live';
   private activeKline: {
     symbol: string;
     instId: string;
@@ -48,9 +59,220 @@ class OkxWebSocketManager {
   private tickerReconnectTimer: number | null = null;
   private tickerPingTimer: number | null = null;
   private tickerReconnectDelay = 1500;
+  private tickerLastMessageAt = 0;
+  private tickerOpenedAt = 0;
+  private tickerStatus: FeedConnectionStatus = 'live';
   private tickerInstIdsKey = '';
   private tickerInstIds: string[] = [];
   private tickerListeners = new Set<TickerListener>();
+
+  // Watchdog, browser wake-up listeners & connection status subscribers
+  private watchdogTimer: number | null = null;
+  private lifecycleAttached = false;
+  private statusListeners = new Set<StatusListener>();
+  private lastEmittedStatusKey = 'live:0';
+
+  private readonly handleVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      this.checkHealthAndReconnect(false);
+    }
+  };
+
+  private readonly handleOnline = () => {
+    this.checkHealthAndReconnect(true);
+  };
+
+  private readonly handleOffline = () => {
+    if (!this.hasActiveStreams()) return;
+    if (this.activeKline) {
+      this.klineStatus = 'stale';
+    }
+    if (this.tickerInstIds.length > 0) {
+      this.tickerStatus = 'stale';
+    }
+    this.emitStatusIfChanged();
+  };
+
+  hasActiveStreams(): boolean {
+    return Boolean(this.activeKline) || this.tickerInstIds.length > 0;
+  }
+
+  getConnectionStatus(): FeedConnectionStatus {
+    const hasKline = Boolean(this.activeKline);
+    const hasTicker = this.tickerInstIds.length > 0;
+    if (!hasKline && !hasTicker) return 'live';
+
+    const statuses: FeedConnectionStatus[] = [];
+    if (hasKline) statuses.push(this.klineStatus);
+    if (hasTicker) statuses.push(this.tickerStatus);
+
+    if (statuses.includes('reconnecting')) return 'reconnecting';
+    if (statuses.includes('stale')) return 'stale';
+    return 'live';
+  }
+
+  subscribeStatus(listener: StatusListener): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  private emitStatusIfChanged(): void {
+    const nextKey = `${this.getConnectionStatus()}:${this.hasActiveStreams() ? 1 : 0}`;
+    if (nextKey === this.lastEmittedStatusKey) return;
+    this.lastEmittedStatusKey = nextKey;
+    this.statusListeners.forEach((cb) => cb());
+  }
+
+  private ensureMonitoring(): void {
+    if (typeof window === 'undefined') return;
+    if (!this.hasActiveStreams()) {
+      this.stopMonitoring();
+      return;
+    }
+
+    if (!this.lifecycleAttached) {
+      this.lifecycleAttached = true;
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', this.handleVisibilityChange);
+      }
+      window.addEventListener('online', this.handleOnline);
+      window.addEventListener('offline', this.handleOffline);
+    }
+
+    if (this.watchdogTimer === null) {
+      this.watchdogTimer = window.setInterval(() => {
+        this.runWatchdogCheck();
+      }, WATCHDOG_INTERVAL_MS);
+    }
+  }
+
+  private stopMonitoring(): void {
+    if (this.watchdogTimer !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    if (this.lifecycleAttached && typeof window !== 'undefined') {
+      this.lifecycleAttached = false;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+      }
+      window.removeEventListener('online', this.handleOnline);
+      window.removeEventListener('offline', this.handleOffline);
+    }
+  }
+
+  private isStreamStale(
+    socket: WebSocket | null,
+    lastMessageAt: number,
+    openedAt: number,
+    now: number
+  ): boolean {
+    if (!socket) return true;
+    if (socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+      return true;
+    }
+    if (socket.readyState === WebSocket.CONNECTING) {
+      return openedAt > 0 && now - openedAt >= STALE_THRESHOLD_MS;
+    }
+    const baseline = lastMessageAt > 0 ? lastMessageAt : openedAt;
+    return baseline > 0 && now - baseline >= STALE_THRESHOLD_MS;
+  }
+
+  private runWatchdogCheck(): void {
+    if (!this.hasActiveStreams()) {
+      this.stopMonitoring();
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      if (this.activeKline) this.klineStatus = 'stale';
+      if (this.tickerInstIds.length > 0) this.tickerStatus = 'stale';
+      this.emitStatusIfChanged();
+      return;
+    }
+
+    const now = Date.now();
+
+    if (this.activeKline) {
+      if (this.isStreamStale(this.klineWs, this.klineLastMessageAt, this.klineOpenedAt, now)) {
+        if (this.klineReconnectTimer === null) {
+          this.klineStatus = 'stale';
+          this.emitStatusIfChanged();
+          this.klineReconnectDelay = 1500;
+          this.openKlineSocket();
+        }
+      }
+    }
+
+    if (this.tickerInstIds.length > 0) {
+      if (this.isStreamStale(this.tickerWs, this.tickerLastMessageAt, this.tickerOpenedAt, now)) {
+        if (this.tickerReconnectTimer === null) {
+          this.tickerStatus = 'stale';
+          this.emitStatusIfChanged();
+          this.tickerReconnectDelay = 1500;
+          this.openTickerSocket();
+        }
+      }
+    }
+  }
+
+  checkHealthAndReconnect(forceIfNotOpen = false): void {
+    if (!this.hasActiveStreams()) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.handleOffline();
+      return;
+    }
+
+    const now = Date.now();
+
+    if (this.activeKline) {
+      const notOpen = !this.klineWs || this.klineWs.readyState !== WebSocket.OPEN;
+      const stale = this.isStreamStale(
+        this.klineWs,
+        this.klineLastMessageAt,
+        this.klineOpenedAt,
+        now
+      );
+      if (stale || (forceIfNotOpen && notOpen)) {
+        this.klineReconnectDelay = 1500;
+        this.openKlineSocket();
+      }
+    }
+
+    if (this.tickerInstIds.length > 0) {
+      const notOpen = !this.tickerWs || this.tickerWs.readyState !== WebSocket.OPEN;
+      const stale = this.isStreamStale(
+        this.tickerWs,
+        this.tickerLastMessageAt,
+        this.tickerOpenedAt,
+        now
+      );
+      if (stale || (forceIfNotOpen && notOpen)) {
+        this.tickerReconnectDelay = 1500;
+        this.openTickerSocket();
+      }
+    }
+  }
+
+  forceReconnect(): void {
+    if (!this.hasActiveStreams()) return;
+    if (this.getConnectionStatus() === 'reconnecting') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.handleOffline();
+      return;
+    }
+
+    if (this.activeKline) {
+      this.klineReconnectDelay = 1500;
+      this.openKlineSocket();
+    }
+    if (this.tickerInstIds.length > 0) {
+      this.tickerReconnectDelay = 1500;
+      this.openTickerSocket();
+    }
+  }
 
   private clearKlineTimers(): void {
     if (this.klineReconnectTimer !== null) {
@@ -98,6 +320,10 @@ class OkxWebSocketManager {
     if (!sub) return;
 
     this.closeKlineSocket();
+    this.klineOpenedAt = Date.now();
+    this.klineLastMessageAt = 0;
+    this.klineStatus = 'reconnecting';
+    this.emitStatusIfChanged();
 
     try {
       const socket = new WebSocket(OKX_WS_BUSINESS);
@@ -106,6 +332,9 @@ class OkxWebSocketManager {
       socket.onopen = () => {
         if (this.klineWs !== socket || !this.activeKline) return;
         this.klineReconnectDelay = 1500;
+        this.klineLastMessageAt = Date.now();
+        this.klineStatus = 'live';
+        this.emitStatusIfChanged();
         try {
           socket.send(
             JSON.stringify({
@@ -130,6 +359,11 @@ class OkxWebSocketManager {
 
       socket.onmessage = (event) => {
         if (typeof event.data !== 'string' || this.klineWs !== socket) return;
+        this.klineLastMessageAt = Date.now();
+        if (this.klineStatus !== 'live') {
+          this.klineStatus = 'live';
+          this.emitStatusIfChanged();
+        }
         if (event.data === 'pong') return;
 
         let parsed: OkxCandlePayload;
@@ -189,7 +423,16 @@ class OkxWebSocketManager {
         if (this.klineWs !== socket) return;
         this.klineWs = null;
         this.clearKlineTimers();
-        if (!this.activeKline) return;
+        if (!this.activeKline) {
+          this.klineStatus = 'live';
+          this.emitStatusIfChanged();
+          return;
+        }
+        this.klineStatus =
+          typeof navigator !== 'undefined' && navigator.onLine === false
+            ? 'stale'
+            : 'reconnecting';
+        this.emitStatusIfChanged();
         this.klineReconnectTimer = window.setTimeout(() => {
           this.klineReconnectTimer = null;
           this.klineReconnectDelay = Math.min(15000, Math.round(this.klineReconnectDelay * 1.6));
@@ -197,7 +440,8 @@ class OkxWebSocketManager {
         }, this.klineReconnectDelay);
       };
     } catch {
-      // Ignore offline errors
+      this.klineStatus = 'stale';
+      this.emitStatusIfChanged();
     }
   }
 
@@ -210,10 +454,7 @@ class OkxWebSocketManager {
 
     const channel = `candle${intervalToOkxBar(interval)}`;
     const prev = this.activeKline;
-    const isSame =
-      prev &&
-      prev.instId === parsed.instId &&
-      prev.channel === channel;
+    const isSame = prev && prev.instId === parsed.instId && prev.channel === channel;
 
     this.activeKline = {
       symbol: `OKX:${parsed.instId}`,
@@ -222,6 +463,7 @@ class OkxWebSocketManager {
       channel,
       listener,
     };
+    this.ensureMonitoring();
 
     if (
       isSame &&
@@ -264,13 +506,22 @@ class OkxWebSocketManager {
     if (symbol !== undefined && interval !== undefined) {
       const parsed = parseOkxSymbol(symbol.trim().toUpperCase());
       const channel = `candle${intervalToOkxBar(interval)}`;
-      if (!parsed || this.activeKline.instId !== parsed.instId || this.activeKline.channel !== channel) {
+      if (
+        !parsed ||
+        this.activeKline.instId !== parsed.instId ||
+        this.activeKline.channel !== channel
+      ) {
         return;
       }
     }
     const prev = this.activeKline;
     this.activeKline = null;
+    this.klineLastMessageAt = 0;
+    this.klineOpenedAt = 0;
+    this.klineStatus = 'live';
     this.closeKlineSocket({ channel: prev.channel, instId: prev.instId });
+    this.ensureMonitoring();
+    this.emitStatusIfChanged();
   }
 
   private clearTickerTimers(): void {
@@ -317,7 +568,18 @@ class OkxWebSocketManager {
   private openTickerSocket(): void {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
     this.closeTickerSocket();
-    if (this.tickerInstIds.length === 0) return;
+    if (this.tickerInstIds.length === 0) {
+      this.tickerLastMessageAt = 0;
+      this.tickerOpenedAt = 0;
+      this.tickerStatus = 'live';
+      this.emitStatusIfChanged();
+      return;
+    }
+
+    this.tickerOpenedAt = Date.now();
+    this.tickerLastMessageAt = 0;
+    this.tickerStatus = 'reconnecting';
+    this.emitStatusIfChanged();
 
     try {
       const socket = new WebSocket(OKX_WS_PUBLIC);
@@ -326,6 +588,9 @@ class OkxWebSocketManager {
       socket.onopen = () => {
         if (this.tickerWs !== socket) return;
         this.tickerReconnectDelay = 1500;
+        this.tickerLastMessageAt = Date.now();
+        this.tickerStatus = 'live';
+        this.emitStatusIfChanged();
         this.sendTickerSubscribe(socket, this.tickerInstIds);
 
         this.tickerPingTimer = window.setInterval(() => {
@@ -341,6 +606,11 @@ class OkxWebSocketManager {
 
       socket.onmessage = (event) => {
         if (typeof event.data !== 'string' || this.tickerWs !== socket) return;
+        this.tickerLastMessageAt = Date.now();
+        if (this.tickerStatus !== 'live') {
+          this.tickerStatus = 'live';
+          this.emitStatusIfChanged();
+        }
         if (event.data === 'pong') return;
 
         let parsed: OkxTickerPayload;
@@ -368,7 +638,16 @@ class OkxWebSocketManager {
         if (this.tickerWs !== socket) return;
         this.tickerWs = null;
         this.clearTickerTimers();
-        if (this.tickerInstIds.length === 0) return;
+        if (this.tickerInstIds.length === 0) {
+          this.tickerStatus = 'live';
+          this.emitStatusIfChanged();
+          return;
+        }
+        this.tickerStatus =
+          typeof navigator !== 'undefined' && navigator.onLine === false
+            ? 'stale'
+            : 'reconnecting';
+        this.emitStatusIfChanged();
         this.tickerReconnectTimer = window.setTimeout(() => {
           this.tickerReconnectTimer = null;
           this.tickerReconnectDelay = Math.min(15000, Math.round(this.tickerReconnectDelay * 1.6));
@@ -376,7 +655,8 @@ class OkxWebSocketManager {
         }, this.tickerReconnectDelay);
       };
     } catch {
-      // Ignore offline errors
+      this.tickerStatus = 'stale';
+      this.emitStatusIfChanged();
     }
   }
 
@@ -403,9 +683,16 @@ class OkxWebSocketManager {
     this.tickerInstIdsKey = nextKey;
 
     if (instIds.length === 0) {
+      this.tickerLastMessageAt = 0;
+      this.tickerOpenedAt = 0;
+      this.tickerStatus = 'live';
       this.closeTickerSocket();
+      this.ensureMonitoring();
+      this.emitStatusIfChanged();
       return;
     }
+
+    this.ensureMonitoring();
 
     if (this.tickerWs && this.tickerWs.readyState === WebSocket.OPEN) {
       try {
@@ -442,8 +729,16 @@ class OkxWebSocketManager {
     this.tickerInstIds = [];
     this.tickerInstIdsKey = '';
     this.tickerListeners.clear();
+    this.klineLastMessageAt = 0;
+    this.klineOpenedAt = 0;
+    this.tickerLastMessageAt = 0;
+    this.tickerOpenedAt = 0;
+    this.klineStatus = 'live';
+    this.tickerStatus = 'live';
     this.closeKlineSocket();
     this.closeTickerSocket();
+    this.stopMonitoring();
+    this.emitStatusIfChanged();
   }
 }
 

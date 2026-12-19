@@ -14,8 +14,15 @@ import {
 } from './chartMarkerIcons';
 import { formatTimeframeBadge } from './cronAlerts';
 import { isDemoMode } from './demoMode';
-import { formatPrice } from './market';
+import { formatPrice, getCurrencySymbol } from './market';
 import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
+
+export interface AvgEntryOverlayData {
+  avgBuyPrice: number;
+  totalQuantity: number;
+  currency: string;
+  symbol: string;
+}
 
 export interface PriceAlertOverlayData {
   alertId: string;
@@ -1462,6 +1469,111 @@ export function registerCustomOverlays(): void {
       ) {
         points[0].value = performPoint.value;
       }
+    },
+  });
+
+  // 12. Read-only Portfolio Average Entry Price Dashed Horizontal Line + Inline Label + Y-Axis Pill
+  registerOverlay<AvgEntryOverlayData>({
+    name: 'avgEntryLine',
+    totalStep: 2,
+    lock: true,
+    needDefaultPointFigure: false,
+    needDefaultXAxisFigure: false,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
+      if (coordinates.length === 0) return [];
+      const c0 = coordinates[0];
+      const val = overlay.points?.[0]?.value;
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return [];
+
+      const data = overlay.extendData as AvgEntryOverlayData | undefined;
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const currencySym = getCurrencySymbol(data?.currency || 'USD');
+      const labelText = `Avg Entry ${currencySym}${formatPrice(val, precision)}`;
+      const badgeX = Math.max(12, bounding.width - 10);
+      const drawBadgeBelow = c0.y < 26;
+
+      return [
+        {
+          type: 'line',
+          ignoreEvent: true,
+          attrs: {
+            coordinates: [
+              { x: 0, y: c0.y },
+              { x: bounding.width, y: c0.y },
+            ],
+          },
+          styles: {
+            style: 'dashed',
+            dashedValue: [5, 4],
+            color: '#38bdf8',
+            size: 1.25,
+          },
+        },
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: badgeX,
+            y: drawBadgeBelow ? c0.y + 4 : c0.y - 4,
+            text: labelText,
+            align: 'right',
+            baseline: drawBadgeBelow ? 'top' : 'bottom',
+          },
+          styles: {
+            color: '#bae6fd',
+            size: 11,
+            weight: '600',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: 'rgba(15, 23, 42, 0.92)',
+            borderColor: 'rgba(56, 189, 248, 0.65)',
+            borderSize: 1,
+            borderRadius: 3,
+            paddingLeft: 6,
+            paddingRight: 6,
+            paddingTop: 2,
+            paddingBottom: 2,
+          },
+        },
+      ];
+    },
+    createYAxisFigures: ({ chart, overlay, coordinates, bounding, yAxis }) => {
+      if (coordinates.length === 0) return [];
+      const val = overlay.points?.[0]?.value;
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return [];
+
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const isFromZero = yAxis?.isFromZero() ?? true;
+      const x = isFromZero ? 0 : bounding.width;
+      const align = isFromZero ? 'left' : 'right';
+
+      return [
+        {
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x,
+            y: coordinates[0].y,
+            text: formatPrice(val, precision),
+            align,
+            baseline: 'middle',
+          },
+          styles: {
+            color: '#f0f9ff',
+            size: 11,
+            weight: '700',
+            family: 'JetBrains Mono, monospace',
+            backgroundColor: '#0284c7',
+            borderColor: '#38bdf8',
+            borderSize: 1,
+            borderRadius: 2,
+            paddingLeft: 5,
+            paddingRight: 5,
+            paddingTop: 3,
+            paddingBottom: 3,
+          },
+        },
+      ];
     },
   });
 }

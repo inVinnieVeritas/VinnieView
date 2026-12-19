@@ -6,6 +6,7 @@ import type {
   StockSearchResult,
   TickerQuote,
 } from '../types/trading';
+import { useSymbolQuote } from '../services/quoteStore';
 import {
   computeUtcDailyChange,
   extractTodayUtcDayOpen,
@@ -113,7 +114,7 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
   symbol,
   pair,
   stockInfo,
-  quote,
+  quote: quoteProp,
   fallbackRange,
   pricePrecision = 2,
   expanded: controlledExpanded,
@@ -121,6 +122,8 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
   onToggleExpanded,
   onUtcDayOpenResolved,
 }) => {
+  const storeQuote = useSymbolQuote(symbol);
+  const quote = quoteProp ?? storeQuote;
   const [internalExpanded, setInternalExpanded] = useState(true);
   const expanded = controlledExpanded !== undefined ? controlledExpanded : internalExpanded;
   const handleToggle = useCallback(() => {

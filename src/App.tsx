@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   auth,
@@ -32,6 +32,14 @@ import {
 } from './services/cloudSync';
 import { binanceWs } from './services/binanceWs';
 import { okxWs } from './services/okxWs';
+import {
+  getQuote,
+  getQuotesSnapshot,
+  mergeQuotes,
+  replaceQuotes,
+  setQuote,
+  subscribeQuoteUpdates,
+} from './services/quoteStore';
 import type {
   AlertDraft,
   AssetType,
@@ -77,7 +85,14 @@ import {
   resolveAlertSource,
   saveLocalAlerts,
 } from './utils/alerts';
-import { isCronEmaCondition } from './utils/cronAlerts';
+import {
+  ALERT_OUTLIER_DEVIATION_THRESHOLD,
+  ALERT_SPOT_REJECTION_COOLDOWN_MS,
+  computeRelativePriceDeviation,
+  doesQuoteSymbolMatchAlert,
+  isCronEmaCondition,
+  needsFreshSpotConfirmation,
+} from './utils/cronAlerts';
 import { sanitizeMarketBriefSettings } from './utils/marketBrief';
 import {
   applyLivePriceToUtcDayQuote,
@@ -100,6 +115,7 @@ import {
   generateHoldingId,
   generateTransactionId,
   loadLocalPortfolio,
+  matchPortfolioPositionForChart,
   MAX_PORTFOLIO_HOLDINGS,
   mergeHoldings,
   recalculateFromTransactions,
@@ -150,21 +166,35 @@ import {
   isRatioSymbol,
   MAX_COMPARE_OVERLAYS,
 } from './utils/ratio';
-import { AlertsPanel, type CreateAlertInput } from './components/AlertsPanel';
+import type { CreateAlertInput } from './components/AlertsPanel';
 import type { ChartAlertEditPatch } from './components/ChartAlertPopover';
 import { ChartCanvas, type ChartCanvasHandle } from './components/ChartCanvas';
 import { DrawingToolbar } from './components/DrawingToolbar';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { IndicatorMenu } from './components/IndicatorMenu';
-import { IndicatorSettingsModal } from './components/IndicatorSettingsModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
-import { PortfolioView } from './components/PortfolioView';
 import { OfflineIndicator } from './components/PWAInstallButton';
-import { SettingsModal } from './components/SettingsModal';
-import { SymbolSearchModal } from './components/SymbolSearchModal';
 import type { ActiveBarsSummary } from './components/SymbolDetailsCard';
 import { TopBar } from './components/TopBar';
 import { WatchlistSidebar } from './components/WatchlistSidebar';
+
+const AlertsPanel = React.lazy(() =>
+  import('./components/AlertsPanel').then((m) => ({ default: m.AlertsPanel }))
+);
+const IndicatorSettingsModal = React.lazy(() =>
+  import('./components/IndicatorSettingsModal').then((m) => ({
+    default: m.IndicatorSettingsModal,
+  }))
+);
+const PortfolioView = React.lazy(() =>
+  import('./components/PortfolioView').then((m) => ({ default: m.PortfolioView }))
+);
+const SettingsModal = React.lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const SymbolSearchModal = React.lazy(() =>
+  import('./components/SymbolSearchModal').then((m) => ({ default: m.SymbolSearchModal }))
+);
 
 interface PendingMergePayload {
   workspace: WorkspaceState;
@@ -173,6 +203,11 @@ interface PendingMergePayload {
 
 function VinnieViewApp() {
   const demoMode = useMemo(() => isDemoMode(), []);
+  const demoQuotesSeededRef = useRef(false);
+  if (demoMode && !demoQuotesSeededRef.current) {
+    demoQuotesSeededRef.current = true;
+    replaceQuotes(createDemoQuotes());
+  }
   const handleExitDemo = useCallback(() => {
     if (typeof window !== 'undefined') {
       window.location.assign(buildExitDemoUrl(window.location.href));
@@ -221,9 +256,6 @@ function VinnieViewApp() {
     Record<string, { pricePrecision: number; volumePrecision: number }>
   >({});
   const [loadingPairs, setLoadingPairs] = useState(true);
-  const [quotes, setQuotes] = useState<Record<string, TickerQuote>>(() =>
-    demoMode ? createDemoQuotes() : {}
-  );
 
   const [activeTool, setActiveTool] = useState<DrawingToolId>('cursor');
   const [magnetMode, setMagnetMode] = useState<MagnetMode>('normal');
@@ -270,13 +302,13 @@ function VinnieViewApp() {
   portfolioRef.current = portfolio;
   const alertsRef = useRef(alerts);
   alertsRef.current = alerts;
-  const quotesRef = useRef(quotes);
-  quotesRef.current = quotes;
   const utcDayOpenBySymbolRef = useRef<Map<string, UtcDayOpenBaseline>>(new Map());
   const [utcDayKeyState, setUtcDayKeyState] = useState<string>(() => getUtcDayKey());
   const pendingAlertUpdatesRef = useRef<Map<string, PriceAlert>>(new Map());
   const pendingAlertDeletesRef = useRef<Set<string>>(new Set());
   const prevQuotePricesRef = useRef<Record<string, number>>({});
+  const alertSpotRejectionCooldownRef = useRef<Map<string, number>>(new Map());
+  const verifyingAlertIdsRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
   const metaSaveTimerRef = useRef<number | null>(null);
   const displaySaveTimerRef = useRef<number | null>(null);
@@ -354,23 +386,18 @@ function VinnieViewApp() {
         return;
       }
       utcDayOpenBySymbolRef.current.set(symbol, { open, utcDayKey: key });
-      setQuotes((prev) => {
-        const existing = prev[symbol];
-        if (!existing) return prev;
-        const nextQuote = applyLivePriceToUtcDayQuote(existing, { open, utcDayKey: key });
-        if (
-          nextQuote.utcDayOpen === existing.utcDayOpen &&
-          nextQuote.utcDayKey === existing.utcDayKey &&
-          nextQuote.changePct === existing.changePct &&
-          nextQuote.priceChange === existing.priceChange
-        ) {
-          return prev;
-        }
-        return {
-          ...prev,
-          [symbol]: nextQuote,
-        };
-      });
+      const existing = getQuote(symbol);
+      if (!existing) return;
+      const nextQuote = applyLivePriceToUtcDayQuote(existing, { open, utcDayKey: key });
+      if (
+        nextQuote.utcDayOpen === existing.utcDayOpen &&
+        nextQuote.utcDayKey === existing.utcDayKey &&
+        nextQuote.changePct === existing.changePct &&
+        nextQuote.priceChange === existing.priceChange
+      ) {
+        return;
+      }
+      setQuote(symbol, nextQuote);
     },
     []
   );
@@ -497,7 +524,7 @@ function VinnieViewApp() {
   );
 
   useEffect(() => {
-    if (!binanceTickerKey) return;
+    if (demoMode || !binanceTickerKey) return;
     let active = true;
 
     const fetchBinanceTradingDayQuotes = async () => {
@@ -527,31 +554,29 @@ function VinnieViewApp() {
           }
         }
         if (validQuotes.length === 0) return;
-        setQuotes((prev) => {
-          const next = { ...prev };
-          for (const [sym, q] of validQuotes) {
-            try {
-              const existing = prev[sym];
-              const baseline = utcDayOpenBySymbolRef.current.get(sym);
-              // Keep fresher WebSocket price if we already have a newer tick, while anchoring changePct to utcDayOpen
-              const baseQuote =
-                existing && existing.updatedAt > q.updatedAt
-                  ? {
-                      ...q,
-                      price: existing.price,
-                      high24h: existing.high24h ?? q.high24h,
-                      low24h: existing.low24h ?? q.low24h,
-                      volume24h: existing.volume24h ?? q.volume24h,
-                      updatedAt: existing.updatedAt,
-                    }
-                  : q;
-              next[sym] = applyLivePriceToUtcDayQuote(baseQuote, baseline);
-            } catch {
-              // Isolate individual symbol reconciliation errors
-            }
+        const reconciledBatch: Record<string, TickerQuote> = {};
+        for (const [sym, q] of validQuotes) {
+          try {
+            const existing = getQuote(sym);
+            const baseline = utcDayOpenBySymbolRef.current.get(sym);
+            // Keep fresher WebSocket price if we already have a newer tick, while anchoring changePct to utcDayOpen
+            const baseQuote =
+              existing && existing.updatedAt > q.updatedAt
+                ? {
+                    ...q,
+                    price: existing.price,
+                    high24h: existing.high24h ?? q.high24h,
+                    low24h: existing.low24h ?? q.low24h,
+                    volume24h: existing.volume24h ?? q.volume24h,
+                    updatedAt: existing.updatedAt,
+                  }
+                : q;
+            reconciledBatch[sym] = applyLivePriceToUtcDayQuote(baseQuote, baseline);
+          } catch {
+            // Isolate individual symbol reconciliation errors
           }
-          return next;
-        });
+        }
+        mergeQuotes(reconciledBatch);
       } catch {
         // Ignore transient Binance tradingDay polling failures
       }
@@ -563,18 +588,16 @@ function VinnieViewApp() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [binanceTickerKey, utcDayKeyState]);
+  }, [demoMode, binanceTickerKey, utcDayKeyState]);
 
   useEffect(() => {
+    if (demoMode) return;
     const offBinance = binanceWs.onTicker((incomingQuote) => {
       try {
         if (!incomingQuote?.symbol || !Number.isFinite(incomingQuote.price)) return;
         const baseline = utcDayOpenBySymbolRef.current.get(incomingQuote.symbol);
         const reconciled = applyLivePriceToUtcDayQuote(incomingQuote, baseline);
-        setQuotes((prev) => ({
-          ...prev,
-          [reconciled.symbol]: reconciled,
-        }));
+        setQuote(reconciled.symbol, reconciled);
       } catch {
         // Isolate malformed live Binance ticks
       }
@@ -594,10 +617,7 @@ function VinnieViewApp() {
         }
         const baseline = utcDayOpenBySymbolRef.current.get(incomingQuote.symbol);
         const reconciled = applyLivePriceToUtcDayQuote(incomingQuote, baseline);
-        setQuotes((prev) => ({
-          ...prev,
-          [reconciled.symbol]: reconciled,
-        }));
+        setQuote(reconciled.symbol, reconciled);
       } catch {
         // Isolate malformed live OKX ticks
       }
@@ -606,12 +626,17 @@ function VinnieViewApp() {
       offBinance();
       offOkx();
     };
-  }, []);
+  }, [demoMode]);
 
   useEffect(() => {
+    if (demoMode) {
+      binanceWs.setTickerSymbols([]);
+      okxWs.setTickerSymbols([]);
+      return;
+    }
     binanceWs.setTickerSymbols(allTrackedSymbols);
     okxWs.setTickerSymbols(allTrackedSymbols);
-  }, [allTrackedSymbols]);
+  }, [demoMode, allTrackedSymbols]);
 
   // Poll live USD quotes for any on-chain DEX symbols in active chart, watchlist, or portfolio
   const dexTickerKey = useMemo(
@@ -624,7 +649,7 @@ function VinnieViewApp() {
   );
 
   useEffect(() => {
-    if (!dexTickerKey) return;
+    if (demoMode || !dexTickerKey) return;
     let active = true;
 
     const fetchDexQuotes = async () => {
@@ -655,10 +680,7 @@ function VinnieViewApp() {
             }
           }
           if (Object.keys(reconciledQuotes).length > 0) {
-            setQuotes((prev) => ({
-              ...prev,
-              ...reconciledQuotes,
-            }));
+            mergeQuotes(reconciledQuotes);
           }
         }
       } catch {
@@ -672,7 +694,7 @@ function VinnieViewApp() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [dexTickerKey, utcDayKeyState]);
+  }, [demoMode, dexTickerKey, utcDayKeyState]);
 
   // Poll live Kraken Spot quotes every 10s for any tracked Kraken symbols
   const krakenTickerKey = useMemo(
@@ -685,7 +707,7 @@ function VinnieViewApp() {
   );
 
   useEffect(() => {
-    if (!krakenTickerKey) return;
+    if (demoMode || !krakenTickerKey) return;
     let active = true;
 
     const fetchKrakenQuotes = async () => {
@@ -716,10 +738,7 @@ function VinnieViewApp() {
             }
           }
           if (Object.keys(reconciledQuotes).length > 0) {
-            setQuotes((prev) => ({
-              ...prev,
-              ...reconciledQuotes,
-            }));
+            mergeQuotes(reconciledQuotes);
           }
         }
       } catch {
@@ -733,7 +752,7 @@ function VinnieViewApp() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [krakenTickerKey, utcDayKeyState]);
+  }, [demoMode, krakenTickerKey, utcDayKeyState]);
 
   // Poll live KuCoin Spot quotes every 10s for any tracked KuCoin symbols
   const kucoinTickerKey = useMemo(
@@ -746,7 +765,7 @@ function VinnieViewApp() {
   );
 
   useEffect(() => {
-    if (!kucoinTickerKey) return;
+    if (demoMode || !kucoinTickerKey) return;
     let active = true;
 
     const fetchKucoinQuotes = async () => {
@@ -777,10 +796,7 @@ function VinnieViewApp() {
             }
           }
           if (Object.keys(reconciledQuotes).length > 0) {
-            setQuotes((prev) => ({
-              ...prev,
-              ...reconciledQuotes,
-            }));
+            mergeQuotes(reconciledQuotes);
           }
         }
       } catch {
@@ -794,7 +810,7 @@ function VinnieViewApp() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [kucoinTickerKey, utcDayKeyState]);
+  }, [demoMode, kucoinTickerKey, utcDayKeyState]);
 
   // Poll live Yahoo Finance quotes every 30s for any stock/ETF symbols in active chart, watchlist, or portfolio
   const stockTickerKey = useMemo(
@@ -807,7 +823,7 @@ function VinnieViewApp() {
   );
 
   useEffect(() => {
-    if (!stockTickerKey) return;
+    if (demoMode || !stockTickerKey) return;
     let active = true;
 
     const fetchStockQuotes = async () => {
@@ -824,10 +840,7 @@ function VinnieViewApp() {
             validStockQuotes[sym] = q;
           }
           if (Object.keys(validStockQuotes).length > 0) {
-            setQuotes((prev) => ({
-              ...prev,
-              ...validStockQuotes,
-            }));
+            mergeQuotes(validStockQuotes);
           }
         }
       } catch {
@@ -841,7 +854,7 @@ function VinnieViewApp() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [stockTickerKey]);
+  }, [demoMode, stockTickerKey]);
 
   // Poll live cross-asset Ratio quotes every 15s for any tracked RATIO: symbols
   const ratioTickerKey = useMemo(
@@ -854,7 +867,7 @@ function VinnieViewApp() {
   );
 
   useEffect(() => {
-    if (!ratioTickerKey) return;
+    if (demoMode || !ratioTickerKey) return;
     let active = true;
 
     const fetchRatioQuotes = async () => {
@@ -871,10 +884,7 @@ function VinnieViewApp() {
             validRatioQuotes[sym] = q;
           }
           if (Object.keys(validRatioQuotes).length > 0) {
-            setQuotes((prev) => ({
-              ...prev,
-              ...validRatioQuotes,
-            }));
+            mergeQuotes(validRatioQuotes);
           }
         }
       } catch {
@@ -888,7 +898,7 @@ function VinnieViewApp() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [ratioTickerKey]);
+  }, [demoMode, ratioTickerKey]);
 
   // Persist workspace, portfolio, alerts & compare overlays to localStorage continuously (disabled in ?demo=1)
   useEffect(() => {
@@ -913,107 +923,296 @@ function VinnieViewApp() {
     saveCompareOverlays(compareOverlays);
   }, [demoMode, compareOverlays]);
 
-  // Evaluate armed price alerts against live streaming quotes
+  // Evaluate armed price alerts imperatively via quoteStore (zero App re-renders on price ticks)
   useEffect(() => {
-    const currentAlerts = alertsRef.current;
-    const triggeredIds: PriceAlert[] = [];
+    const rollbackRejectedAlert = (originalAlert: PriceAlert, currentUser: User) => {
+      const rollbackAt = Date.now();
+      alertSpotRejectionCooldownRef.current.set(
+        originalAlert.id,
+        rollbackAt + ALERT_SPOT_REJECTION_COOLDOWN_MS
+      );
+      const restored: PriceAlert = {
+        ...originalAlert,
+        active: true,
+        triggeredAt: null,
+        updatedAt: rollbackAt,
+      };
+      const next = alertsRef.current.map((a) => (a.id === originalAlert.id ? restored : a));
+      alertsRef.current = next;
+      setAlerts(next);
+      setTriggeredToast((prev) => (prev && prev.id === originalAlert.id ? null : prev));
 
-    for (const alert of currentAlerts) {
-      if (!alert.active) continue;
-      const quote = quotes[alert.symbol];
-      if (!quote || !Number.isFinite(quote.price) || quote.price <= 0) continue;
-      const prevPrice = prevQuotePricesRef.current[alert.symbol] ?? null;
-      if (evaluatePriceAlertTrigger(alert, prevPrice, quote.price)) {
-        triggeredIds.push(alert);
+      pendingAlertUpdatesRef.current.set(restored.id, restored);
+      void updateCloudAlert(currentUser.uid, restored)
+        .catch((err) => {
+          console.error('Failed to re-arm spot-rejected alert:', err);
+        })
+        .finally(() => {
+          if (pendingAlertUpdatesRef.current.get(restored.id) === restored) {
+            pendingAlertUpdatesRef.current.delete(restored.id);
+          }
+        });
+    };
+
+    const finalizeTriggeredAlerts = (
+      items: Array<{ alert: PriceAlert; triggeredPrice: number }>,
+      currentUser: User | null,
+      alreadyNotifiedServer: boolean
+    ) => {
+      if (items.length === 0) return;
+      const now = Date.now();
+      const triggeredSet = new Set(items.map((entry) => entry.alert.id));
+      const nextAlerts = alertsRef.current.map((a) =>
+        triggeredSet.has(a.id) && a.active
+          ? { ...a, active: false, triggeredAt: now, updatedAt: now }
+          : a
+      );
+      alertsRef.current = nextAlerts;
+      setAlerts(nextAlerts);
+      setHasUnreadAlertTrigger(true);
+
+      const first = items[0].alert;
+      const displaySym = formatSymbolDisplay(first.symbol);
+      const bodyText = `${displaySym} ${formatAlertConditionLabel(first.condition).toLowerCase()} $${formatPrice(first.targetPrice)}${first.note ? ` · ${first.note}` : ''}`;
+
+      setTriggeredToast({
+        id: first.id,
+        symbol: first.symbol,
+        message: bodyText,
+      });
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
       }
-    }
+      toastTimerRef.current = window.setTimeout(() => {
+        setTriggeredToast(null);
+      }, 8000);
 
-    // Update observed price cache for cross detection
-    for (const [sym, q] of Object.entries(quotes)) {
-      if (Number.isFinite(q.price) && q.price > 0) {
+      for (const { alert: item, triggeredPrice } of items) {
+        const symLabel = formatSymbolDisplay(item.symbol);
+        const notifBody = `${symLabel} ${formatAlertConditionLabel(item.condition).toLowerCase()} $${formatPrice(item.targetPrice)}${item.note ? ` — ${item.note}` : ''}`;
+        void showLocalPriceAlertNotification(`VinnieView Alert: ${symLabel}`, notifBody, item.symbol);
+
+        if (currentUser && !demoMode) {
+          const updatedTriggered: PriceAlert = {
+            ...item,
+            active: false,
+            triggeredAt: now,
+            updatedAt: now,
+          };
+          pendingAlertUpdatesRef.current.set(updatedTriggered.id, updatedTriggered);
+          void updateCloudAlert(currentUser.uid, updatedTriggered)
+            .catch((err) => {
+              console.error('Failed to sync triggered alert:', err);
+            })
+            .finally(() => {
+              if (pendingAlertUpdatesRef.current.get(updatedTriggered.id) === updatedTriggered) {
+                pendingAlertUpdatesRef.current.delete(updatedTriggered.id);
+              }
+            });
+
+          if (!alreadyNotifiedServer) {
+            void currentUser
+              .getIdToken()
+              .then((idToken) =>
+                fetch('/api/alerts/notify-telegram', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`,
+                  },
+                  body: JSON.stringify({
+                    alertId: item.id,
+                    symbol: item.symbol,
+                    condition: item.condition,
+                    targetPrice: item.targetPrice,
+                    triggeredPrice,
+                    note: item.note,
+                  }),
+                })
+              )
+              .then(async (res) => {
+                if (!res.ok) return;
+                const payload = (await res.json().catch(() => null)) as {
+                  rejected?: boolean;
+                  reason?: string;
+                  confirmedSpotPrice?: number | null;
+                } | null;
+                if (payload?.rejected) {
+                  console.warn('[alerts] Server spot-check rejected trigger; keeping alert armed:', {
+                    alertId: item.id,
+                    symbol: item.symbol,
+                    rawPrice: triggeredPrice,
+                    confirmedSpotPrice: payload.confirmedSpotPrice ?? null,
+                    reason: payload.reason ?? 'unknown',
+                  });
+                  rollbackRejectedAlert(item, currentUser);
+                }
+              })
+              .catch(() => {
+                // Optional Telegram forwarding is best-effort for within-threshold triggers
+              });
+          }
+        }
+      }
+    };
+
+    const evaluateChangedQuotes = (changedSymbols: readonly string[]) => {
+      const latestQuotes = getQuotesSnapshot();
+      const changedSet = new Set(changedSymbols);
+      const currentAlerts = alertsRef.current;
+      const currentUser = userRef.current;
+      const nowMs = Date.now();
+      const immediateTriggers: Array<{ alert: PriceAlert; triggeredPrice: number }> = [];
+      const deferredVerifyTriggers: Array<{ alert: PriceAlert; triggeredPrice: number }> = [];
+
+      for (const alert of currentAlerts) {
+        if (!alert.active || !changedSet.has(alert.symbol)) continue;
+        const cooldownUntil = alertSpotRejectionCooldownRef.current.get(alert.id);
+        if (cooldownUntil !== undefined) {
+          if (cooldownUntil > nowMs) continue;
+          alertSpotRejectionCooldownRef.current.delete(alert.id);
+        }
+        if (verifyingAlertIdsRef.current.has(alert.id)) continue;
+
+        const quote = latestQuotes[alert.symbol];
+        if (!quote || !Number.isFinite(quote.price) || quote.price <= 0) continue;
+        if (!doesQuoteSymbolMatchAlert(alert.symbol, quote.symbol)) continue;
+
+        const prevPrice = prevQuotePricesRef.current[alert.symbol] ?? null;
+        if (!evaluatePriceAlertTrigger(alert, prevPrice, quote.price, quote.symbol)) continue;
+
+        if (currentUser && !demoMode) {
+          const spotDecision = needsFreshSpotConfirmation({
+            candidatePrice: quote.price,
+            targetPrice: alert.targetPrice,
+            lastValidPrice: prevPrice,
+            threshold: ALERT_OUTLIER_DEVIATION_THRESHOLD,
+            requireWhenHistoryMissing: false,
+          });
+          if (spotDecision.required) {
+            deferredVerifyTriggers.push({ alert, triggeredPrice: quote.price });
+            continue;
+          }
+        }
+
+        immediateTriggers.push({ alert, triggeredPrice: quote.price });
+      }
+
+      // Update observed price cache for cross detection without letting unverified >10% outliers poison it
+      for (const sym of changedSymbols) {
+        const q = latestQuotes[sym];
+        if (!q || !Number.isFinite(q.price) || q.price <= 0) continue;
+        if (!doesQuoteSymbolMatchAlert(sym, q.symbol)) continue;
+        const existingPrev = prevQuotePricesRef.current[sym];
+        if (
+          existingPrev !== undefined &&
+          (computeRelativePriceDeviation(q.price, existingPrev) ?? 0) >
+            ALERT_OUTLIER_DEVIATION_THRESHOLD
+        ) {
+          continue;
+        }
+        prevQuotePricesRef.current[sym] = q.price;
+      }
+
+      if (immediateTriggers.length > 0) {
+        finalizeTriggeredAlerts(immediateTriggers, currentUser, false);
+      }
+
+      // For >10% outlier candidates, confirm with server spot check BEFORE disarming or notifying
+      if (deferredVerifyTriggers.length > 0 && currentUser && !demoMode) {
+        for (const candidate of deferredVerifyTriggers) {
+          verifyingAlertIdsRef.current.add(candidate.alert.id);
+          void currentUser
+            .getIdToken()
+            .then((idToken) =>
+              fetch('/api/alerts/notify-telegram', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${idToken}`,
+                },
+                body: JSON.stringify({
+                  alertId: candidate.alert.id,
+                  symbol: candidate.alert.symbol,
+                  condition: candidate.alert.condition,
+                  targetPrice: candidate.alert.targetPrice,
+                  triggeredPrice: candidate.triggeredPrice,
+                  note: candidate.alert.note,
+                }),
+              })
+            )
+            .then(async (res) => {
+              if (!res.ok) {
+                alertSpotRejectionCooldownRef.current.set(
+                  candidate.alert.id,
+                  Date.now() + ALERT_SPOT_REJECTION_COOLDOWN_MS
+                );
+                return;
+              }
+              const payload = (await res.json().catch(() => null)) as {
+                ok?: boolean;
+                rejected?: boolean;
+                reason?: string;
+                effectivePrice?: number;
+                confirmedSpotPrice?: number | null;
+              } | null;
+              if (!payload || payload.rejected || !payload.ok) {
+                alertSpotRejectionCooldownRef.current.set(
+                  candidate.alert.id,
+                  Date.now() + ALERT_SPOT_REJECTION_COOLDOWN_MS
+                );
+                console.warn('[alerts] Blocked outlier alert trigger; keeping alert armed:', {
+                  alertId: candidate.alert.id,
+                  symbol: candidate.alert.symbol,
+                  rawPrice: candidate.triggeredPrice,
+                  confirmedSpotPrice: payload?.confirmedSpotPrice ?? null,
+                  reason: payload?.reason ?? 'spot_check_failed',
+                });
+                return;
+              }
+
+              const confirmedPrice =
+                typeof payload.effectivePrice === 'number' &&
+                Number.isFinite(payload.effectivePrice) &&
+                payload.effectivePrice > 0
+                  ? payload.effectivePrice
+                  : candidate.triggeredPrice;
+              prevQuotePricesRef.current[candidate.alert.symbol] = confirmedPrice;
+              const stillArmed = alertsRef.current.find(
+                (a) => a.id === candidate.alert.id && a.active
+              );
+              if (stillArmed) {
+                finalizeTriggeredAlerts(
+                  [{ alert: stillArmed, triggeredPrice: confirmedPrice }],
+                  currentUser,
+                  true
+                );
+              }
+            })
+            .catch(() => {
+              // Fail closed on network errors: keep alert armed and retry after brief cooldown
+              alertSpotRejectionCooldownRef.current.set(
+                candidate.alert.id,
+                Date.now() + ALERT_SPOT_REJECTION_COOLDOWN_MS
+              );
+            })
+            .finally(() => {
+              verifyingAlertIdsRef.current.delete(candidate.alert.id);
+            });
+        }
+      }
+    };
+
+    // Seed observed prices from any quotes already in store
+    const initialQuotes = getQuotesSnapshot();
+    for (const [sym, q] of Object.entries(initialQuotes)) {
+      if (Number.isFinite(q.price) && q.price > 0 && doesQuoteSymbolMatchAlert(sym, q.symbol)) {
         prevQuotePricesRef.current[sym] = q.price;
       }
     }
 
-    if (triggeredIds.length === 0) return;
-
-    const now = Date.now();
-    const triggeredSet = new Set(triggeredIds.map((a) => a.id));
-    const nextAlerts = currentAlerts.map((a) =>
-      triggeredSet.has(a.id)
-        ? { ...a, active: false, triggeredAt: now, updatedAt: now }
-        : a
-    );
-    alertsRef.current = nextAlerts;
-    setAlerts(nextAlerts);
-    setHasUnreadAlertTrigger(true);
-
-    const first = triggeredIds[0];
-    const displaySym = formatSymbolDisplay(first.symbol);
-    const bodyText = `${displaySym} ${formatAlertConditionLabel(first.condition).toLowerCase()} $${formatPrice(first.targetPrice)}${first.note ? ` · ${first.note}` : ''}`;
-
-    setTriggeredToast({
-      id: first.id,
-      symbol: first.symbol,
-      message: bodyText,
-    });
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setTriggeredToast(null);
-    }, 8000);
-
-    for (const item of triggeredIds) {
-      const symLabel = formatSymbolDisplay(item.symbol);
-      const notifBody = `${symLabel} ${formatAlertConditionLabel(item.condition).toLowerCase()} $${formatPrice(item.targetPrice)}${item.note ? ` — ${item.note}` : ''}`;
-      void showLocalPriceAlertNotification(`VinnieView Alert: ${symLabel}`, notifBody, item.symbol);
-
-      const triggeredPrice = quotes[item.symbol]?.price ?? item.targetPrice;
-      const currentUser = userRef.current;
-      if (currentUser) {
-        const updatedTriggered: PriceAlert = {
-          ...item,
-          active: false,
-          triggeredAt: now,
-          updatedAt: now,
-        };
-        pendingAlertUpdatesRef.current.set(updatedTriggered.id, updatedTriggered);
-        void updateCloudAlert(currentUser.uid, updatedTriggered)
-          .catch((err) => {
-            console.error('Failed to sync triggered alert:', err);
-          })
-          .finally(() => {
-            if (pendingAlertUpdatesRef.current.get(updatedTriggered.id) === updatedTriggered) {
-              pendingAlertUpdatesRef.current.delete(updatedTriggered.id);
-            }
-          });
-
-        void currentUser
-          .getIdToken()
-          .then((idToken) =>
-            fetch('/api/alerts/notify-telegram', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${idToken}`,
-              },
-              body: JSON.stringify({
-                alertId: item.id,
-                symbol: item.symbol,
-                condition: item.condition,
-                targetPrice: item.targetPrice,
-                triggeredPrice,
-                note: item.note,
-              }),
-            })
-          )
-          .catch(() => {
-            // Optional Telegram forwarding is best-effort
-          });
-      }
-    }
-  }, [quotes]);
+    return subscribeQuoteUpdates(evaluateChangedQuotes);
+  }, [demoMode]);
 
   // Live evaluation & chart snapshot hydration for dynamic EMA alerts
   const activeEmaAlertsKey = useMemo(
@@ -1031,7 +1230,7 @@ function VinnieViewApp() {
   useEffect(() => {
     const emaAlerts = alertsRef.current.filter((a) => isEmaAlert(a)).slice(0, 50);
     if (demoMode) {
-      setEmaSnapshots(createDemoEmaSnapshots(emaAlerts, quotesRef.current));
+      setEmaSnapshots(createDemoEmaSnapshots(emaAlerts, getQuotesSnapshot()));
       return;
     }
     if (!user || emaAlerts.length === 0) {
@@ -1052,7 +1251,7 @@ function VinnieViewApp() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             items: currentList.map((a) => {
-              const liveQuotePrice = quotesRef.current[a.symbol]?.price;
+              const liveQuotePrice = getQuote(a.symbol)?.price;
               const prevPrice = prevQuotePricesRef.current[a.symbol];
               return {
                 key: a.id,
@@ -1111,13 +1310,17 @@ function VinnieViewApp() {
             updatedAt: now,
           };
           if (alert.active && snap.triggered && typeof snap.emaValue === 'number' && snap.emaValue > 0) {
+            const cooldownUntil = alertSpotRejectionCooldownRef.current.get(alert.id);
+            if (cooldownUntil !== undefined && cooldownUntil > now) {
+              continue;
+            }
             triggeredItems.push({
               alert,
               emaValue: snap.emaValue,
               evaluatedPrice:
                 typeof snap.evaluatedPrice === 'number' && snap.evaluatedPrice > 0
                   ? snap.evaluatedPrice
-                  : quotesRef.current[alert.symbol]?.price ?? snap.emaValue,
+                  : getQuote(alert.symbol)?.price ?? snap.emaValue,
             });
           }
         }
@@ -1219,6 +1422,50 @@ function VinnieViewApp() {
                   }),
                 })
               )
+              .then(async (notifyRes) => {
+                if (!notifyRes.ok) return;
+                const notifyPayload = (await notifyRes.json().catch(() => null)) as {
+                  rejected?: boolean;
+                  reason?: string;
+                  confirmedSpotPrice?: number | null;
+                } | null;
+                if (notifyPayload?.rejected) {
+                  const rollbackAt = Date.now();
+                  alertSpotRejectionCooldownRef.current.set(
+                    hit.alert.id,
+                    rollbackAt + ALERT_SPOT_REJECTION_COOLDOWN_MS
+                  );
+                  console.warn('[alerts] Server spot-check rejected EMA trigger; keeping alert armed:', {
+                    alertId: hit.alert.id,
+                    symbol: hit.alert.symbol,
+                    rawPrice: hit.evaluatedPrice,
+                    confirmedSpotPrice: notifyPayload.confirmedSpotPrice ?? null,
+                    reason: notifyPayload.reason ?? 'unknown',
+                  });
+                  const restored: PriceAlert = {
+                    ...hit.alert,
+                    active: true,
+                    triggeredAt: null,
+                    updatedAt: rollbackAt,
+                  };
+                  const rolledBack = alertsRef.current.map((a) =>
+                    a.id === hit.alert.id ? restored : a
+                  );
+                  alertsRef.current = rolledBack;
+                  setAlerts(rolledBack);
+                  setTriggeredToast((prev) => (prev && prev.id === hit.alert.id ? null : prev));
+                  pendingAlertUpdatesRef.current.set(restored.id, restored);
+                  void updateCloudAlert(currentUser.uid, restored)
+                    .catch((err) => {
+                      console.error('Failed to re-arm spot-rejected EMA alert:', err);
+                    })
+                    .finally(() => {
+                      if (pendingAlertUpdatesRef.current.get(restored.id) === restored) {
+                        pendingAlertUpdatesRef.current.delete(restored.id);
+                      }
+                    });
+                }
+              })
               .catch(() => {
                 // Best-effort Telegram forwarding
               });
@@ -2042,15 +2289,12 @@ function VinnieViewApp() {
           setDexPairs((prev) => ({ ...prev, [pair.symbol]: pair }));
         }
         if (typeof pair.priceUsd === 'number' && Number.isFinite(pair.priceUsd)) {
-          setQuotes((prev) => ({
-            ...prev,
-            [pair.symbol]: {
-              symbol: pair.symbol,
-              price: pair.priceUsd!,
-              changePct: typeof pair.change24h === 'number' ? pair.change24h : 0,
-              updatedAt: Date.now(),
-            },
-          }));
+          setQuote(pair.symbol, {
+            symbol: pair.symbol,
+            price: pair.priceUsd,
+            changePct: typeof pair.change24h === 'number' ? pair.change24h : 0,
+            updatedAt: Date.now(),
+          });
         }
       }
       if (stockInfo) {
@@ -2528,6 +2772,22 @@ function VinnieViewApp() {
     },
     [demoMode, scheduleCloudDisplaySave]
   );
+
+  const handleToggleTradeMarkers = useCallback(() => {
+    const curr = workspaceRef.current.display;
+    handleDisplayChange({
+      ...curr,
+      showTradeMarkers: curr.showTradeMarkers === false,
+    });
+  }, [handleDisplayChange]);
+
+  const handleToggleAvgEntryLine = useCallback(() => {
+    const curr = workspaceRef.current.display;
+    handleDisplayChange({
+      ...curr,
+      showAvgEntryLine: curr.showAvgEntryLine === false,
+    });
+  }, [handleDisplayChange]);
 
   const handleMarketBriefChange = useCallback((brief: MarketBriefSettings) => {
     const cleanBrief = sanitizeMarketBriefSettings(brief);
@@ -3332,10 +3592,10 @@ function VinnieViewApp() {
             sanitizeMarketBriefSettings(workspace.marketBrief),
             portfolio,
             alerts,
-            quotes
+            getQuotesSnapshot()
           )
         : null,
-    [demoMode, workspace.marketBrief, portfolio, alerts, quotes]
+    [demoMode, workspace.marketBrief, portfolio, alerts]
   );
 
   const handleInitialBarsLoaded = useCallback(
@@ -3430,8 +3690,16 @@ function VinnieViewApp() {
     []
   );
 
-  const handleLatestBar = useCallback((bar: OhlcBar) => {
-    const sym = workspaceRef.current.activeSymbol;
+  const handleLatestBar = useCallback((barSymbol: string, bar: OhlcBar) => {
+    if (demoMode) return;
+    const activeSym = workspaceRef.current.activeSymbol;
+    if (!barSymbol || !doesQuoteSymbolMatchAlert(barSymbol, activeSym)) {
+      return;
+    }
+    if (!Number.isFinite(bar.close) || bar.close <= 0) {
+      return;
+    }
+    const sym = barSymbol;
     const activeInterval = workspaceRef.current.activeInterval;
     const isDailyCryptoBar =
       activeInterval === '1d' && !isStockSymbol(sym) && Number.isFinite(bar.open) && bar.open > 0;
@@ -3441,13 +3709,14 @@ function VinnieViewApp() {
       utcDayOpenBySymbolRef.current.set(sym, { open: bar.open, utcDayKey: todayKey });
     }
 
-    setQuotes((prev) => {
-      const existing = prev[sym];
-      if (isDailyCryptoBar && getUtcDayKey(bar.timestamp) === todayKey) {
-        const baseline: UtcDayOpenBaseline = { open: bar.open, utcDayKey: todayKey };
-        const baseQuote: TickerQuote = existing
+    const existing = getQuote(sym);
+    if (isDailyCryptoBar && getUtcDayKey(bar.timestamp) === todayKey) {
+      const baseline: UtcDayOpenBaseline = { open: bar.open, utcDayKey: todayKey };
+      const baseQuote: TickerQuote =
+        existing && doesQuoteSymbolMatchAlert(sym, existing.symbol)
           ? {
               ...existing,
+              symbol: sym,
               price: bar.close,
               updatedAt: Date.now(),
             }
@@ -3457,23 +3726,17 @@ function VinnieViewApp() {
               changePct: ((bar.close - bar.open) / bar.open) * 100,
               updatedAt: Date.now(),
             };
-        return {
-          ...prev,
-          [sym]: applyLivePriceToUtcDayQuote(baseQuote, baseline),
-        };
-      }
-      if (existing) return prev;
-      return {
-        ...prev,
-        [sym]: {
-          symbol: sym,
-          price: bar.close,
-          changePct: bar.open > 0 ? ((bar.close - bar.open) / bar.open) * 100 : 0,
-          updatedAt: Date.now(),
-        },
-      };
+      setQuote(sym, applyLivePriceToUtcDayQuote(baseQuote, baseline));
+      return;
+    }
+    if (existing) return;
+    setQuote(sym, {
+      symbol: sym,
+      price: bar.close,
+      changePct: bar.open > 0 ? ((bar.close - bar.open) / bar.open) * 100 : 0,
+      updatedAt: Date.now(),
     });
-  }, []);
+  }, [demoMode]);
 
   // Global Cmd/Ctrl+K shortcut for Symbol Search
   useEffect(() => {
@@ -3517,7 +3780,7 @@ function VinnieViewApp() {
     if (isRatioSymbol(workspace.activeSymbol)) {
       const resolved = resolvedPrecisions[workspace.activeSymbol];
       if (resolved) return resolved.pricePrecision;
-      const quote = quotes[workspace.activeSymbol];
+      const quote = getQuote(workspace.activeSymbol);
       if (quote && Number.isFinite(quote.price) && quote.price > 0) {
         return inferRatioPricePrecision(quote.price);
       }
@@ -3527,7 +3790,7 @@ function VinnieViewApp() {
     const resolved = resolvedPrecisions[workspace.activeSymbol];
     if (resolved) return resolved.pricePrecision;
     if (isStockSymbol(workspace.activeSymbol)) return 2;
-    const quote = quotes[workspace.activeSymbol];
+    const quote = getQuote(workspace.activeSymbol);
     if (quote && Number.isFinite(quote.price)) {
       return inferPricePrecision(quote.price);
     }
@@ -3540,7 +3803,7 @@ function VinnieViewApp() {
       LINKUSDT: 2,
     };
     return defaults[workspace.activeSymbol] ?? 2;
-  }, [activePair, resolvedPrecisions, quotes, workspace.activeSymbol]);
+  }, [activePair, resolvedPrecisions, workspace.activeSymbol]);
 
   const activeIndicatorCount = useMemo(() => {
     const ind = workspace.indicators;
@@ -3570,6 +3833,11 @@ function VinnieViewApp() {
       )
       .slice(0, 20);
   }, [alerts, workspace.activeSymbol]);
+
+  const activeChartPosition = useMemo(
+    () => matchPortfolioPositionForChart(workspace.activeSymbol, portfolio),
+    [workspace.activeSymbol, portfolio]
+  );
 
   const activeSymbolDrawings = workspace.drawingsBySymbol[workspace.activeSymbol] ?? [];
   const allDrawingsLocked =
@@ -3609,7 +3877,7 @@ function VinnieViewApp() {
         activePairLogoUrl={activePair?.logoUrl}
         activeInterval={workspace.activeInterval}
         pricePrecision={activePricePrecision}
-        liveQuote={quotes[workspace.activeSymbol]}
+        demoMode={demoMode}
         activeIndicatorCount={activeIndicatorCount}
         saveStatus={authReady ? saveStatus : 'local'}
         user={user}
@@ -3829,32 +4097,42 @@ function VinnieViewApp() {
             onRemoveCompareOverlay={handleRemoveCompareOverlay}
             onClearCompareOverlays={handleClearCompareOverlays}
             onOpenRatioFromCompare={(ratioSym) => handleSelectSymbol(ratioSym)}
+            chartPosition={activeChartPosition}
+            onToggleTradeMarkers={handleToggleTradeMarkers}
+            onToggleAvgEntryLine={handleToggleAvgEntryLine}
           />
         </div>
 
         {showPortfolioView && (
-          <PortfolioView
-            holdings={portfolio}
-            quotes={quotes}
-            pairs={pairs}
-            krakenPairs={krakenPairs}
-            kucoinPairs={kucoinPairs}
-            okxPairs={okxPairs}
-            dexPairs={dexPairs}
-            stockMeta={stockMeta}
-            onLogTransaction={handleLogTransaction}
-            onUpdateTransaction={handleUpdateTransaction}
-            onDeleteTransaction={handleDeleteTransaction}
-            onUpdateHolding={handleUpdateHolding}
-            onDeleteHolding={handleDeleteHolding}
-            onOpenChart={(sym) => handleSelectSymbol(sym)}
-            demoMode={demoMode}
-            onExitDemo={handleExitDemo}
-            onClose={() => {
-              setPortfolioOpen(false);
-              setMobileTab('chart');
-            }}
-          />
+          <Suspense
+            fallback={
+              <div className="flex flex-1 items-center justify-center bg-[#131722] text-xs font-medium text-[#868993]">
+                Loading portfolio…
+              </div>
+            }
+          >
+            <PortfolioView
+              holdings={portfolio}
+              pairs={pairs}
+              krakenPairs={krakenPairs}
+              kucoinPairs={kucoinPairs}
+              okxPairs={okxPairs}
+              dexPairs={dexPairs}
+              stockMeta={stockMeta}
+              onLogTransaction={handleLogTransaction}
+              onUpdateTransaction={handleUpdateTransaction}
+              onDeleteTransaction={handleDeleteTransaction}
+              onUpdateHolding={handleUpdateHolding}
+              onDeleteHolding={handleDeleteHolding}
+              onOpenChart={(sym) => handleSelectSymbol(sym)}
+              demoMode={demoMode}
+              onExitDemo={handleExitDemo}
+              onClose={() => {
+                setPortfolioOpen(false);
+                setMobileTab('chart');
+              }}
+            />
+          </Suspense>
         )}
 
         {/* Mobile Full-Screen Watchlist Tab */}
@@ -3875,7 +4153,6 @@ function VinnieViewApp() {
             okxPairs={okxPairs}
             dexPairs={dexPairs}
             stockMeta={stockMeta}
-            quotes={quotes}
             onSelectSymbol={handleSelectSymbol}
             onAddSymbol={handleAddWatchlistSymbol}
             onRemoveSymbol={handleRemoveWatchlistSymbol}
@@ -3890,31 +4167,32 @@ function VinnieViewApp() {
 
         {/* Mobile Full-Screen Alerts Tab */}
         {isMobileViewport && mobileTab === 'alerts' && (
-          <AlertsPanel
-            mode="mobile-tab"
-            open
-            alerts={alerts}
-            activeSymbol={workspace.activeSymbol}
-            activeInterval={workspace.activeInterval}
-            emaPeriods={workspace.indicators.ema.periods}
-            emaSnapshots={emaSnapshots}
-            watchlist={workspace.watchlist}
-            quotes={quotes}
-            draft={alertDraft}
-            onClearDraft={() => setAlertDraft(null)}
-            onCreateAlert={handleCreateAlert}
-            onToggleAlert={handleToggleAlert}
-            onRearmAlert={handleRearmAlert}
-            onDeleteAlert={handleDeleteAlert}
-            onSelectSymbol={handleSelectSymbol}
-            onSelectSymbolAndInterval={handleSelectSymbolAndInterval}
-            isSignedIn={Boolean(user)}
-            pushSubscription={pushSubscription}
-            onUpdatePushSubscription={handleUpdatePushSubscription}
-            onSendTestTelegram={handleSendTestTelegram}
-            onOpenSignIn={handleSignIn}
-            demoMode={demoMode}
-          />
+          <Suspense fallback={null}>
+            <AlertsPanel
+              mode="mobile-tab"
+              open
+              alerts={alerts}
+              activeSymbol={workspace.activeSymbol}
+              activeInterval={workspace.activeInterval}
+              emaPeriods={workspace.indicators.ema.periods}
+              emaSnapshots={emaSnapshots}
+              watchlist={workspace.watchlist}
+              draft={alertDraft}
+              onClearDraft={() => setAlertDraft(null)}
+              onCreateAlert={handleCreateAlert}
+              onToggleAlert={handleToggleAlert}
+              onRearmAlert={handleRearmAlert}
+              onDeleteAlert={handleDeleteAlert}
+              onSelectSymbol={handleSelectSymbol}
+              onSelectSymbolAndInterval={handleSelectSymbolAndInterval}
+              isSignedIn={Boolean(user)}
+              pushSubscription={pushSubscription}
+              onUpdatePushSubscription={handleUpdatePushSubscription}
+              onSendTestTelegram={handleSendTestTelegram}
+              onOpenSignIn={handleSignIn}
+              demoMode={demoMode}
+            />
+          </Suspense>
         )}
 
         {/* Desktop Single-Column Right Watchlist Sidebar (preserved >= 768px) */}
@@ -3934,7 +4212,6 @@ function VinnieViewApp() {
             okxPairs={okxPairs}
             dexPairs={dexPairs}
             stockMeta={stockMeta}
-            quotes={quotes}
             onSelectSymbol={handleSelectSymbol}
             onAddSymbol={handleAddWatchlistSymbol}
             onRemoveSymbol={handleRemoveWatchlistSymbol}
@@ -3959,51 +4236,55 @@ function VinnieViewApp() {
         hasUnreadTrigger={hasUnreadAlertTrigger}
       />
 
-      {/* Desktop Right-Side Price Alerts Drawer (>= 768px) */}
-      {!isMobileViewport && (
-        <AlertsPanel
-          mode="drawer"
-          open={alertsOpen}
-          onClose={() => setAlertsOpen(false)}
-          alerts={alerts}
-          activeSymbol={workspace.activeSymbol}
-          activeInterval={workspace.activeInterval}
-          emaPeriods={workspace.indicators.ema.periods}
-          emaSnapshots={emaSnapshots}
-          watchlist={workspace.watchlist}
-          quotes={quotes}
-          draft={alertDraft}
-          onClearDraft={() => setAlertDraft(null)}
-          onCreateAlert={handleCreateAlert}
-          onToggleAlert={handleToggleAlert}
-          onRearmAlert={handleRearmAlert}
-          onDeleteAlert={handleDeleteAlert}
-          onSelectSymbol={handleSelectSymbol}
-          onSelectSymbolAndInterval={handleSelectSymbolAndInterval}
-          isSignedIn={Boolean(user)}
-          pushSubscription={pushSubscription}
-          onUpdatePushSubscription={handleUpdatePushSubscription}
-          onSendTestTelegram={handleSendTestTelegram}
-          onOpenSignIn={handleSignIn}
-          demoMode={demoMode}
-        />
+      {/* Desktop Right-Side Price Alerts Drawer (>= 768px) — mounted only when open */}
+      {!isMobileViewport && alertsOpen && (
+        <Suspense fallback={null}>
+          <AlertsPanel
+            mode="drawer"
+            open={alertsOpen}
+            onClose={() => setAlertsOpen(false)}
+            alerts={alerts}
+            activeSymbol={workspace.activeSymbol}
+            activeInterval={workspace.activeInterval}
+            emaPeriods={workspace.indicators.ema.periods}
+            emaSnapshots={emaSnapshots}
+            watchlist={workspace.watchlist}
+            draft={alertDraft}
+            onClearDraft={() => setAlertDraft(null)}
+            onCreateAlert={handleCreateAlert}
+            onToggleAlert={handleToggleAlert}
+            onRearmAlert={handleRearmAlert}
+            onDeleteAlert={handleDeleteAlert}
+            onSelectSymbol={handleSelectSymbol}
+            onSelectSymbolAndInterval={handleSelectSymbolAndInterval}
+            isSignedIn={Boolean(user)}
+            pushSubscription={pushSubscription}
+            onUpdatePushSubscription={handleUpdatePushSubscription}
+            onSendTestTelegram={handleSendTestTelegram}
+            onOpenSignIn={handleSignIn}
+            demoMode={demoMode}
+          />
+        </Suspense>
       )}
 
-      {/* Modals */}
-      <SymbolSearchModal
-        isOpen={symbolSearchOpen}
-        pairs={pairs}
-        krakenPairs={krakenPairs}
-        kucoinPairs={kucoinPairs}
-        okxPairs={okxPairs}
-        activeSymbol={workspace.activeSymbol}
-        watchlist={workspace.watchlist}
-        quotes={quotes}
-        loadingPairs={loadingPairs}
-        onSelectSymbol={handleSelectSymbol}
-        onAddToWatchlist={handleAddWatchlistSymbol}
-        onClose={() => setSymbolSearchOpen(false)}
-      />
+      {/* Lazy-Loaded Modals — mounted only while open so chunks stay off the initial load */}
+      {symbolSearchOpen && (
+        <Suspense fallback={null}>
+          <SymbolSearchModal
+            isOpen={symbolSearchOpen}
+            pairs={pairs}
+            krakenPairs={krakenPairs}
+            kucoinPairs={kucoinPairs}
+            okxPairs={okxPairs}
+            activeSymbol={workspace.activeSymbol}
+            watchlist={workspace.watchlist}
+            loadingPairs={loadingPairs}
+            onSelectSymbol={handleSelectSymbol}
+            onAddToWatchlist={handleAddWatchlistSymbol}
+            onClose={() => setSymbolSearchOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <IndicatorMenu
         isOpen={indicatorsOpen}
@@ -4016,32 +4297,40 @@ function VinnieViewApp() {
         onClose={() => setIndicatorsOpen(false)}
       />
 
-      <IndicatorSettingsModal
-        target={indicatorSettingsTarget}
-        indicators={workspace.indicators}
-        onChange={handleIndicatorsChange}
-        onClose={() => setIndicatorSettingsTarget(null)}
-      />
+      {indicatorSettingsTarget !== null && (
+        <Suspense fallback={null}>
+          <IndicatorSettingsModal
+            target={indicatorSettingsTarget}
+            indicators={workspace.indicators}
+            onChange={handleIndicatorsChange}
+            onClose={() => setIndicatorSettingsTarget(null)}
+          />
+        </Suspense>
+      )}
 
-      <SettingsModal
-        isOpen={settingsOpen}
-        user={user}
-        authError={authError}
-        workspace={workspace}
-        portfolio={portfolio}
-        hasLocalMergePending={pendingLocalMerge !== null}
-        onSignIn={handleSignIn}
-        onSignOut={handleSignOut}
-        onMergeLocalToCloud={handleMergeLocalToCloud}
-        onDismissLocalMerge={handleDismissLocalMerge}
-        onImportWorkspace={handleImportWorkspace}
-        onUpdateDisplay={handleDisplayChange}
-        onUpdateMarketBrief={handleMarketBriefChange}
-        onSendBriefNow={handleSendBriefNow}
-        onClose={() => setSettingsOpen(false)}
-        demoMode={demoMode}
-        demoBriefPreview={demoBriefPreview}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            isOpen={settingsOpen}
+            user={user}
+            authError={authError}
+            workspace={workspace}
+            portfolio={portfolio}
+            hasLocalMergePending={pendingLocalMerge !== null}
+            onSignIn={handleSignIn}
+            onSignOut={handleSignOut}
+            onMergeLocalToCloud={handleMergeLocalToCloud}
+            onDismissLocalMerge={handleDismissLocalMerge}
+            onImportWorkspace={handleImportWorkspace}
+            onUpdateDisplay={handleDisplayChange}
+            onUpdateMarketBrief={handleMarketBriefChange}
+            onSendBriefNow={handleSendBriefNow}
+            onClose={() => setSettingsOpen(false)}
+            demoMode={demoMode}
+            demoBriefPreview={demoBriefPreview}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

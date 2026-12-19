@@ -19,6 +19,7 @@ import {
   parseRatioSymbol,
   POPULAR_RATIO_PRESETS,
 } from '../utils/ratio';
+import { useQuotesSnapshot } from '../services/quoteStore';
 import { AssetIcon } from './AssetIcon';
 
 type SearchTab = 'ALL' | 'BINANCE' | 'KRAKEN' | 'KUCOIN' | 'OKX' | 'DEX' | 'STOCK' | 'RATIO';
@@ -71,7 +72,6 @@ interface SymbolSearchModalProps {
   okxPairs: MarketPair[];
   activeSymbol: string;
   watchlist: string[];
-  quotes: Record<string, TickerQuote>;
   loadingPairs: boolean;
   onSelectSymbol: (symbol: string, pair?: MarketPair, stockInfo?: StockSearchResult) => void;
   onAddToWatchlist: (symbol: string, pair?: MarketPair, stockInfo?: StockSearchResult) => void;
@@ -86,12 +86,12 @@ export function SymbolSearchModal({
   okxPairs,
   activeSymbol,
   watchlist,
-  quotes,
   loadingPairs,
   onSelectSymbol,
   onAddToWatchlist,
   onClose,
 }: SymbolSearchModalProps) {
+  const quotes = useQuotesSnapshot();
   const [query, setQuery] = useState('');
   const [activeTab, setActiveTab] = useState<SearchTab>('ALL');
   const [dexNetwork, setDexNetwork] = useState<DexNetworkFilter>('all');

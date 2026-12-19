@@ -50,6 +50,8 @@ The **Portfolio Page** provides a full CoinMarketCap-style holdings and P&L dash
 - **Compare Mode (% Performance Overlay):** Overlay one or more assets onto the active chart to compare relative percentage moves over the visible window, with one-click switching into a dedicated Ratio Chart.
 - **Indicators & Study Controls:** Configurable EMA, SMA, Bollinger Bands, VWAP, Volume, RSI, and MACD overlays with customizable periods, colors, widths, and line styles.
 - **Persistent Drawing Tools & Stickers:** Trendlines, rays, horizontal support/resistance levels, price channels, Fibonacci retracements, boxes, text notes, and **Microsoft Fluent 3D / GIPHY chart stickers** with TradingView-style corner resize handles, free/snapped rotation, flip/opacity controls, and undo/redo history synced per symbol.
+- **Trade Execution Markers & Average Entry Line:** Automatically overlays a read-only dashed **Avg Entry** price line and directional `B`/`S` execution markers (with hover fill details for side, quantity, price, fee, and timestamp) from your existing portfolio holdings without writing to saved chart drawings. Toggles live in both **Settings** and the **Chart Legend**; USD-equivalent quote currencies (`USD`/`USDT`/`USDC`/`FDUSD`/`BUSD`/`DAI`) match together, while overlays stay hidden on `EUR`/other fiat mismatches, `RATIO:` pairs, non-exact continuous futures, and `% Compare Mode` (undated legacy holdings skip markers while retaining the Avg Entry line).
+- **Live Feed Health & Performance:** Real-time quote ticks flow through an isolated external store (`quoteStore`) with memoized chart/watchlist surfaces, automatic WebSocket wake-up watchdogs, and a clickable Top Bar connection status dot (hidden in Demo Mode).
 - **Sidebar Market Widgets:** Volume vs. 30-day average meter, multi-horizon **Performance** matrix, composite **Technicals** gauge, **Seasonals** year-over-year comparison, and **Gemini-powered Key Facts** for quick fundamental and catalyst context.
 
 ### Portfolio & Transaction Tracking (CoinMarketCap-Style)
@@ -61,6 +63,7 @@ The **Portfolio Page** provides a full CoinMarketCap-style holdings and P&L dash
 ### Alerts Engine
 - **Static Price Alerts:** Create `Above`, `Below`, or `Crosses` triggers directly from the Alerts panel or by clicking levels on the chart, complete with quick percentage offset buttons and optional trade notes.
 - **Dynamic EMA Alerts:** Track live moving-average conditions (`Crosses Above`, `Crosses Below`, or `Within %` proximity) across customizable EMA periods and timeframes (`candle close` or `live price`), evaluated in multi-symbol batches with live EMA distance previews and active/triggered history management.
+- **Fail-Closed Alert Integrity & Spot-Check Safeguards:** Enforces strict symbol-to-quote matching across `ChartCanvas`, `quoteStore`, and alert evaluators, validates dynamic EMA live prices against loaded candle closes, and performs a fresh single-symbol REST spot check against the alert's authoritative exchange on `>10%` deviations from target or last valid price (or when server history is missing on client triggers)—covering venue-native ticker formats and Binance HTTP `451`/`403` fallbacks. Any mismatch or upstream error fails closed, blocks Telegram delivery, keeps the alert armed, preserves `lastValidPrice`, and applies a 30-second cooldown.
 
 ### Automated Reports & Telegram Integration
 - **Instant Alert Forwarding:** Triggered static price and dynamic EMA alerts forward directly to your configured Telegram chat, alongside optional browser / Web Push notifications.
@@ -101,6 +104,7 @@ Append `?demo=1` to the application URL to explore VinnieView immediately with r
 
 ```bash
 npm install
+cp firebase-applet-config.example.json firebase-applet-config.json
 npm run dev
 ```
 
@@ -125,7 +129,17 @@ Copy `.env.example` to `.env` for local development (or set these in your hostin
 
 ### Firebase & Deployment
 
-1. **Connect Firebase:** Create a Firebase project with **Google Sign-In** and **Cloud Firestore** enabled, update `firebase-applet-config.json` with your project's public Web SDK config, and deploy the included `firestore.rules` to lock all user collections to the authenticated owner.
+1. **Connect Firebase:** Create a Firebase project with **Google Sign-In** and **Cloud Firestore** enabled, copy `firebase-applet-config.example.json` to `firebase-applet-config.json` with your project's public Web SDK config, and deploy the included `firestore.rules` to lock all user collections to the authenticated owner.
 2. **Build & Deploy:** Run `npm run build` and `npm start` (listening on port `3000`), or deploy the container/repo to a platform such as **Google Cloud Run** with the environment variables above configured as secrets.
 3. **External Scheduler (Optional):** Point your external cron scheduler at your deployed instance and pass `CRON_SECRET` via the `x-cron-secret` request header (header-first auth is preferred over query parameters).
+
+---
+
+## Disclaimer
+
+VinnieView is provided for personal and informational use only and does not constitute financial, investment, trading, or tax advice. Market prices, technical indicators, portfolio analytics, and AI-generated summaries may be delayed, incomplete, or inaccurate—always verify critical data independently before making financial decisions. Upstream market data feeds, exchange APIs, logos, stickers, and third-party services remain subject to their respective providers' terms of service and licenses.
+
+## License
+
+Released under the [MIT License](./LICENSE).
 

@@ -119,6 +119,11 @@ export function formatTimeframeBadge(timeframe: CronAlertTimeframe): string {
   }
 }
 
+export const ALERT_OUTLIER_DEVIATION_THRESHOLD = 0.1; // 10%
+export const ALERT_SPOT_CONFIRM_MAX_DISAGREEMENT = 0.05; // 5%
+export const ALERT_EMA_CLOSE_MAX_DISAGREEMENT = 0.35; // 35% sanity bound for candle-close EMA vs live spot
+export const ALERT_SPOT_REJECTION_COOLDOWN_MS = 30_000; // 30s per-alert cooldown after a rejected spot check
+
 export function resolveServerAlertSource(symbol: string): CronAlertSource {
   const trimmed = symbol.trim();
   if (trimmed.toUpperCase().startsWith('RATIO:')) return 'ratio';
@@ -129,6 +134,450 @@ export function resolveServerAlertSource(symbol: string): CronAlertSource {
   if (OKX_CANONICAL_RE.test(upper)) return 'okx';
   if (BINANCE_COMPACT_RE.test(upper) || BINANCE_SLASH_RE.test(upper)) return 'binance';
   return 'yahoo';
+}
+
+/**
+ * Normalizes any alert or quote symbol into a strict venue-preserving canonical key
+ * so different assets or venues never collide (e.g., BTCUSDT !== BNBUSDT, BTCUSDT !== OKX:BTC-USDT).
+ */
+export function normalizeAlertSymbolKey(symbol: string | null | undefined): string {
+  if (typeof symbol !== 'string') return '';
+  const trimmed = symbol.trim();
+  if (!trimmed) return '';
+
+  if (/^ratio:/i.test(trimmed)) {
+    const rest = trimmed.slice(6);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx > 0) {
+      const a = normalizeAlertSymbolKey(rest.slice(0, slashIdx));
+      const b = normalizeAlertSymbolKey(rest.slice(slashIdx + 1));
+      if (a && b) return `RATIO:${a}/${b}`;
+    }
+    return trimmed.toUpperCase();
+  }
+
+  if (/^dex:/i.test(trimmed)) {
+    const parts = trimmed.split(':');
+    if (parts.length >= 4) {
+      const chain = parts[1].trim().toLowerCase();
+      const ticker = parts[2].trim().toUpperCase();
+      const pool = parts.slice(3).join(':').trim();
+      return `DEX:${chain}:${ticker}:${pool}`;
+    }
+  }
+
+  const upper = trimmed.toUpperCase();
+  if (
+    upper.startsWith('KRAKEN:') ||
+    upper.startsWith('KUCOIN:') ||
+    upper.startsWith('OKX:')
+  ) {
+    return upper;
+  }
+
+  const slashMatch = BINANCE_SLASH_RE.exec(upper);
+  if (slashMatch) {
+    const base = slashMatch[1] === 'XBT' ? 'BTC' : slashMatch[1];
+    const quote = slashMatch[2] === 'USD' ? 'USDT' : slashMatch[2];
+    return `${base}${quote}`;
+  }
+
+  return upper;
+}
+
+export function doesQuoteSymbolMatchAlert(
+  alertSymbol: string | null | undefined,
+  quoteSymbol: string | null | undefined
+): boolean {
+  const a = normalizeAlertSymbolKey(alertSymbol);
+  const q = normalizeAlertSymbolKey(quoteSymbol);
+  return Boolean(a && q && a === q);
+}
+
+export function computeRelativePriceDeviation(
+  candidatePrice: number,
+  referencePrice: number | null | undefined
+): number | null {
+  if (
+    !Number.isFinite(candidatePrice) ||
+    candidatePrice <= 0 ||
+    typeof referencePrice !== 'number' ||
+    !Number.isFinite(referencePrice) ||
+    referencePrice <= 0
+  ) {
+    return null;
+  }
+  return Math.abs(candidatePrice - referencePrice) / referencePrice;
+}
+
+export type SpotConfirmationReason =
+  | 'invalid_price'
+  | 'last_price_deviation'
+  | 'target_deviation'
+  | 'missing_history'
+  | null;
+
+export interface SpotConfirmationDecision {
+  required: boolean;
+  reason: SpotConfirmationReason;
+  deviationFromTarget: number | null;
+  deviationFromLast: number | null;
+}
+
+export function needsFreshSpotConfirmation(params: {
+  candidatePrice: number;
+  targetPrice?: number | null;
+  lastValidPrice?: number | null;
+  threshold?: number;
+  requireWhenHistoryMissing?: boolean;
+}): SpotConfirmationDecision {
+  const threshold =
+    typeof params.threshold === 'number' && Number.isFinite(params.threshold) && params.threshold > 0
+      ? params.threshold
+      : ALERT_OUTLIER_DEVIATION_THRESHOLD;
+
+  if (!Number.isFinite(params.candidatePrice) || params.candidatePrice <= 0) {
+    return {
+      required: true,
+      reason: 'invalid_price',
+      deviationFromTarget: null,
+      deviationFromLast: null,
+    };
+  }
+
+  const deviationFromTarget = computeRelativePriceDeviation(
+    params.candidatePrice,
+    params.targetPrice
+  );
+  const deviationFromLast = computeRelativePriceDeviation(
+    params.candidatePrice,
+    params.lastValidPrice
+  );
+
+  if (deviationFromLast !== null && deviationFromLast > threshold) {
+    return {
+      required: true,
+      reason: 'last_price_deviation',
+      deviationFromTarget,
+      deviationFromLast,
+    };
+  }
+
+  if (deviationFromTarget !== null && deviationFromTarget > threshold) {
+    return {
+      required: true,
+      reason: 'target_deviation',
+      deviationFromTarget,
+      deviationFromLast,
+    };
+  }
+
+  if (
+    params.requireWhenHistoryMissing &&
+    (typeof params.lastValidPrice !== 'number' ||
+      !Number.isFinite(params.lastValidPrice) ||
+      params.lastValidPrice <= 0)
+  ) {
+    return {
+      required: true,
+      reason: 'missing_history',
+      deviationFromTarget,
+      deviationFromLast,
+    };
+  }
+
+  return {
+    required: false,
+    reason: null,
+    deviationFromTarget,
+    deviationFromLast,
+  };
+}
+
+export interface ConfirmedSpotValidationResult {
+  confirmed: boolean;
+  effectivePrice: number | null;
+  reason:
+    | 'confirmed'
+    | 'spot_check_unavailable'
+    | 'invalid_inputs'
+    | 'spot_price_mismatch'
+    | 'spot_condition_not_met';
+  disagreementPct: number | null;
+}
+
+/**
+ * Validates a candidate alert trigger against a freshly fetched single-symbol exchange spot price.
+ * Always fails closed if the spot price is unavailable, disagrees sharply with the candidate price,
+ * or does not satisfy the alert's trigger condition.
+ */
+export function validateConfirmedSpotTrigger(params: {
+  alertType: CronAlertType;
+  condition: CronAlertCondition;
+  targetPrice: number;
+  candidatePrice: number;
+  confirmedSpotPrice: number | null;
+  previousPrice?: number | null;
+  withinPct?: number;
+  emaTriggerOn?: CronAlertTriggerOn;
+  maxDisagreementPct?: number;
+}): ConfirmedSpotValidationResult {
+  const {
+    alertType,
+    condition,
+    targetPrice,
+    candidatePrice,
+    confirmedSpotPrice,
+    previousPrice = null,
+    withinPct,
+    emaTriggerOn,
+  } = params;
+
+  if (
+    !Number.isFinite(targetPrice) ||
+    targetPrice <= 0 ||
+    !Number.isFinite(candidatePrice) ||
+    candidatePrice <= 0
+  ) {
+    return {
+      confirmed: false,
+      effectivePrice: null,
+      reason: 'invalid_inputs',
+      disagreementPct: null,
+    };
+  }
+
+  if (
+    confirmedSpotPrice === null ||
+    !Number.isFinite(confirmedSpotPrice) ||
+    confirmedSpotPrice <= 0
+  ) {
+    return {
+      confirmed: false,
+      effectivePrice: null,
+      reason: 'spot_check_unavailable',
+      disagreementPct: null,
+    };
+  }
+
+  const maxDisagreement =
+    typeof params.maxDisagreementPct === 'number' &&
+    Number.isFinite(params.maxDisagreementPct) &&
+    params.maxDisagreementPct > 0
+      ? params.maxDisagreementPct
+      : alertType === 'ema' && emaTriggerOn === 'candle_close'
+        ? ALERT_EMA_CLOSE_MAX_DISAGREEMENT
+        : ALERT_SPOT_CONFIRM_MAX_DISAGREEMENT;
+
+  const disagreementPct = computeRelativePriceDeviation(candidatePrice, confirmedSpotPrice);
+  if (disagreementPct === null || disagreementPct > maxDisagreement) {
+    return {
+      confirmed: false,
+      effectivePrice: null,
+      reason: 'spot_price_mismatch',
+      disagreementPct,
+    };
+  }
+
+  if (alertType === 'ema') {
+    if (emaTriggerOn === 'candle_close') {
+      return {
+        confirmed: true,
+        effectivePrice: candidatePrice,
+        reason: 'confirmed',
+        disagreementPct,
+      };
+    }
+
+    const tolPct =
+      typeof withinPct === 'number' && Number.isFinite(withinPct) && withinPct > 0 ? withinPct : 1;
+    let met = false;
+    if (condition === 'crosses_above') {
+      met = confirmedSpotPrice >= targetPrice;
+    } else if (condition === 'crosses_below') {
+      met = confirmedSpotPrice <= targetPrice;
+    } else if (condition === 'within_pct') {
+      met = (Math.abs(confirmedSpotPrice - targetPrice) / targetPrice) * 100 <= tolPct;
+    }
+
+    return met
+      ? {
+          confirmed: true,
+          effectivePrice: confirmedSpotPrice,
+          reason: 'confirmed',
+          disagreementPct,
+        }
+      : {
+          confirmed: false,
+          effectivePrice: null,
+          reason: 'spot_condition_not_met',
+          disagreementPct,
+        };
+  }
+
+  let met = false;
+  if (condition === 'above') {
+    met = confirmedSpotPrice >= targetPrice;
+  } else if (condition === 'below') {
+    met = confirmedSpotPrice <= targetPrice;
+  } else if (condition === 'cross') {
+    if (previousPrice !== null && Number.isFinite(previousPrice) && previousPrice > 0) {
+      const crossedUp = previousPrice < targetPrice && confirmedSpotPrice >= targetPrice;
+      const crossedDown = previousPrice > targetPrice && confirmedSpotPrice <= targetPrice;
+      met = crossedUp || crossedDown;
+    } else {
+      met = Math.abs(confirmedSpotPrice - targetPrice) / targetPrice <= 0.005;
+    }
+  }
+
+  return met
+    ? {
+        confirmed: true,
+        effectivePrice: confirmedSpotPrice,
+        reason: 'confirmed',
+        disagreementPct,
+      }
+    : {
+        confirmed: false,
+        effectivePrice: null,
+        reason: 'spot_condition_not_met',
+        disagreementPct,
+      };
+}
+
+const KRAKEN_LEGACY_ASSET_ALIASES: Record<string, string> = {
+  XBT: 'BTC',
+  XXBT: 'BTC',
+  XDG: 'DOGE',
+  XXDG: 'DOGE',
+  XETH: 'ETH',
+  XXMR: 'XMR',
+  XLTC: 'LTC',
+  XXRP: 'XRP',
+  XETC: 'ETC',
+  XXLM: 'XLM',
+  XZEC: 'ZEC',
+  XREP: 'REP',
+  XMLN: 'MLN',
+  ZUSD: 'USD',
+  ZEUR: 'EUR',
+  ZGBP: 'GBP',
+  ZCAD: 'CAD',
+  ZJPY: 'JPY',
+  ZAUD: 'AUD',
+};
+
+function normalizeKrakenAssetToken(token: string): string {
+  const upper = token.trim().toUpperCase();
+  return KRAKEN_LEGACY_ASSET_ALIASES[upper] ?? upper;
+}
+
+function normalizeKrakenUpstreamPair(rawKey: string): string | null {
+  const upper = rawKey.trim().toUpperCase();
+  if (!upper) return null;
+
+  const slashOrDash = /^([A-Z0-9]{1,12})[/-]([A-Z0-9]{2,6})$/.exec(upper);
+  if (slashOrDash) {
+    const base = normalizeKrakenAssetToken(slashOrDash[1]);
+    const quote = normalizeKrakenAssetToken(slashOrDash[2]);
+    return `${base}-${quote}`;
+  }
+
+  for (const quoteSuffix of ['ZUSD', 'ZEUR', 'USDT', 'USDC', 'USD', 'EUR']) {
+    if (upper.endsWith(quoteSuffix) && upper.length > quoteSuffix.length) {
+      const rawBase = upper.slice(0, -quoteSuffix.length);
+      const base = normalizeKrakenAssetToken(rawBase);
+      const quote = normalizeKrakenAssetToken(quoteSuffix);
+      return `${base}-${quote}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Verifies that an upstream single-symbol spot response matches the requested venue symbol,
+ * mapping each exchange's native ticker conventions (Kraken pair aliases like XXBTZUSD,
+ * OKX instId, Binance compact symbol, DEX pool address, and Yahoo continuous futures).
+ */
+export function verifyUpstreamSpotSymbolMatch(params: {
+  source: CronAlertSource;
+  requestedSymbol: string;
+  upstreamSymbol?: string | null;
+  expectedUpstreamKeys?: readonly string[];
+}): boolean {
+  const { source, requestedSymbol, upstreamSymbol, expectedUpstreamKeys } = params;
+  const reqNorm = normalizeAlertSymbolKey(requestedSymbol);
+  if (!reqNorm) return false;
+
+  const cleanUpstream = typeof upstreamSymbol === 'string' ? upstreamSymbol.trim() : '';
+
+  if (source === 'kucoin') {
+    if (!cleanUpstream) return true; // KuCoin level1 endpoint omits symbol field in payload
+    return `KUCOIN:${cleanUpstream.toUpperCase()}` === reqNorm;
+  }
+
+  if (!cleanUpstream) return false;
+
+  if (expectedUpstreamKeys && expectedUpstreamKeys.length > 0) {
+    const upLower = cleanUpstream.toLowerCase();
+    for (const key of expectedUpstreamKeys) {
+      if (key && key.trim().toLowerCase() === upLower) {
+        return true;
+      }
+    }
+  }
+
+  if (source === 'binance') {
+    return cleanUpstream.toUpperCase() === reqNorm;
+  }
+
+  if (source === 'okx') {
+    return `OKX:${cleanUpstream.toUpperCase()}` === reqNorm;
+  }
+
+  if (source === 'kraken') {
+    const match = KRAKEN_CANONICAL_RE.exec(reqNorm);
+    if (!match) return false;
+    const expectedPair = `${normalizeKrakenAssetToken(match[1])}-${normalizeKrakenAssetToken(match[2])}`;
+    const parsedUpstream = normalizeKrakenUpstreamPair(cleanUpstream);
+    return parsedUpstream === expectedPair;
+  }
+
+  if (source === 'dex') {
+    const match = DEX_CANONICAL_RE.exec(reqNorm);
+    if (!match) return false;
+    return match[3].toLowerCase() === cleanUpstream.toLowerCase();
+  }
+
+  if (source === 'yahoo') {
+    const upUpper = cleanUpstream.toUpperCase();
+    if (upUpper === reqNorm) return true;
+    // Continuous futures mapping: ES1! -> ES=F
+    const futMatch = /^([A-Z0-9]{1,8})1!$/.exec(reqNorm);
+    if (futMatch && upUpper === `${futMatch[1]}=F`) {
+      return true;
+    }
+    return false;
+  }
+
+  return cleanUpstream.toUpperCase() === reqNorm;
+}
+
+export function isLivePricePlausibleForBars(
+  livePrice: number | null | undefined,
+  bars: readonly EmaBarPoint[],
+  maxDeviation = ALERT_OUTLIER_DEVIATION_THRESHOLD
+): boolean {
+  if (typeof livePrice !== 'number' || !Number.isFinite(livePrice) || livePrice <= 0) {
+    return false;
+  }
+  if (!Array.isArray(bars) || bars.length === 0) return true;
+  const lastClose = bars[bars.length - 1]?.close;
+  if (typeof lastClose !== 'number' || !Number.isFinite(lastClose) || lastClose <= 0) {
+    return true;
+  }
+  const dev = computeRelativePriceDeviation(livePrice, lastClose);
+  return dev !== null && dev <= maxDeviation;
 }
 
 export function escapeTelegramHtml(input: string): string {

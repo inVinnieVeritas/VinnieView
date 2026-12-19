@@ -24,7 +24,6 @@ import type {
   PriceAlertCondition,
   PushSubscriptionRecord,
   StaticPriceAlertCondition,
-  TickerQuote,
   TimeframeInterval,
 } from '../types/trading';
 import {
@@ -53,6 +52,7 @@ import {
 import { AssetIcon } from './AssetIcon';
 import { authFetch } from '../utils/authFetch';
 import { computeDemoEmaPreview } from '../utils/demoMode';
+import { useQuotesSnapshot } from '../services/quoteStore';
 
 export interface CreateAlertInput {
   symbol: string;
@@ -77,7 +77,6 @@ interface AlertsPanelProps {
   emaPeriods?: number[];
   emaSnapshots?: Record<string, EmaAlertSnapshot>;
   watchlist: string[];
-  quotes: Record<string, TickerQuote>;
   draft?: AlertDraft | null;
   onClearDraft?: () => void;
   onCreateAlert: (input: CreateAlertInput) => Promise<void> | void;
@@ -106,7 +105,6 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   emaPeriods = [20, 50, 200],
   emaSnapshots = {},
   watchlist,
-  quotes,
   draft,
   onClearDraft,
   onCreateAlert,
@@ -122,6 +120,7 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   onOpenSignIn,
   demoMode = false,
 }) => {
+  const quotes = useQuotesSnapshot();
   const [alertMode, setAlertMode] = useState<AlertType>(
     draft?.alertType === 'ema' ? 'ema' : 'price'
   );

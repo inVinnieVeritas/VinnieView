@@ -50,7 +50,12 @@ import {
   type EmaPolylineSample,
 } from '../utils/emaHitTest';
 import { registerCustomIndicators } from '../utils/customIndicators';
-import { registerCustomOverlays, type PriceAlertOverlayData } from '../utils/customOverlays';
+import {
+  registerCustomOverlays,
+  type AvgEntryOverlayData,
+  type PriceAlertOverlayData,
+} from '../utils/customOverlays';
+import type { ChartPositionMatch } from '../utils/portfolio';
 import { getChartMarkerLabel } from '../utils/chartMarkerIcons';
 import { isRatioSymbol } from '../utils/ratio';
 import { ChartMarkerIcon } from './ChartMarkerIcon';
@@ -138,10 +143,12 @@ import {
 } from './GifOverlayLayer';
 import type { ActiveBarsSummary } from './SymbolDetailsCard';
 import { TextNotePopover } from './TextNotePopover';
+import { TradeMarkersOverlayLayer } from './TradeMarkersOverlayLayer';
 
 const USER_DRAWINGS_GROUP = 'user_drawings';
 const MEASURE_GROUP = 'temporary_measure';
 const PRICE_ALERTS_GROUP = 'price_alerts';
+const POSITION_OVERLAY_GROUP = 'portfolio_position';
 const BINANCE_PAGE_LIMIT = 1000;
 
 function isHtmlStickerDrawing(name: string | undefined): boolean {
@@ -214,7 +221,7 @@ interface ChartCanvasProps {
   onIndicatorsChange?: (next: IndicatorSettings) => void;
   onTogglePriceScale: () => void;
   onSelectInterval: (interval: TimeframeInterval) => void;
-  onLatestBar?: (bar: OhlcBar) => void;
+  onLatestBar?: (symbol: string, bar: OhlcBar) => void;
   onActiveBarsSummary?: (summary: ActiveBarsSummary | null) => void;
   onInitialBarsLoaded?: (symbol: string, bars: OhlcBar[]) => void;
   onResolvedPrecision?: (symbol: string, pricePrecision: number, volumePrecision: number) => void;
@@ -231,6 +238,9 @@ interface ChartCanvasProps {
   onRemoveCompareOverlay?: (symbol: string) => void;
   onClearCompareOverlays?: () => void;
   onOpenRatioFromCompare?: (ratioSymbol: string) => void;
+  chartPosition?: ChartPositionMatch | null;
+  onToggleTradeMarkers?: () => void;
+  onToggleAvgEntryLine?: () => void;
 }
 
 interface PendingCtrlDragClone {
@@ -677,8 +687,8 @@ function buildChartStyles(
   };
 }
 
-export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>(
-  function ChartCanvas(
+export const ChartCanvas = React.memo(
+  React.forwardRef<ChartCanvasHandle, ChartCanvasProps>(function ChartCanvas(
     {
       symbol,
       interval,
@@ -723,6 +733,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       onRemoveCompareOverlay,
       onClearCompareOverlays,
       onOpenRatioFromCompare,
+      chartPosition = null,
+      onToggleTradeMarkers,
+      onToggleAvgEntryLine,
     },
     ref
   ) {
@@ -748,13 +761,22 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
     const gifDrawingsRef = useRef<SerializedDrawing[]>([]);
     const gifProjectionRafRef = useRef<number | null>(null);
+    const showAvgEntryLine = display.showAvgEntryLine !== false;
+    const showTradeMarkers = display.showTradeMarkers !== false;
+    const hasTradeMarkersRef = useRef(false);
+    hasTradeMarkersRef.current = Boolean(
+      chartPosition &&
+        chartPosition.executions.length > 0 &&
+        showTradeMarkers &&
+        !percentageScale
+    );
     const selectedGifRef = useRef<GiphySearchItem | null>(selectedGif);
     selectedGifRef.current = selectedGif;
     const selectedEmojiRef = useRef<string>(selectedEmoji);
     selectedEmojiRef.current = selectedEmoji;
 
     const scheduleGifProjection = useCallback(() => {
-      if (gifDrawingsRef.current.length === 0) return;
+      if (gifDrawingsRef.current.length === 0 && !hasTradeMarkersRef.current) return;
       if (gifProjectionRafRef.current !== null) return;
       gifProjectionRafRef.current = window.requestAnimationFrame(() => {
         gifProjectionRafRef.current = null;
@@ -795,6 +817,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const onResolvedPrecisionRef = useRef(onResolvedPrecision);
     const dexPollTimerRef = useRef<number | null>(null);
     const stockPollTimerRef = useRef<number | null>(null);
+    const barsRequestSeqRef = useRef(0);
+    const subscribeSeqRef = useRef(0);
     const pendingOverlayIdRef = useRef<string | null>(null);
     const completedMeasureActiveRef = useRef(false);
     const measureDismissCleanupRef = useRef<(() => void) | null>(null);
@@ -2146,20 +2170,22 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               : '/api/klines';
 
           if (type === 'init') {
+            const requestedTicker = sym.ticker;
+            const reqSeq = ++barsRequestSeqRef.current;
             setLoadingBars(true);
             setLoadError(null);
 
             try {
               const requestUrl =
                 isRatio
-                  ? `/api/ratio/klines?symbol=${encodeURIComponent(sym.ticker)}&interval=${encodeURIComponent(reqInterval)}`
+                  ? `/api/ratio/klines?symbol=${encodeURIComponent(requestedTicker)}&interval=${encodeURIComponent(reqInterval)}`
                   : isKraken && parsedKraken
                     ? `/api/kraken/klines?pair=${encodeURIComponent(parsedKraken.pairId)}&interval=${encodeURIComponent(reqInterval)}`
                     : isKucoin && parsedKucoin
                       ? `/api/kucoin/klines?instId=${encodeURIComponent(parsedKucoin.instId)}&interval=${encodeURIComponent(reqInterval)}`
                       : isOkx && parsedOkx
                         ? `/api/okx/klines?instId=${encodeURIComponent(parsedOkx.instId)}&bar=${encodeURIComponent(intervalToOkxBar(reqInterval))}`
-                        : `${endpointBase}?symbol=${encodeURIComponent(sym.ticker)}&interval=${encodeURIComponent(reqInterval)}`;
+                        : `${endpointBase}?symbol=${encodeURIComponent(requestedTicker)}&interval=${encodeURIComponent(reqInterval)}`;
 
               const response = await fetch(requestUrl);
               const data = (await response.json()) as {
@@ -2170,13 +2196,17 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                 error?: string;
               };
 
+              if (reqSeq !== barsRequestSeqRef.current || symbolRef.current !== requestedTicker) {
+                return;
+              }
+
               if (!response.ok || !Array.isArray(data.bars)) {
                 throw new Error(data.error || `HTTP ${response.status}`);
               }
 
               if (typeof data.pricePrecision === 'number') {
                 onResolvedPrecisionRef.current?.(
-                  sym.ticker,
+                  requestedTicker,
                   data.pricePrecision,
                   typeof data.volumePrecision === 'number' ? data.volumePrecision : 2
                 );
@@ -2185,10 +2215,10 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               const bars = data.bars;
               setBarCount(bars.length);
               const last = bars.length > 0 ? bars[bars.length - 1] : null;
-              if (last) onLatestBarRef.current?.(last);
+              if (last) onLatestBarRef.current?.(requestedTicker, last);
               onActiveBarsSummaryRef.current?.(computeRecentBarsSummary(bars));
               if (bars.length > 0) {
-                onInitialBarsLoadedRef.current?.(sym.ticker, bars);
+                onInitialBarsLoadedRef.current?.(requestedTicker, bars);
               }
 
               const canPaginateLeft = isKraken
@@ -2205,6 +2235,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
               // Auto-fit zoom/spacing (or pending quick-range zoom) & restore drawings
               window.requestAnimationFrame(() => {
+                if (reqSeq !== barsRequestSeqRef.current || symbolRef.current !== requestedTicker) {
+                  return;
+                }
                 applyCandleYAxis(chart);
                 const pendingRange = pendingRangeZoomRef.current;
                 if (pendingRange && pendingRange.interval === reqInterval) {
@@ -2217,6 +2250,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                 scheduleGifProjectionRef.current();
               });
             } catch (err) {
+              if (reqSeq !== barsRequestSeqRef.current || symbolRef.current !== requestedTicker) {
+                return;
+              }
               const msg = err instanceof Error ? err.message : 'Unable to load candles.';
               setLoadError(msg);
               setLoadingBars(false);
@@ -2239,6 +2275,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               return;
             }
 
+            const requestedTicker = sym.ticker;
+            const reqSeq = barsRequestSeqRef.current;
             setLoadingOlderBars(true);
             try {
               const requestUrl =
@@ -2246,7 +2284,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                   ? `/api/kucoin/klines?instId=${encodeURIComponent(parsedKucoin.instId)}&interval=${encodeURIComponent(reqInterval)}&endTime=${Math.trunc(timestamp) - 1}`
                   : isOkx && parsedOkx
                     ? `/api/okx/klines?instId=${encodeURIComponent(parsedOkx.instId)}&bar=${encodeURIComponent(intervalToOkxBar(reqInterval))}&after=${Math.trunc(timestamp)}`
-                    : `${endpointBase}?symbol=${encodeURIComponent(sym.ticker)}&interval=${encodeURIComponent(reqInterval)}&endTime=${Math.trunc(timestamp) - 1}`;
+                    : `${endpointBase}?symbol=${encodeURIComponent(requestedTicker)}&interval=${encodeURIComponent(reqInterval)}&endTime=${Math.trunc(timestamp) - 1}`;
 
               const response = await fetch(requestUrl);
               const data = (await response.json()) as {
@@ -2254,6 +2292,10 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                 hasMore?: boolean;
                 error?: string;
               };
+
+              if (reqSeq !== barsRequestSeqRef.current || symbolRef.current !== requestedTicker) {
+                return;
+              }
 
               if (!response.ok || !Array.isArray(data.bars)) {
                 throw new Error(data.error || `HTTP ${response.status}`);
@@ -2274,10 +2316,15 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               });
               scheduleGifProjectionRef.current();
             } catch (err) {
+              if (reqSeq !== barsRequestSeqRef.current || symbolRef.current !== requestedTicker) {
+                return;
+              }
               console.error('Failed to load older klines:', err);
               callback([], { forward: false, backward: false });
             } finally {
-              setLoadingOlderBars(false);
+              if (reqSeq === barsRequestSeqRef.current && symbolRef.current === requestedTicker) {
+                setLoadingOlderBars(false);
+              }
             }
             return;
           }
@@ -2287,19 +2334,24 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         subscribeBar: ({ symbol: sym, period, callback }) => {
           stopDexPoll();
           stopStockPoll();
+          const subTicker = sym.ticker;
+          const subSeq = ++subscribeSeqRef.current;
+          const isSubscriptionActive = () =>
+            subSeq === subscribeSeqRef.current && symbolRef.current === subTicker;
           const reqInterval = periodToInterval(period);
 
-          if (isRatioSymbol(sym.ticker)) {
+          if (isRatioSymbol(subTicker)) {
             const pollLiveRatioBar = async () => {
               try {
                 const res = await fetch(
-                  `/api/ratio/quotes?symbols=${encodeURIComponent(sym.ticker)}`
+                  `/api/ratio/quotes?symbols=${encodeURIComponent(subTicker)}`
                 );
-                if (!res.ok) return;
+                if (!res.ok || !isSubscriptionActive()) return;
                 const payload = (await res.json()) as {
                   quotes?: Record<string, { price?: number }>;
                 };
-                const livePrice = payload.quotes?.[sym.ticker]?.price;
+                if (!isSubscriptionActive()) return;
+                const livePrice = payload.quotes?.[subTicker]?.price;
                 if (typeof livePrice !== 'number' || !Number.isFinite(livePrice) || livePrice <= 0) {
                   return;
                 }
@@ -2315,7 +2367,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                   volume: last.volume ?? 0,
                 };
                 callback(updated);
-                onLatestBarRef.current?.(updated);
+                onLatestBarRef.current?.(subTicker, updated);
                 scheduleGifProjectionRef.current();
               } catch {
                 // Ignore transient ratio quote polling errors
@@ -2325,17 +2377,18 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             return;
           }
 
-          if (isStockSymbol(sym.ticker)) {
+          if (isStockSymbol(subTicker)) {
             const pollLiveStockBar = async () => {
               try {
                 const res = await fetch(
-                  `/api/stocks/quotes?symbols=${encodeURIComponent(sym.ticker)}`
+                  `/api/stocks/quotes?symbols=${encodeURIComponent(subTicker)}`
                 );
-                if (!res.ok) return;
+                if (!res.ok || !isSubscriptionActive()) return;
                 const payload = (await res.json()) as {
                   quotes?: Record<string, { price?: number }>;
                 };
-                const livePrice = payload.quotes?.[sym.ticker]?.price;
+                if (!isSubscriptionActive()) return;
+                const livePrice = payload.quotes?.[subTicker]?.price;
                 if (typeof livePrice !== 'number' || !Number.isFinite(livePrice) || livePrice <= 0) {
                   return;
                 }
@@ -2351,7 +2404,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                   volume: last.volume ?? 0,
                 };
                 callback(updated);
-                onLatestBarRef.current?.(updated);
+                onLatestBarRef.current?.(subTicker, updated);
               } catch {
                 // Ignore transient stock quote polling errors
               }
@@ -2360,17 +2413,18 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             return;
           }
 
-          if (isDexSymbol(sym.ticker)) {
+          if (isDexSymbol(subTicker)) {
             const pollLiveDexBar = async () => {
               try {
                 const res = await fetch(
-                  `/api/dex/quotes?symbols=${encodeURIComponent(sym.ticker)}`
+                  `/api/dex/quotes?symbols=${encodeURIComponent(subTicker)}`
                 );
-                if (!res.ok) return;
+                if (!res.ok || !isSubscriptionActive()) return;
                 const payload = (await res.json()) as {
                   quotes?: Record<string, { price?: number }>;
                 };
-                const livePrice = payload.quotes?.[sym.ticker]?.price;
+                if (!isSubscriptionActive()) return;
+                const livePrice = payload.quotes?.[subTicker]?.price;
                 if (typeof livePrice !== 'number' || !Number.isFinite(livePrice) || livePrice <= 0) {
                   return;
                 }
@@ -2386,7 +2440,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                   volume: last.volume ?? 0,
                 };
                 callback(updated);
-                onLatestBarRef.current?.(updated);
+                onLatestBarRef.current?.(subTicker, updated);
               } catch {
                 // Ignore transient polling errors
               }
@@ -2395,18 +2449,19 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             return;
           }
 
-          if (isKrakenSymbol(sym.ticker) || isKucoinSymbol(sym.ticker)) {
-            const quoteEndpoint = isKrakenSymbol(sym.ticker)
-              ? `/api/kraken/tickers?symbols=${encodeURIComponent(sym.ticker)}`
-              : `/api/kucoin/tickers?symbols=${encodeURIComponent(sym.ticker)}`;
+          if (isKrakenSymbol(subTicker) || isKucoinSymbol(subTicker)) {
+            const quoteEndpoint = isKrakenSymbol(subTicker)
+              ? `/api/kraken/tickers?symbols=${encodeURIComponent(subTicker)}`
+              : `/api/kucoin/tickers?symbols=${encodeURIComponent(subTicker)}`;
             const pollLiveSpotBar = async () => {
               try {
                 const res = await fetch(quoteEndpoint);
-                if (!res.ok) return;
+                if (!res.ok || !isSubscriptionActive()) return;
                 const payload = (await res.json()) as {
                   quotes?: Record<string, { price?: number }>;
                 };
-                const livePrice = payload.quotes?.[sym.ticker]?.price;
+                if (!isSubscriptionActive()) return;
+                const livePrice = payload.quotes?.[subTicker]?.price;
                 if (typeof livePrice !== 'number' || !Number.isFinite(livePrice) || livePrice <= 0) {
                   return;
                 }
@@ -2422,7 +2477,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                   volume: last.volume ?? 0,
                 };
                 callback(updated);
-                onLatestBarRef.current?.(updated);
+                onLatestBarRef.current?.(subTicker, updated);
               } catch {
                 // Ignore transient spot polling errors
               }
@@ -2431,20 +2486,23 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
             return;
           }
 
-          if (isOkxSymbol(sym.ticker)) {
-            okxWs.subscribeKline(sym.ticker, reqInterval, (bar) => {
+          if (isOkxSymbol(subTicker)) {
+            okxWs.subscribeKline(subTicker, reqInterval, (bar) => {
+              if (!isSubscriptionActive()) return;
               callback(bar);
-              onLatestBarRef.current?.(bar);
+              onLatestBarRef.current?.(subTicker, bar);
             });
             return;
           }
 
-          binanceWs.subscribeKline(sym.ticker, reqInterval, (bar) => {
+          binanceWs.subscribeKline(subTicker, reqInterval, (bar) => {
+            if (!isSubscriptionActive()) return;
             callback(bar);
-            onLatestBarRef.current?.(bar);
+            onLatestBarRef.current?.(subTicker, bar);
           });
         },
         unsubscribeBar: ({ symbol: sym, period }) => {
+          subscribeSeqRef.current += 1;
           stopDexPoll();
           stopStockPoll();
           if (
@@ -2570,6 +2628,8 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
 
       return () => {
         resizeGeneration++;
+        barsRequestSeqRef.current += 1;
+        subscribeSeqRef.current += 1;
         isResizingRef.current = false;
         if (gifProjectionRafRef.current !== null) {
           window.cancelAnimationFrame(gifProjectionRafRef.current);
@@ -3404,6 +3464,59 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       };
     }, [symbolAlerts, emaSnapshots, symbol, interval, barCount, loadingBars, pricePrecision]);
 
+    // Render read-only Portfolio Average Entry Price dashed line in isolated POSITION_OVERLAY_GROUP
+    useEffect(() => {
+      const chart = chartRef.current;
+      if (!chart) return;
+
+      chart.removeOverlay({ groupId: POSITION_OVERLAY_GROUP });
+
+      const avgPrice = chartPosition?.avgBuyPrice ?? null;
+      if (
+        loadingBars ||
+        barCount === 0 ||
+        percentageScale ||
+        !showAvgEntryLine ||
+        typeof avgPrice !== 'number' ||
+        !Number.isFinite(avgPrice) ||
+        avgPrice <= 0
+      ) {
+        return;
+      }
+
+      const extendData: AvgEntryOverlayData = {
+        avgBuyPrice: avgPrice,
+        totalQuantity: chartPosition?.totalQuantity ?? 0,
+        currency: chartPosition?.currency ?? 'USD',
+        symbol,
+      };
+
+      chart.createOverlay({
+        id: 'portfolio_avg_entry_line',
+        name: 'avgEntryLine',
+        groupId: POSITION_OVERLAY_GROUP,
+        lock: true,
+        visible: true,
+        points: [{ value: avgPrice }],
+        extendData,
+      });
+
+      return () => {
+        chart.removeOverlay({ groupId: POSITION_OVERLAY_GROUP });
+      };
+    }, [
+      chartPosition?.avgBuyPrice,
+      chartPosition?.totalQuantity,
+      chartPosition?.currency,
+      showAvgEntryLine,
+      percentageScale,
+      symbol,
+      interval,
+      barCount,
+      loadingBars,
+      pricePrecision,
+    ]);
+
     const selectedChartAlert = selectedAlertId
       ? symbolAlerts.find((a) => a.id === selectedAlertId) ?? null
       : null;
@@ -3464,6 +3577,13 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
                 ? (period) => onCreateEmaAlert(symbol, period, interval)
                 : undefined
             }
+            chartPosition={chartPosition}
+            showAvgEntryLine={showAvgEntryLine}
+            showTradeMarkers={showTradeMarkers}
+            pricePrecision={pricePrecision}
+            hiddenForCompareMode={percentageScale}
+            onToggleAvgEntryLine={onToggleAvgEntryLine}
+            onToggleTradeMarkers={onToggleTradeMarkers}
           />
 
           {/* Active Dynamic EMA Alerts Chart HUD Strip (with Timeframe Mismatch Indicator) */}
@@ -3737,6 +3857,20 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               />
             )}
 
+            {/* Clipped Portfolio Buy/Sell Execution Markers Overlay Layer */}
+            <TradeMarkersOverlayLayer
+              chart={chartRef.current}
+              containerEl={containerRef.current}
+              symbol={symbol}
+              interval={interval}
+              executions={chartPosition?.executions ?? []}
+              visible={showTradeMarkers && !percentageScale && !loadingBars && barCount > 0}
+              interactive={activeTool === 'cursor'}
+              pricePrecision={pricePrecision}
+              projectionTick={gifProjectionTick}
+              barCount={barCount}
+            />
+
             {/* Clipped Interactive HTML Overlay Layer for Placed Fluent 3D Emojis, Icons & GIPHY GIFs */}
             <GifOverlayLayer
               chart={chartRef.current}
@@ -3869,5 +4003,5 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         </footer>
       </main>
     );
-  }
+  })
 );

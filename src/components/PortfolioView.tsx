@@ -51,6 +51,7 @@ import { AssetIcon } from './AssetIcon';
 import { authFetch, useFirebaseAuthUser } from '../utils/authFetch';
 import { buildDemoPortfolioAnalytics } from '../utils/demoMode';
 import { PortfolioCharts } from './PortfolioCharts';
+import { useQuotesSnapshot } from '../services/quoteStore';
 import {
   PortfolioTransactionModal,
   type PortfolioModalState,
@@ -58,7 +59,6 @@ import {
 
 interface PortfolioViewProps {
   holdings: PortfolioHolding[];
-  quotes: Record<string, TickerQuote>;
   pairs: MarketPair[];
   krakenPairs: MarketPair[];
   kucoinPairs: MarketPair[];
@@ -422,7 +422,6 @@ function AssetHistoryDrawer({
 
 export function PortfolioView({
   holdings,
-  quotes,
   pairs,
   krakenPairs,
   kucoinPairs,
@@ -439,6 +438,7 @@ export function PortfolioView({
   demoMode = false,
   onExitDemo,
 }: PortfolioViewProps) {
+  const quotes = useQuotesSnapshot();
   const [range, setRange] = useState<PortfolioAnalyticsRange>('30d');
   const [activeTab, setActiveTab] = useState<'assets' | 'transactions'>('assets');
   const [filterType, setFilterType] = useState<'all' | AssetType>('all');

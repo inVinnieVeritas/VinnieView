@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ALERT_OUTLIER_DEVIATION_THRESHOLD,
   computeEmaSeries,
+  doesQuoteSymbolMatchAlert,
   escapeTelegramHtml,
   evaluateEmaAlertOnBars,
   evaluateServerAlertTrigger,
@@ -9,7 +11,11 @@ import {
   formatTelegramSymbolLabel,
   formatTelegramTestMessage,
   getLatestEmaValue,
+  isLivePricePlausibleForBars,
+  needsFreshSpotConfirmation,
   resolveServerAlertSource,
+  validateConfirmedSpotTrigger,
+  verifyUpstreamSpotSymbolMatch,
 } from './cronAlerts';
 
 test('resolveServerAlertSource routes all 4 market feeds including continuous futures and slash pairs', () => {
@@ -242,4 +248,284 @@ test('evaluateEmaAlertOnBars evaluates live_price crosses_below and within_pct o
   assert.equal(near.triggered, true);
   assert.ok(near.distancePct !== null && Math.abs(near.distancePct) <= 1.5);
 });
+
+test('doesQuoteSymbolMatchAlert matches equivalent Binance forms and rejects cross-symbol or cross-exchange mismatches', () => {
+  assert.equal(doesQuoteSymbolMatchAlert('BTCUSDT', 'BTCUSDT'), true);
+  assert.equal(doesQuoteSymbolMatchAlert('BTCUSDT', 'btc/usdt'), true);
+  assert.equal(doesQuoteSymbolMatchAlert('OKX:BTC-USDT', 'okx:btc-usdt'), true);
+  assert.equal(doesQuoteSymbolMatchAlert('BTCUSDT', 'BNBUSDT'), false);
+  assert.equal(doesQuoteSymbolMatchAlert('BTCUSDT', 'BCHUSDT'), false);
+  assert.equal(doesQuoteSymbolMatchAlert('BTCUSDT', 'SPY'), false);
+  assert.equal(doesQuoteSymbolMatchAlert('BTCUSDT', 'BTCEUR'), false);
+  assert.equal(doesQuoteSymbolMatchAlert('BTCUSDT', 'OKX:BTC-USDT'), false);
+  assert.equal(doesQuoteSymbolMatchAlert('BTCUSDT', 'KRAKEN:BTC-USD'), false);
+  assert.equal(doesQuoteSymbolMatchAlert('BTCUSDT', ''), false);
+});
+
+test('needsFreshSpotConfirmation flags >10% outliers and missing server history without over-triggering normal ticks', () => {
+  // Exact reported incident: BTCUSDT target $38,386.35, last valid ~$47,145, bogus tick $673.10
+  const bogus = needsFreshSpotConfirmation({
+    candidatePrice: 673.1,
+    targetPrice: 38386.35,
+    lastValidPrice: 47145,
+    threshold: ALERT_OUTLIER_DEVIATION_THRESHOLD,
+    requireWhenHistoryMissing: true,
+  });
+  assert.equal(bogus.required, true);
+  assert.equal(bogus.reason, 'last_price_deviation');
+
+  // >10% deviation from target alone even when no prior price is cached
+  const targetOutlier = needsFreshSpotConfirmation({
+    candidatePrice: 673.1,
+    targetPrice: 38386.35,
+    lastValidPrice: null,
+    threshold: ALERT_OUTLIER_DEVIATION_THRESHOLD,
+    requireWhenHistoryMissing: false,
+  });
+  assert.equal(targetOutlier.required, true);
+  assert.equal(targetOutlier.reason, 'target_deviation');
+
+  // Client-submitted trigger with missing server history requires spot confirmation
+  const missingHist = needsFreshSpotConfirmation({
+    candidatePrice: 38350,
+    targetPrice: 38386.35,
+    lastValidPrice: null,
+    threshold: ALERT_OUTLIER_DEVIATION_THRESHOLD,
+    requireWhenHistoryMissing: true,
+  });
+  assert.equal(missingHist.required, true);
+  assert.equal(missingHist.reason, 'missing_history');
+
+  // Normal tick within 10% of both target and existing server history skips extra spot check
+  const normal = needsFreshSpotConfirmation({
+    candidatePrice: 38350,
+    targetPrice: 38386.35,
+    lastValidPrice: 38900,
+    threshold: ALERT_OUTLIER_DEVIATION_THRESHOLD,
+    requireWhenHistoryMissing: true,
+  });
+  assert.equal(normal.required, false);
+  assert.equal(normal.reason, null);
+});
+
+test('validateConfirmedSpotTrigger blocks bogus $673.10 BTCUSDT, fails closed on outage, and allows real >10% earnings gaps', () => {
+  // Bogus $673.10 vs real Binance spot $47,145 -> rejected
+  const rejectedBogus = validateConfirmedSpotTrigger({
+    alertType: 'price',
+    condition: 'below',
+    targetPrice: 38386.35,
+    candidatePrice: 673.1,
+    confirmedSpotPrice: 47145,
+    previousPrice: 47000,
+  });
+  assert.equal(rejectedBogus.confirmed, false);
+  assert.equal(rejectedBogus.reason, 'spot_price_mismatch');
+
+  // Network/upstream spot check unavailable -> fail closed
+  const failClosed = validateConfirmedSpotTrigger({
+    alertType: 'price',
+    condition: 'below',
+    targetPrice: 38386.35,
+    candidatePrice: 673.1,
+    confirmedSpotPrice: null,
+    previousPrice: 47000,
+  });
+  assert.equal(failClosed.confirmed, false);
+  assert.equal(failClosed.reason, 'spot_check_unavailable');
+
+  // Legitimate >10% overnight earnings gap (e.g. NVDA $98 -> $115, target $110 above) -> confirmed!
+  const realGap = validateConfirmedSpotTrigger({
+    alertType: 'price',
+    condition: 'above',
+    targetPrice: 110,
+    candidatePrice: 115,
+    confirmedSpotPrice: 115.2,
+    previousPrice: 98,
+  });
+  assert.equal(realGap.confirmed, true);
+  assert.equal(realGap.reason, 'confirmed');
+  assert.equal(realGap.effectivePrice, 115.2);
+
+  // Spot within 5% of candidate, but fresh spot bounced back above target for a "below" alert -> rejected
+  const bounced = validateConfirmedSpotTrigger({
+    alertType: 'price',
+    condition: 'below',
+    targetPrice: 38386.35,
+    candidatePrice: 38350,
+    confirmedSpotPrice: 38450,
+    previousPrice: 38900,
+  });
+  assert.equal(bounced.confirmed, false);
+  assert.equal(bounced.reason, 'spot_condition_not_met');
+
+  // Candle-close EMA alert: rejects bogus $673.10 against $47k spot, confirms legitimate close
+  const bogusEma = validateConfirmedSpotTrigger({
+    alertType: 'ema',
+    condition: 'crosses_below',
+    emaTriggerOn: 'candle_close',
+    targetPrice: 38386.35,
+    candidatePrice: 673.1,
+    confirmedSpotPrice: 47145,
+  });
+  assert.equal(bogusEma.confirmed, false);
+  assert.equal(bogusEma.reason, 'spot_price_mismatch');
+
+  const validEma = validateConfirmedSpotTrigger({
+    alertType: 'ema',
+    condition: 'crosses_below',
+    emaTriggerOn: 'candle_close',
+    targetPrice: 38386.35,
+    candidatePrice: 38200,
+    confirmedSpotPrice: 38180,
+  });
+  assert.equal(validEma.confirmed, true);
+  assert.equal(validEma.effectivePrice, 38200);
+});
+
+test('verifyUpstreamSpotSymbolMatch handles venue-native formats including Kraken aliases and Yahoo continuous futures', () => {
+  // Binance
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'binance',
+      requestedSymbol: 'BTCUSDT',
+      upstreamSymbol: 'BTCUSDT',
+    }),
+    true
+  );
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'binance',
+      requestedSymbol: 'BTCUSDT',
+      upstreamSymbol: 'BNBUSDT',
+    }),
+    false
+  );
+
+  // OKX
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'okx',
+      requestedSymbol: 'OKX:BTC-USDT',
+      upstreamSymbol: 'BTC-USDT',
+    }),
+    true
+  );
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'okx',
+      requestedSymbol: 'OKX:BTC-USDT',
+      upstreamSymbol: 'BNB-USDT',
+    }),
+    false
+  );
+
+  // Kraken legacy aliases
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'kraken',
+      requestedSymbol: 'KRAKEN:BTC-USD',
+      upstreamSymbol: 'XXBTZUSD',
+    }),
+    true
+  );
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'kraken',
+      requestedSymbol: 'KRAKEN:BTC-USDT',
+      upstreamSymbol: 'XBTUSDT',
+    }),
+    true
+  );
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'kraken',
+      requestedSymbol: 'KRAKEN:ETH-USD',
+      upstreamSymbol: 'XETHZUSD',
+    }),
+    true
+  );
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'kraken',
+      requestedSymbol: 'KRAKEN:BTC-USD',
+      upstreamSymbol: 'XETHZUSD',
+    }),
+    false
+  );
+
+  // KuCoin
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'kucoin',
+      requestedSymbol: 'KUCOIN:XMR-USDT',
+      upstreamSymbol: 'XMR-USDT',
+    }),
+    true
+  );
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'kucoin',
+      requestedSymbol: 'KUCOIN:XMR-USDT',
+      upstreamSymbol: 'BTC-USDT',
+    }),
+    false
+  );
+
+  // DEX pool address
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'dex',
+      requestedSymbol: 'DEX:solana:BONK:DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+      upstreamSymbol: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+    }),
+    true
+  );
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'dex',
+      requestedSymbol: 'DEX:solana:BONK:DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263',
+      upstreamSymbol: 'So11111111111111111111111111111111111111112',
+    }),
+    false
+  );
+
+  // Yahoo stocks + continuous futures (ES1! -> ES=F)
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'yahoo',
+      requestedSymbol: 'NVDA',
+      upstreamSymbol: 'NVDA',
+    }),
+    true
+  );
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'yahoo',
+      requestedSymbol: 'ES1!',
+      upstreamSymbol: 'ES=F',
+    }),
+    true
+  );
+  assert.equal(
+    verifyUpstreamSpotSymbolMatch({
+      source: 'yahoo',
+      requestedSymbol: 'NVDA',
+      upstreamSymbol: 'SPY',
+    }),
+    false
+  );
+});
+
+test('isLivePricePlausibleForBars rejects contaminated cross-symbol EMA live prices', () => {
+  const btcBars = [
+    { timestamp: 1700000000000, close: 46800 },
+    { timestamp: 1700003600000, close: 47050 },
+    { timestamp: 1700007200000, close: 47145 },
+  ];
+  assert.equal(isLivePricePlausibleForBars(673.1, btcBars, ALERT_OUTLIER_DEVIATION_THRESHOLD), false);
+  assert.equal(isLivePricePlausibleForBars(46900, btcBars, ALERT_OUTLIER_DEVIATION_THRESHOLD), true);
+  assert.equal(isLivePricePlausibleForBars(undefined, btcBars), false);
+  assert.equal(isLivePricePlausibleForBars(0, btcBars), false);
+});
+
 

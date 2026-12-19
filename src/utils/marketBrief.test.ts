@@ -10,10 +10,15 @@ import {
   computeWilderRsi,
   DEFAULT_MARKET_BRIEF_SETTINGS,
   FALLBACK_BRIEF_GEMINI_MODEL,
+  formatBrusselsDateLabel,
+  formatMarketBriefDateLabel,
   formatTelegramMarketBriefHtml,
   formatTelegramMarketBriefMessages,
   generateGeminiMarketRecap,
   getBrusselsDayOfWeek,
+  getMarketBriefDayOfWeek,
+  isValidIanaTimeZone,
+  MARKET_BRIEF_TIMEZONE,
   PRIMARY_BRIEF_GEMINI_MODEL,
   sanitizeMarketBriefSettings,
   shouldRunMarketBrief,
@@ -22,11 +27,13 @@ import {
   type MarketBriefPayload,
 } from './marketBrief.ts';
 
-test('sanitizeMarketBriefSettings applies defaults (including depth=basic) and validates fields', () => {
+test('sanitizeMarketBriefSettings applies defaults (including depth=basic and timezone=Europe/Brussels) and validates fields', () => {
   assert.deepEqual(sanitizeMarketBriefSettings(null), DEFAULT_MARKET_BRIEF_SETTINGS);
   assert.equal(DEFAULT_MARKET_BRIEF_SETTINGS.depth, 'basic');
+  assert.equal(DEFAULT_MARKET_BRIEF_SETTINGS.timezone, MARKET_BRIEF_TIMEZONE);
 
-  const sanitized = sanitizeMarketBriefSettings({
+  // Legacy Firestore doc without timezone falls back safely to Europe/Brussels
+  const sanitizedLegacy = sanitizeMarketBriefSettings({
     cadence: 'weekly',
     dayOfWeek: 'SUNDAY',
     depth: 'DETAILED',
@@ -37,10 +44,11 @@ test('sanitizeMarketBriefSettings applies defaults (including depth=basic) and v
     includeAiRecap: false,
   });
 
-  assert.deepEqual(sanitized, {
+  assert.deepEqual(sanitizedLegacy, {
     cadence: 'weekly',
     dayOfWeek: 'sunday',
     depth: 'detailed',
+    timezone: 'Europe/Brussels',
     includePortfolioPnl: false,
     includeWatchlistMovers: true,
     includeApproachingAlerts: true,
@@ -48,21 +56,38 @@ test('sanitizeMarketBriefSettings applies defaults (including depth=basic) and v
     includeAiRecap: false,
   });
 
+  // Valid custom IANA timezone is preserved
+  const customTz = sanitizeMarketBriefSettings({
+    cadence: 'daily',
+    timezone: '  Asia/Bangkok  ',
+  });
+  assert.equal(customTz.timezone, 'Asia/Bangkok');
+  assert.equal(isValidIanaTimeZone('America/New_York'), true);
+  assert.equal(isValidIanaTimeZone('Mars/Olympus_Mons'), false);
+  assert.equal(isValidIanaTimeZone(''), false);
+
+  // Invalid or empty timezone falls back to Europe/Brussels
   const invalid = sanitizeMarketBriefSettings({
     cadence: 'monthly',
     dayOfWeek: 'funday',
     depth: 'ultra',
+    timezone: 'Not/A_Real_Zone',
     approachingThresholdPct: 12,
   });
   assert.equal(invalid.cadence, 'off');
   assert.equal(invalid.dayOfWeek, 'saturday');
   assert.equal(invalid.depth, 'basic');
+  assert.equal(invalid.timezone, 'Europe/Brussels');
   assert.equal(invalid.approachingThresholdPct, 3);
+
+  const emptyTz = sanitizeMarketBriefSettings({ timezone: '   ' });
+  assert.equal(emptyTz.timezone, 'Europe/Brussels');
 });
 
-test('shouldRunMarketBrief honors off, daily, weekly Europe/Brussels day, and force override', () => {
+test('shouldRunMarketBrief honors off, daily, weekly day in configured timezone, and force override', () => {
   const saturdayMorning = new Date('2026-04-04T06:00:00Z');
   assert.equal(getBrusselsDayOfWeek(saturdayMorning), 'saturday');
+  assert.equal(formatBrusselsDateLabel(saturdayMorning), formatMarketBriefDateLabel(saturdayMorning, 'Europe/Brussels'));
 
   const fridayLateUtcSaturdayBrussels = new Date('2026-04-03T22:30:00Z');
   assert.equal(getBrusselsDayOfWeek(fridayLateUtcSaturdayBrussels), 'saturday');
@@ -98,6 +123,39 @@ test('shouldRunMarketBrief honors off, daily, weekly Europe/Brussels day, and fo
     { now: saturdayMorning }
   );
   assert.equal(dailyRes.shouldRun, true);
+
+  // 2026-04-03T18:30:00Z is Friday in Europe/Brussels (20:30 CEST) & America/New_York (14:30 EDT),
+  // but already Saturday in Asia/Bangkok (01:30 ICT).
+  const bkkSaturdayInstant = new Date('2026-04-03T18:30:00Z');
+  assert.equal(getMarketBriefDayOfWeek(bkkSaturdayInstant, 'Europe/Brussels'), 'friday');
+  assert.equal(getMarketBriefDayOfWeek(bkkSaturdayInstant, 'Asia/Bangkok'), 'saturday');
+
+  const bkkWeeklyMatch = shouldRunMarketBrief(
+    {
+      ...DEFAULT_MARKET_BRIEF_SETTINGS,
+      cadence: 'weekly',
+      dayOfWeek: 'saturday',
+      timezone: 'Asia/Bangkok',
+    },
+    { now: bkkSaturdayInstant }
+  );
+  assert.equal(bkkWeeklyMatch.shouldRun, true);
+  assert.equal(bkkWeeklyMatch.localDay, 'saturday');
+  assert.equal(bkkWeeklyMatch.timeZone, 'Asia/Bangkok');
+
+  const nyWeeklyMismatch = shouldRunMarketBrief(
+    {
+      ...DEFAULT_MARKET_BRIEF_SETTINGS,
+      cadence: 'weekly',
+      dayOfWeek: 'saturday',
+      timezone: 'America/New_York',
+    },
+    { now: bkkSaturdayInstant }
+  );
+  assert.equal(nyWeeklyMismatch.shouldRun, false);
+  assert.equal(nyWeeklyMismatch.reason, 'not-scheduled-day');
+  assert.equal(nyWeeklyMismatch.localDay, 'friday');
+  assert.equal(nyWeeklyMismatch.timeZone, 'America/New_York');
 });
 
 test('computeWilderRsi and computeBriefSymbolTechnicals calculate RSI(14), EMA 50/200, and trend badges', () => {
@@ -543,9 +601,21 @@ test('formatTelegramMarketBriefHtml renders Basic mode with only enabled section
   });
 
   assert.ok(html.includes('VinnieView Daily Market Brief'));
+  assert.ok(html.includes('Europe/Brussels'));
   assert.ok(!html.includes('Portfolio P&amp;L'));
   assert.ok(html.includes('Watchlist Movers (24H)'));
   assert.ok(html.includes('Approaching Alerts (≤ 3%)'));
   assert.ok(html.includes('1D EMA 50'));
   assert.ok(html.includes('&amp; stayed &lt; $96k resistance.'));
+
+  const customTzHtml = formatTelegramMarketBriefHtml({
+    cadence: 'daily',
+    depth: 'basic',
+    dateLabel: 'Fri, 03 Apr 2026',
+    timezone: 'America/New_York',
+    periodLabel: '24h',
+    approachingThresholdPct: 3,
+  });
+  assert.ok(customTzHtml.includes('Fri, 03 Apr 2026 • America/New_York'));
+  assert.equal(customTzHtml.includes('Europe/Brussels'), false);
 });

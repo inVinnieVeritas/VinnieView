@@ -18,8 +18,11 @@ import {
   formatTransactionDateTime,
   getChronologicalTransactionsForHolding,
   getEffectiveTransactionsForHolding,
+  inferChartQuoteCurrency,
+  matchPortfolioPositionForChart,
   mergeHoldings,
   normalizePortfolioMatchKey,
+  normalizeQuoteCurrencyGroup,
   recalculateFromTransactions,
   reconcileRemotePortfolioHoldings,
   resolveWatchlistHoldingBadge,
@@ -631,6 +634,164 @@ describe('Portfolio & Holdings utilities', () => {
     // (1 * 114 + 2 * 120) / 3 = 354 / 3 = 118
     assert.equal(merged[0].avgBuyPrice, 118);
   });
+
+  it('matches chart positions across exact/prefixed symbols and USD/USDT/USDC quotes while hiding fiat mismatches', () => {
+    assert.equal(normalizeQuoteCurrencyGroup('USD'), 'USD_GROUP');
+    assert.equal(normalizeQuoteCurrencyGroup('USDT'), 'USD_GROUP');
+    assert.equal(normalizeQuoteCurrencyGroup('USDC'), 'USD_GROUP');
+    assert.equal(normalizeQuoteCurrencyGroup('EUR'), 'EUR');
+
+    assert.equal(inferChartQuoteCurrency('BTCUSDT'), 'USDT');
+    assert.equal(inferChartQuoteCurrency('btcusdc'), 'USDC');
+    assert.equal(inferChartQuoteCurrency('BTCEUR'), 'EUR');
+    assert.equal(inferChartQuoteCurrency('OKX:BTC-USDT'), 'USDT');
+    assert.equal(inferChartQuoteCurrency('KRAKEN:BTCEUR'), 'EUR');
+    assert.equal(inferChartQuoteCurrency('DEX:solana:GRASS:pool123'), 'USD');
+    assert.equal(inferChartQuoteCurrency('IWDA.AS'), 'EUR');
+    assert.equal(inferChartQuoteCurrency('NVDA'), 'USD');
+
+    const t1 = new Date('2026-01-10T10:00:00Z').getTime();
+    const t2 = new Date('2026-02-15T14:30:00Z').getTime();
+    const t3 = new Date('2026-03-01T08:00:00Z').getTime();
+
+    const holdings: PortfolioHolding[] = [
+      {
+        id: 'h_btc_binance',
+        symbol: 'BTCUSDT',
+        assetType: 'crypto',
+        quantity: 0.5,
+        avgBuyPrice: 60000,
+        currency: 'USD',
+        transactions: [
+          { id: 'tx_2', type: 'sell', quantity: 0.1, price: 72000, fee: 5, date: t2, notes: 'Trim' },
+          { id: 'tx_1', type: 'buy', quantity: 0.6, price: 60000, fee: 10, date: t1, notes: 'Entry' },
+        ],
+      },
+      {
+        id: 'h_btc_okx',
+        symbol: 'OKX:BTC-USDT',
+        assetType: 'crypto',
+        quantity: 0.5,
+        avgBuyPrice: 80000,
+        currency: 'USDT',
+        transactions: [
+          { id: 'tx_3', type: 'buy', quantity: 0.5, price: 80000, fee: 0, date: t3 },
+        ],
+      },
+      {
+        id: 'h_iwda_eur',
+        symbol: 'IWDA.AS',
+        assetType: 'stock',
+        quantity: 10,
+        avgBuyPrice: 95,
+        currency: 'EUR',
+      },
+      {
+        id: 'h_es_fut',
+        symbol: 'ES1!',
+        assetType: 'stock',
+        quantity: 2,
+        avgBuyPrice: 5850,
+        currency: 'USD',
+      },
+    ];
+
+    // Cross-venue USD/USDT/USDC matching + chronological execution sorting + weighted avgBuyPrice
+    const btcUsdMatch = matchPortfolioPositionForChart('KRAKEN:BTC-USD', holdings);
+    assert.equal(btcUsdMatch.hasMatchedHolding, true);
+    assert.equal(btcUsdMatch.totalQuantity, 1);
+    assert.equal(btcUsdMatch.avgBuyPrice, 70000);
+    assert.equal(btcUsdMatch.currency, 'USD');
+    assert.deepEqual(
+      btcUsdMatch.executions.map((e) => e.id),
+      ['tx_1', 'tx_2', 'tx_3']
+    );
+
+    // Compact exchange-prefixed variants and lowercase symbols also match cleanly
+    assert.equal(matchPortfolioPositionForChart('KRAKEN:BTCUSD', holdings).avgBuyPrice, 70000);
+    assert.equal(matchPortfolioPositionForChart('BINANCE:BTCUSDT', holdings).avgBuyPrice, 70000);
+    const lowerOkxMatch = matchPortfolioPositionForChart('okx:btc-usdt', holdings);
+    assert.equal(lowerOkxMatch.hasMatchedHolding, true);
+    assert.equal(lowerOkxMatch.avgBuyPrice, 70000);
+
+    // Fiat mismatch: USD/USDT BTC holdings MUST hide on BTCEUR / KRAKEN:BTC-EUR / KRAKEN:BTCEUR
+    const btcEurMatch = matchPortfolioPositionForChart('BTCEUR', holdings);
+    assert.equal(btcEurMatch.hasMatchedHolding, false);
+    assert.equal(btcEurMatch.avgBuyPrice, null);
+    assert.equal(btcEurMatch.executions.length, 0);
+    assert.equal(matchPortfolioPositionForChart('KRAKEN:BTC-EUR', holdings).hasMatchedHolding, false);
+    assert.equal(matchPortfolioPositionForChart('KRAKEN:BTCEUR', holdings).hasMatchedHolding, false);
+
+    // EUR stock holding matches EUR chart
+    const iwdaMatch = matchPortfolioPositionForChart('IWDA.AS', holdings);
+    assert.equal(iwdaMatch.hasMatchedHolding, true);
+    assert.equal(iwdaMatch.avgBuyPrice, 95);
+    assert.equal(iwdaMatch.currency, 'EUR');
+    assert.equal(iwdaMatch.executions.length, 0);
+    assert.equal(iwdaMatch.undatedCount, 1);
+
+    // Ratio symbols never match
+    const ratioMatch = matchPortfolioPositionForChart('RATIO:BTCUSDT/ETHUSDT', holdings);
+    assert.equal(ratioMatch.hasMatchedHolding, false);
+    assert.equal(ratioMatch.avgBuyPrice, null);
+    assert.equal(ratioMatch.executions.length, 0);
+
+    // Continuous futures only match exact contract symbol
+    const es1Match = matchPortfolioPositionForChart('ES1!', holdings);
+    assert.equal(es1Match.hasMatchedHolding, true);
+    assert.equal(es1Match.avgBuyPrice, 5850);
+    assert.equal(matchPortfolioPositionForChart('ES=F', holdings).hasMatchedHolding, false);
+    assert.equal(matchPortfolioPositionForChart('BTC1!', holdings).hasMatchedHolding, false);
+  });
+
+  it('excludes undated (date === 0) transactions from markers while preserving legacy avgBuyPrice and handles empty positions', () => {
+    const datedTs = new Date('2026-04-05T12:00:00Z').getTime();
+    const holdings: PortfolioHolding[] = [
+      {
+        id: 'h_eth_mixed',
+        symbol: 'ETHUSDT',
+        assetType: 'crypto',
+        quantity: 3,
+        avgBuyPrice: 2500,
+        currency: 'USD',
+        transactions: [
+          { id: 'tx_legacy', type: 'buy', quantity: 2, price: 2400, fee: 0, date: 0 },
+          { id: 'tx_dated', type: 'buy', quantity: 1, price: 2700, fee: 3, date: datedTs, notes: 'Dip buy' },
+        ],
+      },
+      {
+        id: 'h_sol_zero',
+        symbol: 'SOLUSDT',
+        assetType: 'crypto',
+        quantity: 0,
+        avgBuyPrice: 140,
+        currency: 'USD',
+        transactions: [],
+      },
+    ];
+
+    const ethMatch = matchPortfolioPositionForChart('ETHUSDT', holdings);
+    assert.equal(ethMatch.hasMatchedHolding, true);
+    assert.equal(ethMatch.avgBuyPrice, 2500);
+    assert.equal(ethMatch.executions.length, 1);
+    assert.equal(ethMatch.executions[0].id, 'tx_dated');
+    assert.equal(ethMatch.executions[0].fee, 3);
+    assert.equal(ethMatch.executions[0].notes, 'Dip buy');
+    assert.equal(ethMatch.undatedCount, 1);
+
+    // Zero-quantity holding with no dated transactions reports no position
+    const solMatch = matchPortfolioPositionForChart('SOLUSDT', holdings);
+    assert.equal(solMatch.hasMatchedHolding, false);
+    assert.equal(solMatch.avgBuyPrice, null);
+    assert.equal(solMatch.executions.length, 0);
+
+    // Unheld symbol returns empty match
+    const xrpMatch = matchPortfolioPositionForChart('XRPUSDT', holdings);
+    assert.equal(xrpMatch.hasMatchedHolding, false);
+    assert.equal(xrpMatch.avgBuyPrice, null);
+    assert.equal(xrpMatch.executions.length, 0);
+  });
 });
+
 
 

@@ -20,9 +20,10 @@ import type {
   CompareOverlayItem,
   MarketPair,
   SaveStatus,
-  TickerQuote,
   TimeframeInterval,
 } from '../types/trading';
+import { reconnectActiveFeeds, useFeedConnectionStatus } from '../services/feedStatus';
+import { useSymbolQuote } from '../services/quoteStore';
 import {
   formatPercent,
   formatPrice,
@@ -48,7 +49,7 @@ interface TopBarProps {
   activePairLogoUrl?: string;
   activeInterval: TimeframeInterval;
   pricePrecision: number;
-  liveQuote?: TickerQuote;
+  demoMode?: boolean;
   activeIndicatorCount: number;
   saveStatus: SaveStatus;
   user: User | null;
@@ -93,7 +94,7 @@ export function TopBar({
   activePairLogoUrl,
   activeInterval,
   pricePrecision,
-  liveQuote,
+  demoMode = false,
   activeIndicatorCount,
   saveStatus,
   user,
@@ -132,6 +133,8 @@ export function TopBar({
   onClearCompareOverlays,
   onOpenRatio,
 }: TopBarProps) {
+  const liveQuote = useSymbolQuote(activeSymbol);
+  const feedConnection = useFeedConnectionStatus();
   const compareContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -439,8 +442,47 @@ export function TopBar({
         </div>
       </div>
 
-      {/* Right: Save Status, Auth, Settings, Watchlist */}
+      {/* Right: Feed Status, Save Status, Auth, Settings, Watchlist */}
       <div className="flex items-center gap-1.5 shrink-0">
+        {/* Compact Live Feed Status Dot (hidden in ?demo=1; click to reconnect when not already reconnecting) */}
+        {!demoMode && (() => {
+          const { status, hasActiveStreams } = feedConnection;
+          const isReconnecting = status === 'reconnecting';
+          const isStale = status === 'stale';
+          const dotColorClass = isReconnecting
+            ? 'bg-[#f59e0b] animate-pulse'
+            : isStale
+              ? 'bg-[#f23645]'
+              : 'bg-[#089981]';
+          const statusTooltip = !hasActiveStreams
+            ? 'Market feed: Live (Polling)'
+            : isReconnecting
+              ? 'Market feed: Reconnecting…'
+              : isStale
+                ? 'Market feed: Stale — Click to reconnect'
+                : 'Market feed: Live — Click to reconnect';
+          return (
+            <button
+              type="button"
+              data-testid="feed-status-dot"
+              data-feed-status={status}
+              disabled={!hasActiveStreams || isReconnecting}
+              onClick={() => {
+                reconnectActiveFeeds();
+              }}
+              title={statusTooltip}
+              aria-label={statusTooltip}
+              className={`flex h-7 w-7 items-center justify-center rounded transition-colors shrink-0 ${
+                hasActiveStreams && !isReconnecting
+                  ? 'hover:bg-[#1e222d] cursor-pointer'
+                  : 'cursor-default'
+              }`}
+            >
+              <span className={`h-2 w-2 rounded-full ${dotColorClass}`} aria-hidden="true" />
+            </button>
+          );
+        })()}
+
         {/* Save Status */}
         <button
           type="button"

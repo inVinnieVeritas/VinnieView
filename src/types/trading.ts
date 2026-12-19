@@ -90,6 +90,8 @@ export interface TickerQuote {
   updatedAt: number;
 }
 
+export type FeedConnectionStatus = 'live' | 'reconnecting' | 'stale';
+
 export type PortfolioTransactionType = 'buy' | 'sell';
 
 export interface PortfolioTransaction {
@@ -325,6 +327,8 @@ export interface ChartDisplaySettings {
   showWatermark: boolean;
   tickerFontSize?: number;
   rowDensity?: DisplayRowDensity;
+  showTradeMarkers?: boolean;
+  showAvgEntryLine?: boolean;
 }
 
 export type WatchlistFlagColor = 'red' | 'blue' | 'green' | 'amber';
@@ -454,6 +458,7 @@ export interface MarketBriefSettings {
   cadence: MarketBriefCadence;
   dayOfWeek: MarketBriefDayOfWeek;
   depth: MarketBriefDepth;
+  timezone?: string;
   includePortfolioPnl: boolean;
   includeWatchlistMovers: boolean;
   includeApproachingAlerts: boolean;

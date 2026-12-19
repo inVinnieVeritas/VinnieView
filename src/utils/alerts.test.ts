@@ -76,6 +76,13 @@ test('evaluatePriceAlertTrigger handles above, below, cross, and paused alerts',
   assert.equal(evaluatePriceAlertTrigger(cross, 102, 99.5), true);
   assert.equal(evaluatePriceAlertTrigger(cross, null, 100), true);
   assert.equal(evaluatePriceAlertTrigger(cross, null, 105), false);
+
+  // Cross-symbol guard: BTCUSDT alert must never fire on BNBUSDT or SPY quote at $673.10
+  const btcBelow = makeAlert({ symbol: 'BTCUSDT', condition: 'below', targetPrice: 38386.35 });
+  assert.equal(evaluatePriceAlertTrigger(btcBelow, 47145, 673.1, 'BNBUSDT'), false);
+  assert.equal(evaluatePriceAlertTrigger(btcBelow, 47145, 673.1, 'SPY'), false);
+  assert.equal(evaluatePriceAlertTrigger(btcBelow, 47145, 673.1, 'OKX:BTC-USDT'), false);
+  assert.equal(evaluatePriceAlertTrigger(btcBelow, 38500, 38300, 'BTCUSDT'), true);
 });
 
 test('mergeAlerts deduplicates by id and keeps newest updatedAt', () => {

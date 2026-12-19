@@ -11,6 +11,7 @@ import type {
 import {
   ALLOWED_EMA_ALERT_TIMEFRAMES,
   EMA_ALERT_TIMEFRAME_SET,
+  doesQuoteSymbolMatchAlert,
   formatTimeframeBadge,
   isCronEmaCondition,
   isCronStaticCondition,
@@ -298,10 +299,14 @@ export function saveLocalAlerts(alerts: PriceAlert[]): void {
 export function evaluatePriceAlertTrigger(
   alert: PriceAlert,
   previousPrice: number | null,
-  currentPrice: number
+  currentPrice: number,
+  quoteSymbol?: string | null
 ): boolean {
   if (!alert.active) return false;
   if (isEmaAlert(alert)) return false;
+  if (quoteSymbol !== undefined && !doesQuoteSymbolMatchAlert(alert.symbol, quoteSymbol)) {
+    return false;
+  }
   if (!Number.isFinite(currentPrice) || currentPrice <= 0) return false;
   if (!Number.isFinite(alert.targetPrice) || alert.targetPrice <= 0) return false;
 

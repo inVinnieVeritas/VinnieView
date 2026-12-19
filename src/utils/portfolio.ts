@@ -1080,6 +1080,254 @@ export function resolveWatchlistHoldingBadge(
   };
 }
 
+export interface ChartTradeExecution {
+  id: string;
+  holdingId: string;
+  holdingSymbol: string;
+  type: PortfolioTransactionType;
+  quantity: number;
+  price: number;
+  fee: number;
+  date: number;
+  currency: string;
+  notes?: string;
+}
+
+export interface ChartPositionMatch {
+  hasMatchedHolding: boolean;
+  avgBuyPrice: number | null;
+  totalQuantity: number;
+  currency: string;
+  executions: ChartTradeExecution[];
+  undatedCount: number;
+}
+
+const USD_QUOTE_GROUP = new Set(['USD', 'USDT', 'USDC', 'FDUSD', 'BUSD', 'DAI']);
+const CHART_DELIM_QUOTE_REGEX =
+  /^[A-Z0-9]{1,20}[/-](USDT|USDC|FDUSD|BUSD|DAI|USD|EUR|GBP|CHF|CAD|AUD|JPY|BTC|ETH|BNB)$/;
+const CHART_COMPACT_QUOTE_REGEX = /(USDT|USDC|FDUSD|BUSD|DAI|EUR|GBP|USD)$/;
+
+/**
+ * Groups USD-pegged quote currencies (USD, USDT, USDC, FDUSD, BUSD, DAI) together
+ * so USD/USDT/USDC holdings overlay cleanly across USD-quoted venues, while keeping
+ * non-USD fiat currencies (EUR, GBP, CHF, etc.) isolated.
+ */
+export function normalizeQuoteCurrencyGroup(currency?: string): string {
+  const upper = (currency || '').trim().toUpperCase();
+  if (!upper) return 'USD_GROUP';
+  if (USD_QUOTE_GROUP.has(upper)) return 'USD_GROUP';
+  return upper;
+}
+
+function normalizeSymbolCaseForMatch(symbol: string): string {
+  const trimmed = (symbol || '').trim();
+  if (!trimmed) return '';
+  if (/^dex:/i.test(trimmed)) {
+    const parts = trimmed.split(':');
+    if (parts.length >= 4) {
+      return `DEX:${parts[1].toLowerCase()}:${parts[2].toUpperCase()}:${parts.slice(3).join(':')}`;
+    }
+  }
+  const upper = trimmed.toUpperCase();
+  if (upper.startsWith('BINANCE:')) {
+    return upper.slice('BINANCE:'.length);
+  }
+  // Support both canonical hyphenated (KRAKEN:BTC-USD) and compact (KRAKEN:BTCUSD) forms
+  const compactExMatch = /^(KRAKEN|OKX|KUCOIN):([A-Z0-9]{1,20}?)(USDT|USDC|EUR|USD)$/.exec(upper);
+  if (compactExMatch && !compactExMatch[2].includes('-') && !compactExMatch[2].includes('/')) {
+    return `${compactExMatch[1]}:${compactExMatch[2]}-${compactExMatch[3]}`;
+  }
+  return upper;
+}
+
+/**
+ * Infers the quote currency of an active chart symbol (Binance, OKX, Kraken, KuCoin,
+ * DEX pools, Stocks/ETFs, and Continuous Futures).
+ */
+export function inferChartQuoteCurrency(symbol: string): string {
+  const normalized = normalizeSymbolCaseForMatch(symbol);
+  if (!normalized) return 'USD';
+  if (normalized.startsWith('DEX:')) return 'USD';
+
+  const prefixMatch = /^(?:OKX|KRAKEN|KUCOIN):(.+)$/.exec(normalized);
+  const inner = prefixMatch ? prefixMatch[1] : normalized;
+
+  const delimMatch = CHART_DELIM_QUOTE_REGEX.exec(inner);
+  if (delimMatch) {
+    return delimMatch[1];
+  }
+
+  const assetType = getAssetType(normalized);
+  if (prefixMatch || assetType === 'crypto') {
+    const compactMatch = CHART_COMPACT_QUOTE_REGEX.exec(inner);
+    if (compactMatch && inner.length > compactMatch[1].length) {
+      return compactMatch[1];
+    }
+  }
+
+  return getDefaultCurrencyForSymbol(normalized);
+}
+
+/**
+ * Matches the active chart symbol to portfolio holdings, extracting:
+ * - Weighted average entry price (`avgBuyPrice`) across open matched holdings
+ * - Chronologically sorted dated trade executions (`date > 0`, `price > 0`, `quantity > 0`)
+ *
+ * Rules:
+ * - Ratio symbols (`RATIO:...`) never match.
+ * - Continuous futures (`ES1!`, `BTC1!`, `ES=F`, etc.) require an exact symbol match.
+ * - USD-pegged currencies (`USD`, `USDT`, `USDC`, etc.) match across each other, while
+ *   mismatched fiat quotes (e.g. USD holding viewed on `BTCEUR`) are excluded.
+ * - Legacy holdings without `transactions` or with undated (`date === 0`) entries still
+ *   provide `avgBuyPrice` while omitting undated rows from chart markers.
+ */
+export function matchPortfolioPositionForChart(
+  chartSymbol: string,
+  holdings: PortfolioHolding[]
+): ChartPositionMatch {
+  const empty: ChartPositionMatch = {
+    hasMatchedHolding: false,
+    avgBuyPrice: null,
+    totalQuantity: 0,
+    currency: 'USD',
+    executions: [],
+    undatedCount: 0,
+  };
+
+  const normalizedChart = normalizeSymbolCaseForMatch(chartSymbol);
+  if (!normalizedChart || normalizedChart.startsWith('RATIO:') || !Array.isArray(holdings) || holdings.length === 0) {
+    return empty;
+  }
+
+  const upperChart = normalizedChart.toUpperCase();
+  const chartIsFutures = isFuturesSymbol(upperChart);
+  const chartAssetType: AssetType = getAssetType(normalizedChart);
+  const chartNormKey = normalizePortfolioMatchKey(normalizedChart, chartAssetType);
+  const chartQuoteCurrency = inferChartQuoteCurrency(normalizedChart);
+  const chartQuoteGroup = normalizeQuoteCurrencyGroup(chartQuoteCurrency);
+  const displayCurrency = chartQuoteGroup === 'USD_GROUP' ? 'USD' : chartQuoteCurrency;
+
+  const exactMatches: PortfolioHolding[] = [];
+  const normalizedMatches: PortfolioHolding[] = [];
+
+  for (const h of holdings) {
+    if (!h || typeof h.symbol !== 'string') continue;
+    const normalizedHolding = normalizeSymbolCaseForMatch(h.symbol);
+    if (!normalizedHolding || normalizedHolding.startsWith('RATIO:')) continue;
+
+    const upperHolding = normalizedHolding.toUpperCase();
+    const holdingIsFutures = isFuturesSymbol(upperHolding);
+
+    const holdingCurrency =
+      typeof h.currency === 'string' && h.currency.trim()
+        ? h.currency.trim().toUpperCase()
+        : getDefaultCurrencyForSymbol(normalizedHolding);
+
+    if (normalizeQuoteCurrencyGroup(holdingCurrency) !== chartQuoteGroup) {
+      continue;
+    }
+
+    if (chartIsFutures || holdingIsFutures) {
+      if (upperHolding === upperChart) {
+        exactMatches.push(h);
+      }
+      continue;
+    }
+
+    if (upperHolding === upperChart) {
+      exactMatches.push(h);
+      continue;
+    }
+
+    const holdingNormKey = normalizePortfolioMatchKey(normalizedHolding, h.assetType);
+    if (chartNormKey && holdingNormKey && holdingNormKey === chartNormKey) {
+      normalizedMatches.push(h);
+    }
+  }
+
+  // For stocks/ETFs, prefer exact listing match when present; for crypto, aggregate across USD-equivalent venues.
+  const matchedHoldings =
+    chartIsFutures
+      ? exactMatches
+      : chartAssetType === 'stock'
+        ? exactMatches.length > 0
+          ? exactMatches
+          : normalizedMatches
+        : [...exactMatches, ...normalizedMatches];
+
+  if (matchedHoldings.length === 0) {
+    return { ...empty, currency: displayCurrency };
+  }
+
+  let openQuantity = 0;
+  let weightedCost = 0;
+  let undatedCount = 0;
+  const executions: ChartTradeExecution[] = [];
+
+  for (const h of matchedHoldings) {
+    const qty = Number(h.quantity);
+    const avg = Number(h.avgBuyPrice);
+    const hasOpenPosition = Number.isFinite(qty) && qty > ZERO_QTY_EPSILON;
+
+    if (hasOpenPosition && Number.isFinite(avg) && avg > 0) {
+      openQuantity += qty;
+      weightedCost += qty * avg;
+    }
+
+    const holdingCurrency =
+      typeof h.currency === 'string' && h.currency.trim()
+        ? h.currency.trim().toUpperCase()
+        : displayCurrency;
+
+    if (Array.isArray(h.transactions) && h.transactions.length > 0) {
+      for (const tx of h.transactions) {
+        if (!tx || typeof tx !== 'object') continue;
+        const txDate = Number(tx.date);
+        if (!Number.isFinite(txDate) || txDate <= 0) {
+          undatedCount += 1;
+          continue;
+        }
+        const txQty = Number(tx.quantity);
+        const txPrice = Number(tx.price);
+        if (!Number.isFinite(txQty) || txQty <= ZERO_QTY_EPSILON) continue;
+        if (!Number.isFinite(txPrice) || txPrice <= 0) continue;
+
+        const rawFee = Number(tx.fee);
+        const fee = Number.isFinite(rawFee) && rawFee >= 0 ? rawFee : 0;
+
+        executions.push({
+          id: tx.id,
+          holdingId: h.id,
+          holdingSymbol: h.symbol,
+          type: tx.type === 'sell' ? 'sell' : 'buy',
+          quantity: txQty,
+          price: txPrice,
+          fee,
+          date: Math.trunc(txDate),
+          currency: holdingCurrency,
+          ...(tx.notes ? { notes: tx.notes } : {}),
+        });
+      }
+    } else if (hasOpenPosition) {
+      undatedCount += 1;
+    }
+  }
+
+  executions.sort((a, b) => a.date - b.date || a.id.localeCompare(b.id));
+
+  const avgBuyPrice = openQuantity > ZERO_QTY_EPSILON ? weightedCost / openQuantity : null;
+  const hasMatchedHolding = avgBuyPrice !== null || executions.length > 0;
+
+  return {
+    hasMatchedHolding,
+    avgBuyPrice,
+    totalQuantity: openQuantity,
+    currency: displayCurrency,
+    executions,
+    undatedCount,
+  };
+}
+
 /**
  * Escapes CSV cell values per RFC-4180 and neutralizes spreadsheet formula injection.
  */

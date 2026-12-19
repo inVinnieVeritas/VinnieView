@@ -20,6 +20,18 @@ import {
 
 export const MARKET_BRIEF_TIMEZONE = 'Europe/Brussels';
 
+export const MARKET_BRIEF_COMMON_TIMEZONES: readonly string[] = [
+  'Europe/Brussels',
+  'UTC',
+  'Europe/London',
+  'America/New_York',
+  'America/Chicago',
+  'America/Los_Angeles',
+  'Asia/Bangkok',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+] as const;
+
 export const MARKET_BRIEF_DAYS: readonly { value: MarketBriefDayOfWeek; label: string }[] = [
   { value: 'monday', label: 'Monday' },
   { value: 'tuesday', label: 'Tuesday' },
@@ -45,10 +57,30 @@ const VALID_DAYS = new Set<MarketBriefDayOfWeek>([
 ]);
 const VALID_PROXIMITY = new Set<MarketBriefProximityPct>([2, 3, 5]);
 
+export function isValidIanaTimeZone(timeZone: unknown): timeZone is string {
+  if (typeof timeZone !== 'string') return false;
+  const trimmed = timeZone.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveMarketBriefTimeZone(timeZone: unknown): string {
+  if (isValidIanaTimeZone(timeZone)) {
+    return timeZone.trim();
+  }
+  return MARKET_BRIEF_TIMEZONE;
+}
+
 export const DEFAULT_MARKET_BRIEF_SETTINGS: MarketBriefSettings = {
   cadence: 'off',
   dayOfWeek: 'saturday',
   depth: 'basic',
+  timezone: MARKET_BRIEF_TIMEZONE,
   includePortfolioPnl: true,
   includeWatchlistMovers: true,
   includeApproachingAlerts: true,
@@ -82,6 +114,8 @@ export function sanitizeMarketBriefSettings(raw: unknown): MarketBriefSettings {
     ? (rawDepth as MarketBriefDepth)
     : defaults.depth;
 
+  const timezone = resolveMarketBriefTimeZone(obj.timezone);
+
   const rawThreshold = Number(obj.approachingThresholdPct);
   const approachingThresholdPct: MarketBriefProximityPct = VALID_PROXIMITY.has(
     rawThreshold as MarketBriefProximityPct
@@ -93,6 +127,7 @@ export function sanitizeMarketBriefSettings(raw: unknown): MarketBriefSettings {
     cadence,
     dayOfWeek,
     depth,
+    timezone,
     includePortfolioPnl:
       typeof obj.includePortfolioPnl === 'boolean'
         ? obj.includePortfolioPnl
@@ -111,9 +146,13 @@ export function sanitizeMarketBriefSettings(raw: unknown): MarketBriefSettings {
   };
 }
 
-export function getBrusselsDayOfWeek(date: Date = new Date()): MarketBriefDayOfWeek {
+export function getMarketBriefDayOfWeek(
+  date: Date = new Date(),
+  timeZone: string = MARKET_BRIEF_TIMEZONE
+): MarketBriefDayOfWeek {
+  const safeTimeZone = resolveMarketBriefTimeZone(timeZone);
   const formatted = new Intl.DateTimeFormat('en-US', {
-    timeZone: MARKET_BRIEF_TIMEZONE,
+    timeZone: safeTimeZone,
     weekday: 'long',
   })
     .format(date)
@@ -125,9 +164,13 @@ export function getBrusselsDayOfWeek(date: Date = new Date()): MarketBriefDayOfW
   return 'saturday';
 }
 
-export function formatBrusselsDateLabel(date: Date = new Date()): string {
+export function formatMarketBriefDateLabel(
+  date: Date = new Date(),
+  timeZone: string = MARKET_BRIEF_TIMEZONE
+): string {
+  const safeTimeZone = resolveMarketBriefTimeZone(timeZone);
   return new Intl.DateTimeFormat('en-GB', {
-    timeZone: MARKET_BRIEF_TIMEZONE,
+    timeZone: safeTimeZone,
     weekday: 'short',
     day: '2-digit',
     month: 'short',
@@ -135,26 +178,47 @@ export function formatBrusselsDateLabel(date: Date = new Date()): string {
   }).format(date);
 }
 
+export function getBrusselsDayOfWeek(date: Date = new Date()): MarketBriefDayOfWeek {
+  return getMarketBriefDayOfWeek(date, MARKET_BRIEF_TIMEZONE);
+}
+
+export function formatBrusselsDateLabel(date: Date = new Date()): string {
+  return formatMarketBriefDateLabel(date, MARKET_BRIEF_TIMEZONE);
+}
+
 export function shouldRunMarketBrief(
   settings: MarketBriefSettings,
   options: { force?: boolean; now?: Date } = {}
-): { shouldRun: boolean; reason?: 'off' | 'not-scheduled-day'; brusselsDay: MarketBriefDayOfWeek } {
+): {
+  shouldRun: boolean;
+  reason?: 'off' | 'not-scheduled-day';
+  brusselsDay: MarketBriefDayOfWeek;
+  localDay: MarketBriefDayOfWeek;
+  timeZone: string;
+} {
   const now = options.now ?? new Date();
-  const brusselsDay = getBrusselsDayOfWeek(now);
+  const timeZone = resolveMarketBriefTimeZone(settings.timezone);
+  const localDay = getMarketBriefDayOfWeek(now, timeZone);
 
   if (options.force) {
-    return { shouldRun: true, brusselsDay };
+    return { shouldRun: true, brusselsDay: localDay, localDay, timeZone };
   }
 
   if (settings.cadence === 'off') {
-    return { shouldRun: false, reason: 'off', brusselsDay };
+    return { shouldRun: false, reason: 'off', brusselsDay: localDay, localDay, timeZone };
   }
 
-  if (settings.cadence === 'weekly' && settings.dayOfWeek !== brusselsDay) {
-    return { shouldRun: false, reason: 'not-scheduled-day', brusselsDay };
+  if (settings.cadence === 'weekly' && settings.dayOfWeek !== localDay) {
+    return {
+      shouldRun: false,
+      reason: 'not-scheduled-day',
+      brusselsDay: localDay,
+      localDay,
+      timeZone,
+    };
   }
 
-  return { shouldRun: true, brusselsDay };
+  return { shouldRun: true, brusselsDay: localDay, localDay, timeZone };
 }
 
 export interface BriefDailyBar {
@@ -552,6 +616,7 @@ export interface MarketBriefPayload {
   cadence: 'daily' | 'weekly';
   depth?: MarketBriefDepth;
   dateLabel: string;
+  timezone?: string;
   periodLabel: '24h' | '7d';
   portfolio?: BriefPortfolioSummary | null;
   watchlistMovers?: BriefWatchlistMovers | null;
@@ -591,6 +656,7 @@ export function buildAiMarketRecapPrompt(data: MarketBriefPayload): string {
     depth,
     period: data.periodLabel,
     dateBrussels: data.dateLabel,
+    timezone: resolveMarketBriefTimeZone(data.timezone),
     breadth: {
       trackedCount: quotes.length,
       advancers,
@@ -911,9 +977,10 @@ export function formatTelegramMarketBriefMessages(
   const depth: MarketBriefDepth = data.depth === 'detailed' ? 'detailed' : 'basic';
   const titleCadence = data.cadence === 'daily' ? 'Daily' : 'Weekly';
   const depthTag = depth === 'detailed' ? ' Detailed' : '';
+  const displayTimezone = resolveMarketBriefTimeZone(data.timezone);
   const headerBlock = [
     `📊 <b>VinnieView ${titleCadence}${depthTag} Market Brief</b>`,
-    `<i>${escapeTelegramHtml(data.dateLabel)} • Europe/Brussels</i>`,
+    `<i>${escapeTelegramHtml(data.dateLabel)} • ${escapeTelegramHtml(displayTimezone)}</i>`,
   ].join('\n');
 
   const sectionBlocks: string[] = [];

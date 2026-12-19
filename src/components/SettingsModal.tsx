@@ -26,8 +26,11 @@ import type {
   WorkspaceState,
 } from '../types/trading';
 import {
+  isValidIanaTimeZone,
+  MARKET_BRIEF_COMMON_TIMEZONES,
   MARKET_BRIEF_DAYS,
   MARKET_BRIEF_PROXIMITY_OPTIONS,
+  resolveMarketBriefTimeZone,
   sanitizeMarketBriefSettings,
 } from '../utils/marketBrief';
 import {
@@ -65,6 +68,22 @@ interface SettingsModalProps {
   onClose: () => void;
   demoMode?: boolean;
   demoBriefPreview?: DemoMarketBriefPreview | null;
+}
+
+function buildBriefTimezoneOptions(resolvedBriefTimezone: string): string[] {
+  const options: string[] = [...MARKET_BRIEF_COMMON_TIMEZONES];
+  try {
+    const detected = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (isValidIanaTimeZone(detected) && !options.includes(detected)) {
+      options.push(detected);
+    }
+  } catch {
+    // Ignore browser Intl timezone detection failures
+  }
+  if (!options.includes(resolvedBriefTimezone)) {
+    options.push(resolvedBriefTimezone);
+  }
+  return options;
 }
 
 export function SettingsModal({
@@ -169,6 +188,8 @@ export function SettingsModal({
   const isTypographyModified =
     tickerFontSize !== DEFAULT_TICKER_FONT_SIZE || rowDensity !== DEFAULT_ROW_DENSITY;
   const marketBrief = sanitizeMarketBriefSettings(workspace.marketBrief);
+  const resolvedBriefTimezone = resolveMarketBriefTimeZone(marketBrief.timezone);
+  const briefTimezoneOptions = buildBriefTimezoneOptions(resolvedBriefTimezone);
 
   const handleBriefFieldUpdate = (patch: Partial<MarketBriefSettings>) => {
     setBriefStatus(null);
@@ -399,6 +420,62 @@ export function SettingsModal({
                   />
                 </button>
               </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-[#868993]">Trade Execution Markers</span>
+                <button
+                  type="button"
+                  role="switch"
+                  data-testid="toggle-trade-markers"
+                  aria-label="Toggle Trade Execution Markers"
+                  aria-checked={workspace.display.showTradeMarkers !== false}
+                  onClick={() =>
+                    onUpdateDisplay({
+                      ...workspace.display,
+                      showTradeMarkers: workspace.display.showTradeMarkers === false,
+                    })
+                  }
+                  className={`h-5 w-9 rounded-full transition-colors ${
+                    workspace.display.showTradeMarkers !== false ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
+                  }`}
+                >
+                  <span
+                    className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                      workspace.display.showTradeMarkers !== false
+                        ? 'translate-x-4'
+                        : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-[#868993]">Average Entry Line</span>
+                <button
+                  type="button"
+                  role="switch"
+                  data-testid="toggle-avg-entry-line"
+                  aria-label="Toggle Average Entry Line"
+                  aria-checked={workspace.display.showAvgEntryLine !== false}
+                  onClick={() =>
+                    onUpdateDisplay({
+                      ...workspace.display,
+                      showAvgEntryLine: workspace.display.showAvgEntryLine === false,
+                    })
+                  }
+                  className={`h-5 w-9 rounded-full transition-colors ${
+                    workspace.display.showAvgEntryLine !== false ? 'bg-[#2962ff]' : 'bg-[#2a2e39]'
+                  }`}
+                >
+                  <span
+                    className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                      workspace.display.showAvgEntryLine !== false
+                        ? 'translate-x-4'
+                        : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
             </div>
           </section>
 
@@ -623,6 +700,30 @@ export function SettingsModal({
                 </div>
               </div>
 
+              {/* Timezone selector */}
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="market-brief-timezone" className="text-xs text-[#868993]">
+                  Timezone
+                </label>
+                <select
+                  id="market-brief-timezone"
+                  data-testid="brief-timezone-select"
+                  value={resolvedBriefTimezone}
+                  onChange={(e) =>
+                    handleBriefFieldUpdate({
+                      timezone: e.target.value,
+                    })
+                  }
+                  className="max-w-[180px] rounded border border-[#2a2e39] bg-[#131722] px-2 py-1 text-xs text-white focus:border-[#2962ff] focus:outline-none"
+                >
+                  {briefTimezoneOptions.map((tz) => (
+                    <option key={tz} value={tz}>
+                      {tz}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               {/* Day-of-Week selector when Weekly */}
               {marketBrief.cadence === 'weekly' && (
                 <div className="flex items-center justify-between gap-2">
@@ -630,7 +731,7 @@ export function SettingsModal({
                     <label htmlFor="market-brief-day" className="text-xs text-[#868993]">
                       Day of Week
                     </label>
-                    <div className="text-[10px] text-[#5d606b]">Europe/Brussels time</div>
+                    <div className="text-[10px] text-[#5d606b]">{resolvedBriefTimezone}</div>
                   </div>
                   <select
                     id="market-brief-day"

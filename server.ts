@@ -4,6 +4,9 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  ALERT_OUTLIER_DEVIATION_THRESHOLD,
+  ALERT_SPOT_REJECTION_COOLDOWN_MS,
+  computeRelativePriceDeviation,
   evaluateEmaAlertOnBars,
   evaluateServerAlertTrigger,
   formatTelegramAlertMessage,
@@ -13,7 +16,11 @@ import {
   isCronAlertTimeframe,
   isCronEmaCondition,
   isCronStaticCondition,
+  isLivePricePlausibleForBars,
+  needsFreshSpotConfirmation,
   resolveServerAlertSource,
+  validateConfirmedSpotTrigger,
+  verifyUpstreamSpotSymbolMatch,
   type CronAlertCondition,
   type CronAlertSource,
   type CronAlertTimeframe,
@@ -41,10 +48,11 @@ import {
   computeWatchlistMovers,
   DEFAULT_MARKET_BRIEF_SETTINGS,
   FALLBACK_BRIEF_GEMINI_MODEL,
-  formatBrusselsDateLabel,
+  formatMarketBriefDateLabel,
   formatTelegramMarketBriefMessages,
   generateGeminiMarketRecap,
   PRIMARY_BRIEF_GEMINI_MODEL,
+  resolveMarketBriefTimeZone,
   sanitizeMarketBriefSettings,
   shouldRunMarketBrief,
   type BriefAlertInput,
@@ -564,9 +572,20 @@ const klinesCache = new Map<
   }
 >();
 const dexSearchCache = new Map<string, { pairs: MarketPairRecord[]; cachedAt: number }>();
+const MAX_DEX_QUOTE_CACHE_ENTRIES = 500;
 const dexQuoteCache = new Map<string, { quote: DexQuoteRecord; cachedAt: number }>();
 const stockSearchCache = new Map<string, { results: StockSearchItem[]; cachedAt: number }>();
 const stockQuoteCache = new Map<string, { quote: StockQuoteRecord; cachedAt: number }>();
+
+function setDexQuoteCacheEntry(symbol: string, quote: DexQuoteRecord, cachedAt: number): void {
+  if (dexQuoteCache.has(symbol)) {
+    dexQuoteCache.delete(symbol);
+  } else if (dexQuoteCache.size >= MAX_DEX_QUOTE_CACHE_ENTRIES) {
+    const oldest = dexQuoteCache.keys().next().value;
+    if (oldest !== undefined) dexQuoteCache.delete(oldest);
+  }
+  dexQuoteCache.set(symbol, { quote, cachedAt });
+}
 
 function stepSizeToPrecision(stepSize: string | undefined, fallback: number): number {
   if (!stepSize) return fallback;
@@ -3230,7 +3249,31 @@ const serverTriggeredAlertsByUid = new Map<string, Map<string, ServerTriggeredRe
 const serverTriggeredMirrorById = new Map<string, ServerTriggeredRecord>();
 const serverLastObservedPriceBySymbol = new Map<string, number>();
 const recentTelegramDeliveries = new Map<string, number>();
+const MAX_SPOT_COOLDOWN_ENTRIES = 500;
+const serverAlertSpotRejectionCooldown = new Map<string, number>();
 let mirrorHydratedFromFirestore = false;
+
+function isAlertInSpotRejectionCooldown(alertId: string, nowMs = Date.now()): boolean {
+  const expiresAt = serverAlertSpotRejectionCooldown.get(alertId);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= nowMs) {
+    serverAlertSpotRejectionCooldown.delete(alertId);
+    return false;
+  }
+  return true;
+}
+
+function markAlertSpotRejectionCooldown(alertId: string, nowMs = Date.now()): void {
+  if (serverAlertSpotRejectionCooldown.size >= MAX_SPOT_COOLDOWN_ENTRIES) {
+    for (const [key, exp] of serverAlertSpotRejectionCooldown.entries()) {
+      if (exp <= nowMs || serverAlertSpotRejectionCooldown.size >= MAX_SPOT_COOLDOWN_ENTRIES) {
+        serverAlertSpotRejectionCooldown.delete(key);
+      }
+      if (serverAlertSpotRejectionCooldown.size < MAX_SPOT_COOLDOWN_ENTRIES) break;
+    }
+  }
+  serverAlertSpotRejectionCooldown.set(alertId, nowMs + ALERT_SPOT_REJECTION_COOLDOWN_MS);
+}
 
 function loadFirebaseAppletClientConfig(): FirebaseAppletClientConfig | null {
   try {
@@ -4641,8 +4684,17 @@ async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<stri
                 6000
               );
               if (status === 200 && data && typeof data === 'object') {
-                const p = Number((data as { price?: string }).price);
-                if (Number.isFinite(p) && p > 0) {
+                const rec = data as { symbol?: string; price?: string };
+                const p = Number(rec.price);
+                if (
+                  Number.isFinite(p) &&
+                  p > 0 &&
+                  verifyUpstreamSpotSymbolMatch({
+                    source: 'binance',
+                    requestedSymbol: original,
+                    upstreamSymbol: rec.symbol,
+                  })
+                ) {
                   prices.set(original, p);
                 }
               }
@@ -4830,6 +4882,440 @@ async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<stri
 
   await Promise.allSettled(tasks);
   return prices;
+}
+
+interface FreshSingleSymbolSpotResult {
+  price: number;
+  upstreamSymbol: string;
+  source: CronAlertSource;
+  venueFallback?: string;
+}
+
+const BINANCE_US_BASE_URL = 'https://api.binance.us/api/v3';
+
+function splitBinanceCompactPair(compact: string): { base: string; quote: string } | null {
+  for (const quote of ['USDT', 'USDC', 'FDUSD', 'BUSD', 'EUR', 'USD'] as const) {
+    if (compact.endsWith(quote) && compact.length > quote.length) {
+      return { base: compact.slice(0, -quote.length), quote };
+    }
+  }
+  return null;
+}
+
+/**
+ * Fetches an uncached, single-symbol live spot price directly from the alert's authoritative venue
+ * (bypassing bulk snapshot caches) and verifies the returned upstream ticker matches the requested symbol.
+ * Returns null on any network/upstream error or symbol mismatch so callers fail closed.
+ */
+async function fetchFreshSingleSymbolSpotPrice(
+  symbol: string,
+  depth = 0
+): Promise<FreshSingleSymbolSpotResult | null> {
+  if (!symbol || depth > 2) return null;
+  const source = resolveServerAlertSource(symbol);
+
+  try {
+    if (source === 'ratio') {
+      const parsed = parseRatioSymbol(symbol);
+      if (!parsed) return null;
+      const [numSpot, denSpot] = await Promise.all([
+        fetchFreshSingleSymbolSpotPrice(parsed.numerator, depth + 1),
+        fetchFreshSingleSymbolSpotPrice(parsed.denominator, depth + 1),
+      ]);
+      if (!numSpot || !denSpot || denSpot.price <= 0) return null;
+      const ratioPrice = numSpot.price / denSpot.price;
+      if (!Number.isFinite(ratioPrice) || ratioPrice <= 0) return null;
+      return {
+        price: ratioPrice,
+        upstreamSymbol: `${numSpot.upstreamSymbol}/${denSpot.upstreamSymbol}`,
+        source: 'ratio',
+      };
+    }
+
+    if (source === 'binance') {
+      const normalized = normalizeBinanceSymbolServer(symbol);
+      if (!normalized) return null;
+
+      let sawGeoBlock = false;
+
+      // 1. Primary Binance public market-data host (data-api.binance.vision)
+      try {
+        const { status, data } = await fetchJsonWithTimeout(
+          `${BINANCE_BASE_URL}/ticker/price?symbol=${encodeURIComponent(normalized)}`,
+          5000
+        );
+        if (status === 451 || status === 403) {
+          sawGeoBlock = true;
+        } else if (status === 200 && data && typeof data === 'object') {
+          const rec = data as { symbol?: string; price?: string };
+          const price = Number(rec.price);
+          if (
+            Number.isFinite(price) &&
+            price > 0 &&
+            verifyUpstreamSpotSymbolMatch({
+              source: 'binance',
+              requestedSymbol: symbol,
+              upstreamSymbol: rec.symbol,
+            })
+          ) {
+            return { price, upstreamSymbol: rec.symbol ?? normalized, source: 'binance' };
+          }
+        }
+      } catch {
+        // Fall through to secondary Binance spot check
+      }
+
+      // 2. Fallback: Binance 1m latest candle close on data-api.binance.vision
+      try {
+        const { status, data } = await fetchJsonWithTimeout(
+          `${BINANCE_BASE_URL}/klines?symbol=${encodeURIComponent(normalized)}&interval=1m&limit=1`,
+          5000
+        );
+        if (status === 451 || status === 403) {
+          sawGeoBlock = true;
+        } else if (status === 200 && Array.isArray(data) && Array.isArray(data[0])) {
+          const closePrice = Number((data[0] as unknown[])[4]);
+          if (Number.isFinite(closePrice) && closePrice > 0) {
+            return {
+              price: closePrice,
+              upstreamSymbol: normalized,
+              source: 'binance',
+              venueFallback: 'binance_klines_1m',
+            };
+          }
+        }
+      } catch {
+        // Fall through to Binance US / geo-block fallback
+      }
+
+      // 3. Fallback: Binance US ticker/price (helps when global Binance returns HTTP 451)
+      try {
+        const { status, data } = await fetchJsonWithTimeout(
+          `${BINANCE_US_BASE_URL}/ticker/price?symbol=${encodeURIComponent(normalized)}`,
+          5000
+        );
+        if (status === 451 || status === 403) {
+          sawGeoBlock = true;
+        } else if (status === 200 && data && typeof data === 'object') {
+          const rec = data as { symbol?: string; price?: string };
+          const price = Number(rec.price);
+          if (
+            Number.isFinite(price) &&
+            price > 0 &&
+            verifyUpstreamSpotSymbolMatch({
+              source: 'binance',
+              requestedSymbol: symbol,
+              upstreamSymbol: rec.symbol,
+            })
+          ) {
+            return {
+              price,
+              upstreamSymbol: rec.symbol ?? normalized,
+              source: 'binance',
+              venueFallback: 'binance_us',
+            };
+          }
+        }
+      } catch {
+        // Fall through to OKX cross-venue fallback if geo-blocked
+      }
+
+      // 4. Geo-block (HTTP 451/403) cross-venue fallback via OKX spot for the exact same BASE-QUOTE pair
+      if (sawGeoBlock) {
+        const split = splitBinanceCompactPair(normalized);
+        if (split && (split.quote === 'USDT' || split.quote === 'USDC' || split.quote === 'EUR')) {
+          const okxInstId = `${split.base}-${split.quote}`;
+          const { status, data } = await fetchJsonWithTimeout(
+            `${OKX_BASE_URL}/market/ticker?instId=${encodeURIComponent(okxInstId)}`,
+            5000
+          );
+          if (status === 200 && data && typeof data === 'object') {
+            const payload = data as {
+              code?: string;
+              data?: Array<{ instId?: string; last?: string }>;
+            };
+            const row = payload.code === '0' && Array.isArray(payload.data) ? payload.data[0] : null;
+            const price = row ? Number(row.last) : NaN;
+            if (
+              row &&
+              Number.isFinite(price) &&
+              price > 0 &&
+              verifyUpstreamSpotSymbolMatch({
+                source: 'okx',
+                requestedSymbol: `OKX:${okxInstId}`,
+                upstreamSymbol: row.instId,
+              })
+            ) {
+              return {
+                price,
+                upstreamSymbol: row.instId ?? okxInstId,
+                source: 'binance',
+                venueFallback: 'okx_451_fallback',
+              };
+            }
+          }
+        }
+      }
+
+      return null;
+    }
+
+    if (source === 'okx') {
+      const match = OKX_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+      if (!match) return null;
+      const instId = match[1];
+      const { status, data } = await fetchJsonWithTimeout(
+        `${OKX_BASE_URL}/market/ticker?instId=${encodeURIComponent(instId)}`,
+        5000
+      );
+      if (status !== 200 || !data || typeof data !== 'object') return null;
+      const payload = data as {
+        code?: string;
+        data?: Array<{ instId?: string; last?: string }>;
+      };
+      const row = payload.code === '0' && Array.isArray(payload.data) ? payload.data[0] : null;
+      const price = row ? Number(row.last) : NaN;
+      if (
+        !row ||
+        !Number.isFinite(price) ||
+        price <= 0 ||
+        !verifyUpstreamSpotSymbolMatch({
+          source: 'okx',
+          requestedSymbol: symbol,
+          upstreamSymbol: row.instId,
+        })
+      ) {
+        return null;
+      }
+      return { price, upstreamSymbol: row.instId ?? instId, source: 'okx' };
+    }
+
+    if (source === 'kraken') {
+      const match = KRAKEN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+      if (!match) return null;
+      const pairId = match[1];
+      let expectedUpstreamKeys: string[] | undefined;
+      let queryPair = pairId.replace('-', '');
+      try {
+        const krakenCatalog = await getKrakenPairs();
+        const meta = krakenCatalog.byPairId.get(pairId);
+        if (meta) {
+          queryPair = meta.upstreamKey;
+          expectedUpstreamKeys = [meta.upstreamKey, meta.pair.symbol];
+        }
+      } catch {
+        // Proceed with compact pairId query; verifyUpstreamSpotSymbolMatch handles legacy aliases
+      }
+      const { status, data } = await fetchJsonWithTimeout(
+        `${KRAKEN_BASE_URL}/Ticker?pair=${encodeURIComponent(queryPair)}`,
+        5000
+      );
+      if (status !== 200 || !data || typeof data !== 'object') return null;
+      const payload = data as {
+        error?: string[];
+        result?: Record<string, { c?: [string, string] }>;
+      };
+      if (Array.isArray(payload.error) && payload.error.length > 0) return null;
+      const entries = Object.entries(payload.result ?? {});
+      for (const [returnedKey, row] of entries) {
+        const price = Number(row?.c?.[0]);
+        if (
+          Number.isFinite(price) &&
+          price > 0 &&
+          verifyUpstreamSpotSymbolMatch({
+            source: 'kraken',
+            requestedSymbol: symbol,
+            upstreamSymbol: returnedKey,
+            expectedUpstreamKeys,
+          })
+        ) {
+          return { price, upstreamSymbol: returnedKey, source: 'kraken' };
+        }
+      }
+      return null;
+    }
+
+    if (source === 'kucoin') {
+      const match = KUCOIN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
+      if (!match) return null;
+      const instId = match[1];
+
+      // Prefer /market/stats because it echoes data.symbol in the response payload
+      try {
+        const { status, data } = await fetchJsonWithTimeout(
+          `${KUCOIN_BASE_URL}/market/stats?symbol=${encodeURIComponent(instId)}`,
+          5000
+        );
+        if (status === 200 && data && typeof data === 'object') {
+          const payload = data as {
+            code?: string;
+            data?: { symbol?: string; last?: string };
+          };
+          const price = payload.code === '200000' ? Number(payload.data?.last) : NaN;
+          if (
+            Number.isFinite(price) &&
+            price > 0 &&
+            verifyUpstreamSpotSymbolMatch({
+              source: 'kucoin',
+              requestedSymbol: symbol,
+              upstreamSymbol: payload.data?.symbol,
+            })
+          ) {
+            return {
+              price,
+              upstreamSymbol: payload.data?.symbol ?? instId,
+              source: 'kucoin',
+            };
+          }
+        }
+      } catch {
+        // Fall through to level1 endpoint
+      }
+
+      const { status, data } = await fetchJsonWithTimeout(
+        `${KUCOIN_BASE_URL}/market/orderbook/level1?symbol=${encodeURIComponent(instId)}`,
+        5000
+      );
+      if (status !== 200 || !data || typeof data !== 'object') return null;
+      const payload = data as { code?: string; data?: { price?: string } };
+      const price = payload.code === '200000' ? Number(payload.data?.price) : NaN;
+      if (!Number.isFinite(price) || price <= 0) return null;
+      return {
+        price,
+        upstreamSymbol: instId,
+        source: 'kucoin',
+        venueFallback: 'kucoin_level1',
+      };
+    }
+
+    if (source === 'dex') {
+      const match = DEX_SYMBOL_REGEX.exec(symbol.trim());
+      if (!match) return null;
+      const network = match[1] as DexNetwork;
+      const poolAddress = match[3];
+      const netCfg = DEX_NETWORK_CONFIG[network];
+      if (!netCfg) return null;
+
+      try {
+        const { status, data } = await fetchJsonWithTimeout(
+          `${DEXSCREENER_BASE_URL}/pairs/${netCfg.dsChain}/${encodeURIComponent(poolAddress)}`,
+          6000
+        );
+        if (status === 200 && data && typeof data === 'object') {
+          const payload = data as {
+            pair?: { pairAddress?: string; priceUsd?: string };
+            pairs?: Array<{ pairAddress?: string; priceUsd?: string }>;
+          };
+          const candidates = [
+            ...(payload.pair ? [payload.pair] : []),
+            ...(Array.isArray(payload.pairs) ? payload.pairs : []),
+          ];
+          for (const pair of candidates) {
+            const price = Number(pair.priceUsd);
+            if (
+              Number.isFinite(price) &&
+              price > 0 &&
+              verifyUpstreamSpotSymbolMatch({
+                source: 'dex',
+                requestedSymbol: symbol,
+                upstreamSymbol: pair.pairAddress,
+              })
+            ) {
+              return { price, upstreamSymbol: pair.pairAddress ?? poolAddress, source: 'dex' };
+            }
+          }
+        }
+      } catch {
+        // Fall through to GeckoTerminal pool check
+      }
+
+      const { status, data } = await fetchJsonWithTimeout(
+        `${GECKOTERMINAL_BASE_URL}/networks/${netCfg.gtSlug}/pools/${encodeURIComponent(poolAddress)}`,
+        6000,
+        'application/json;version=20230302'
+      );
+      if (status === 200 && data && typeof data === 'object') {
+        const attrs = (
+          data as {
+            data?: { attributes?: { address?: string; base_token_price_usd?: string } };
+          }
+        ).data?.attributes;
+        const price = Number(attrs?.base_token_price_usd);
+        if (
+          Number.isFinite(price) &&
+          price > 0 &&
+          verifyUpstreamSpotSymbolMatch({
+            source: 'dex',
+            requestedSymbol: symbol,
+            upstreamSymbol: attrs?.address,
+          })
+        ) {
+          return {
+            price,
+            upstreamSymbol: attrs?.address ?? poolAddress,
+            source: 'dex',
+            venueFallback: 'geckoterminal',
+          };
+        }
+      }
+      return null;
+    }
+
+    // Yahoo Finance (stocks, ETFs, continuous futures 1! -> =F)
+    const yahooSym = toYahooFinanceSymbol(symbol);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    try {
+      const response = await fetch(
+        `${YAHOO_CHART_BASE_URL}/${encodeURIComponent(yahooSym)}?interval=1m&range=1d`,
+        {
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': YAHOO_USER_AGENT,
+          },
+        }
+      );
+      if (!response.ok) return null;
+      const payload = (await response.json().catch(() => null)) as {
+        chart?: {
+          result?: Array<{
+            meta?: { symbol?: string; regularMarketPrice?: number };
+            indicators?: { quote?: Array<{ close?: Array<number | null> }> };
+          }>;
+        };
+      } | null;
+      const first = payload?.chart?.result?.[0];
+      if (!first) return null;
+      const returnedSymbol = first.meta?.symbol;
+      if (
+        !verifyUpstreamSpotSymbolMatch({
+          source: 'yahoo',
+          requestedSymbol: symbol,
+          upstreamSymbol: returnedSymbol,
+        })
+      ) {
+        return null;
+      }
+      let price = Number(first.meta?.regularMarketPrice);
+      if (!Number.isFinite(price) || price <= 0) {
+        const closes = first.indicators?.quote?.[0]?.close ?? [];
+        for (let i = closes.length - 1; i >= 0; i--) {
+          const c = closes[i];
+          if (typeof c === 'number' && Number.isFinite(c) && c > 0) {
+            price = c;
+            break;
+          }
+        }
+      }
+      if (!Number.isFinite(price) || price <= 0) return null;
+      return { price, upstreamSymbol: returnedSymbol ?? yahooSym, source: 'yahoo' };
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch {
+    return null;
+  }
 }
 
 const alertCandleCache = new Map<
@@ -6449,7 +6935,7 @@ async function startServer() {
                     updatedAt: now,
                   };
                   quotes[item.symbol] = record;
-                  dexQuoteCache.set(item.symbol, { quote: record, cachedAt: now });
+                  setDexQuoteCacheEntry(item.symbol, record, now);
                 } catch {
                   // Isolate individual DEX pool quote errors cleanly
                 }
@@ -6504,7 +6990,7 @@ async function startServer() {
                 updatedAt: now,
               };
               quotes[item.symbol] = record;
-              dexQuoteCache.set(item.symbol, { quote: record, cachedAt: now });
+              setDexQuoteCacheEntry(item.symbol, record, now);
             } catch {
               // Isolate individual GeckoTerminal pool errors cleanly
             }
@@ -7326,8 +7812,55 @@ async function startServer() {
       }
     > = {};
 
+    const emaSpotCheckMemo = new Map<string, FreshSingleSymbolSpotResult | null>();
+    const getMemoizedSpotPrice = async (
+      sym: string
+    ): Promise<FreshSingleSymbolSpotResult | null> => {
+      if (emaSpotCheckMemo.has(sym)) {
+        return emaSpotCheckMemo.get(sym) ?? null;
+      }
+      const spot = await fetchFreshSingleSymbolSpotPrice(sym);
+      emaSpotCheckMemo.set(sym, spot);
+      return spot;
+    };
+
     for (const item of parsedItems) {
       const bars = barsByPair.get(`${item.symbol}::${item.emaTimeframe}`) ?? [];
+      let effectiveLivePrice = item.livePrice;
+      let effectivePrevPrice = item.previousObservedPrice;
+
+      if (
+        effectiveLivePrice !== undefined &&
+        bars.length > 0 &&
+        !isLivePricePlausibleForBars(effectiveLivePrice, bars, ALERT_OUTLIER_DEVIATION_THRESHOLD)
+      ) {
+        const freshSpot = await getMemoizedSpotPrice(item.symbol);
+        const disagreement =
+          freshSpot && freshSpot.price > 0
+            ? computeRelativePriceDeviation(effectiveLivePrice, freshSpot.price)
+            : null;
+        if (freshSpot && freshSpot.price > 0 && disagreement !== null && disagreement <= 0.05) {
+          effectiveLivePrice = freshSpot.price;
+        } else {
+          console.warn('[alerts/ema-evaluate] Dropped implausible client livePrice:', {
+            symbol: item.symbol,
+            timeframe: item.emaTimeframe,
+            rawLivePrice: effectiveLivePrice,
+            lastBarClose: bars[bars.length - 1]?.close ?? null,
+            confirmedSpotPrice: freshSpot?.price ?? null,
+          });
+          effectiveLivePrice = freshSpot && freshSpot.price > 0 ? freshSpot.price : undefined;
+        }
+      }
+
+      if (
+        effectivePrevPrice !== undefined &&
+        bars.length > 0 &&
+        !isLivePricePlausibleForBars(effectivePrevPrice, bars, ALERT_OUTLIER_DEVIATION_THRESHOLD)
+      ) {
+        effectivePrevPrice = undefined;
+      }
+
       if (item.condition && isCronEmaCondition(item.condition)) {
         const evalRes = evaluateEmaAlertOnBars(
           {
@@ -7343,15 +7876,15 @@ async function startServer() {
           bars,
           {
             nowMs,
-            livePrice: item.livePrice,
-            previousObservedPrice: item.previousObservedPrice,
+            livePrice: effectiveLivePrice,
+            previousObservedPrice: effectivePrevPrice,
           }
         );
         snapshots[item.key] = evalRes;
       } else {
-        const emaVal = getLatestEmaValue(bars, item.emaPeriod, item.livePrice);
+        const emaVal = getLatestEmaValue(bars, item.emaPeriod, effectiveLivePrice);
         const latestPrice =
-          item.livePrice ?? (bars.length > 0 ? bars[bars.length - 1].close : null);
+          effectiveLivePrice ?? (bars.length > 0 ? bars[bars.length - 1].close : null);
         const distancePct =
           emaVal !== null && emaVal > 0 && latestPrice !== null
             ? ((latestPrice - emaVal) / emaVal) * 100
@@ -7436,7 +7969,107 @@ async function startServer() {
       return;
     }
 
-    // Mark inactive in server registry & Firestore mirror so cron never re-fires this alert
+    if (isAlertInSpotRejectionCooldown(alertId)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: false,
+        delivered: false,
+        rejected: true,
+        reason: 'spot_check_cooldown',
+        confirmedSpotPrice: null,
+        configured: true,
+      });
+      return;
+    }
+
+    // Basic condition sanity check for static price triggers
+    if (
+      alertType === 'price' &&
+      ((condition === 'above' && triggeredPrice < targetPrice) ||
+        (condition === 'below' && triggeredPrice > targetPrice))
+    ) {
+      markAlertSpotRejectionCooldown(alertId);
+      console.warn('[alerts/notify-telegram] Rejected trigger failing static condition:', {
+        alertId,
+        symbol,
+        condition,
+        rawPrice: triggeredPrice,
+        targetPrice,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: false,
+        delivered: false,
+        rejected: true,
+        reason: 'condition_not_met',
+        confirmedSpotPrice: null,
+        configured: true,
+      });
+      return;
+    }
+
+    const lastValidPrice = serverLastObservedPriceBySymbol.get(symbol) ?? null;
+    const spotDecision = needsFreshSpotConfirmation({
+      candidatePrice: triggeredPrice,
+      targetPrice,
+      lastValidPrice,
+      threshold: ALERT_OUTLIER_DEVIATION_THRESHOLD,
+      requireWhenHistoryMissing: true,
+    });
+
+    let effectiveTriggeredPrice = triggeredPrice;
+
+    if (spotDecision.required) {
+      const freshSpot = await fetchFreshSingleSymbolSpotPrice(symbol);
+      const validation = validateConfirmedSpotTrigger({
+        alertType,
+        condition,
+        targetPrice,
+        candidatePrice: triggeredPrice,
+        confirmedSpotPrice: freshSpot?.price ?? null,
+        previousPrice: lastValidPrice,
+        withinPct,
+        emaTriggerOn,
+      });
+
+      if (!validation.confirmed) {
+        markAlertSpotRejectionCooldown(alertId);
+        console.warn('[alerts/notify-telegram] Rejected anomalous trigger:', {
+          alertId,
+          symbol,
+          alertType,
+          condition,
+          rawPrice: triggeredPrice,
+          confirmedSpotPrice: freshSpot?.price ?? null,
+          confirmedUpstreamSymbol: freshSpot?.upstreamSymbol ?? null,
+          venueFallback: freshSpot?.venueFallback ?? null,
+          targetPrice,
+          lastValidPrice,
+          checkReason: spotDecision.reason,
+          rejectionReason: validation.reason,
+          disagreementPct: validation.disagreementPct,
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: false,
+          delivered: false,
+          rejected: true,
+          reason: validation.reason,
+          confirmedSpotPrice: freshSpot?.price ?? null,
+          configured: true,
+        });
+        return;
+      }
+
+      effectiveTriggeredPrice = validation.effectivePrice ?? triggeredPrice;
+      if (freshSpot && Number.isFinite(freshSpot.price) && freshSpot.price > 0) {
+        serverLastObservedPriceBySymbol.set(symbol, freshSpot.price);
+      }
+    } else {
+      serverLastObservedPriceBySymbol.set(symbol, triggeredPrice);
+    }
+
+    // Mark inactive in server registry & Firestore mirror only AFTER spot verification succeeds
     serverActiveAlertsByUid.get(authUser.uid)?.delete(alertId);
     serverActiveAlertsByUid.get(MIRROR_OWNER_BUCKET)?.delete(alertId);
     void patchAlertMirrorInFirestore(
@@ -7459,7 +8092,7 @@ async function startServer() {
       alertType,
       condition,
       targetPrice,
-      triggeredPrice,
+      triggeredPrice: effectiveTriggeredPrice,
       emaPeriod,
       emaTimeframe,
       emaTriggerOn,
@@ -7471,6 +8104,8 @@ async function startServer() {
     res.json({
       ok: result.ok || !result.configured,
       delivered: result.ok,
+      rejected: false,
+      effectivePrice: effectiveTriggeredPrice,
       configured: result.configured,
     });
   });
@@ -7635,18 +8270,42 @@ async function startServer() {
     }
 
     let triggeredCount = 0;
+    const cronSpotMemo = new Map<string, FreshSingleSymbolSpotResult | null>();
+    const rejectedSymbols = new Set<string>();
+    const confirmedSpotSymbols = new Set<string>();
+
+    const getCronSpotPrice = async (
+      sym: string
+    ): Promise<FreshSingleSymbolSpotResult | null> => {
+      if (cronSpotMemo.has(sym)) {
+        return cronSpotMemo.get(sym) ?? null;
+      }
+      const spot = await fetchFreshSingleSymbolSpotPrice(sym);
+      cronSpotMemo.set(sym, spot);
+      return spot;
+    };
 
     for (const alert of activeAlertsToCheck) {
+      if (isAlertInSpotRejectionCooldown(alert.id, timestamp)) {
+        continue;
+      }
+
       let triggered = false;
       let triggeredPrice: number | null = null;
       let resolvedTargetPrice = alert.targetPrice;
+      const prevPrice = serverLastObservedPriceBySymbol.get(alert.symbol) ?? null;
 
       if (alert.alertType === 'ema') {
         if (!isCronEmaCondition(alert.condition) || !alert.emaPeriod) continue;
         const tf = alert.emaTimeframe ?? '1d';
         const bars = barsByPair.get(`${alert.symbol}::${tf}`) ?? [];
-        const livePrice = latestPrices.get(alert.symbol) ?? null;
-        const prevPrice = serverLastObservedPriceBySymbol.get(alert.symbol) ?? null;
+        const rawLivePrice = latestPrices.get(alert.symbol) ?? null;
+        const livePrice =
+          rawLivePrice !== null &&
+          (bars.length === 0 ||
+            isLivePricePlausibleForBars(rawLivePrice, bars, ALERT_OUTLIER_DEVIATION_THRESHOLD))
+            ? rawLivePrice
+            : null;
 
         const evalRes = evaluateEmaAlertOnBars(
           {
@@ -7677,7 +8336,6 @@ async function startServer() {
         if (currentPrice === undefined || !Number.isFinite(currentPrice) || currentPrice <= 0) {
           continue;
         }
-        const prevPrice = serverLastObservedPriceBySymbol.get(alert.symbol) ?? null;
         if (evaluateServerAlertTrigger(alert, prevPrice, currentPrice)) {
           triggered = true;
           triggeredPrice = currentPrice;
@@ -7685,6 +8343,55 @@ async function startServer() {
       }
 
       if (!triggered || triggeredPrice === null) continue;
+
+      const spotDecision = needsFreshSpotConfirmation({
+        candidatePrice: triggeredPrice,
+        targetPrice: resolvedTargetPrice,
+        lastValidPrice: prevPrice,
+        threshold: ALERT_OUTLIER_DEVIATION_THRESHOLD,
+        requireWhenHistoryMissing: false,
+      });
+
+      if (spotDecision.required) {
+        const freshSpot = await getCronSpotPrice(alert.symbol);
+        const validation = validateConfirmedSpotTrigger({
+          alertType: alert.alertType,
+          condition: alert.condition,
+          targetPrice: resolvedTargetPrice,
+          candidatePrice: triggeredPrice,
+          confirmedSpotPrice: freshSpot?.price ?? null,
+          previousPrice: prevPrice,
+          withinPct: alert.withinPct,
+          emaTriggerOn: alert.emaTriggerOn,
+        });
+
+        if (!validation.confirmed) {
+          markAlertSpotRejectionCooldown(alert.id, timestamp);
+          rejectedSymbols.add(alert.symbol);
+          console.warn('[cron/check-alerts] Rejected anomalous trigger:', {
+            alertId: alert.id,
+            symbol: alert.symbol,
+            alertType: alert.alertType,
+            condition: alert.condition,
+            rawPrice: triggeredPrice,
+            confirmedSpotPrice: freshSpot?.price ?? null,
+            confirmedUpstreamSymbol: freshSpot?.upstreamSymbol ?? null,
+            venueFallback: freshSpot?.venueFallback ?? null,
+            targetPrice: resolvedTargetPrice,
+            lastValidPrice: prevPrice,
+            checkReason: spotDecision.reason,
+            rejectionReason: validation.reason,
+            disagreementPct: validation.disagreementPct,
+          });
+          continue;
+        }
+
+        triggeredPrice = validation.effectivePrice ?? triggeredPrice;
+        if (freshSpot && Number.isFinite(freshSpot.price) && freshSpot.price > 0) {
+          latestPrices.set(alert.symbol, freshSpot.price);
+          confirmedSpotSymbols.add(alert.symbol);
+        }
+      }
 
       triggeredCount += 1;
 
@@ -7750,9 +8457,17 @@ async function startServer() {
     }
 
     for (const [sym, price] of latestPrices.entries()) {
-      if (Number.isFinite(price) && price > 0) {
-        serverLastObservedPriceBySymbol.set(sym, price);
+      if (!Number.isFinite(price) || price <= 0) continue;
+      if (rejectedSymbols.has(sym)) continue;
+      const existingLast = serverLastObservedPriceBySymbol.get(sym);
+      if (
+        existingLast !== undefined &&
+        !confirmedSpotSymbols.has(sym) &&
+        (computeRelativePriceDeviation(price, existingLast) ?? 0) > ALERT_OUTLIER_DEVIATION_THRESHOLD
+      ) {
+        continue;
       }
+      serverLastObservedPriceBySymbol.set(sym, price);
     }
 
     res.json({
@@ -8169,10 +8884,12 @@ async function startServer() {
       );
     }
 
+    const briefTimeZone = resolveMarketBriefTimeZone(settings.timezone);
     const briefPayload: MarketBriefPayload = {
       cadence: effectiveCadence,
       depth,
-      dateLabel: formatBrusselsDateLabel(nowDate),
+      dateLabel: formatMarketBriefDateLabel(nowDate, briefTimeZone),
+      timezone: briefTimeZone,
       periodLabel,
       portfolio: portfolioSummary,
       watchlistMovers,

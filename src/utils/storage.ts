@@ -643,6 +643,8 @@ export function createDefaultDisplay(): ChartDisplaySettings {
     showWatermark: true,
     tickerFontSize: DEFAULT_TICKER_FONT_SIZE,
     rowDensity: DEFAULT_ROW_DENSITY,
+    showTradeMarkers: true,
+    showAvgEntryLine: true,
   };
 }
 
@@ -1332,6 +1334,14 @@ export function sanitizeDisplay(raw: unknown): ChartDisplaySettings {
       typeof obj.showWatermark === 'boolean' ? obj.showWatermark : defaults.showWatermark,
     tickerFontSize,
     rowDensity,
+    showTradeMarkers:
+      typeof obj.showTradeMarkers === 'boolean'
+        ? obj.showTradeMarkers
+        : defaults.showTradeMarkers,
+    showAvgEntryLine:
+      typeof obj.showAvgEntryLine === 'boolean'
+        ? obj.showAvgEntryLine
+        : defaults.showAvgEntryLine,
   };
 }
 

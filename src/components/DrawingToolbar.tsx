@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpDown,
   ArrowUpRight,
@@ -29,7 +29,10 @@ import type { DrawingToolId, GiphySearchItem, MagnetMode } from '../types/tradin
 import { loadRecentEmojis, saveRecentEmoji } from '../utils/customOverlays';
 import { isDemoMode } from '../utils/demoMode';
 import { formatSymbolDisplay } from '../utils/market';
-import { EmojiPickerPopover } from './EmojiPickerPopover';
+
+const EmojiPickerPopover = React.lazy(() =>
+  import('./EmojiPickerPopover').then((m) => ({ default: m.EmojiPickerPopover }))
+);
 
 interface DrawingToolbarProps {
   activeTool: DrawingToolId;
@@ -502,15 +505,19 @@ export function DrawingToolbar({
             <Smile className="h-4 w-4" />
           </button>
 
-          <EmojiPickerPopover
-            isOpen={emojiPickerOpen}
-            recentEmojis={recentEmojis}
-            selectedEmoji={selectedEmoji}
-            selectedGif={selectedGif}
-            onSelectEmoji={handlePickEmoji}
-            onSelectGif={handlePickGif}
-            onClose={() => setEmojiPickerOpen(false)}
-          />
+          {emojiPickerOpen && (
+            <Suspense fallback={null}>
+              <EmojiPickerPopover
+                isOpen={emojiPickerOpen}
+                recentEmojis={recentEmojis}
+                selectedEmoji={selectedEmoji}
+                selectedGif={selectedGif}
+                onSelectEmoji={handlePickEmoji}
+                onSelectGif={handlePickGif}
+                onClose={() => setEmojiPickerOpen(false)}
+              />
+            </Suspense>
+          )}
         </div>
 
         {/* Divider: Annotations → Action & Cleanup Controls */}

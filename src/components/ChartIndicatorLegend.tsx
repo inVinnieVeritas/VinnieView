@@ -2,6 +2,8 @@ import React from 'react';
 import { BellPlus, Eye, EyeOff, Settings, X } from 'lucide-react';
 import type { IndicatorKey, IndicatorSettings, TimeframeInterval } from '../types/trading';
 import { formatTimeframeBadge } from '../utils/cronAlerts';
+import { formatPrice, getCurrencySymbol } from '../utils/market';
+import type { ChartPositionMatch } from '../utils/portfolio';
 import {
   DEFAULT_EMA_COLORS,
   DEFAULT_SMA_COLORS,
@@ -23,6 +25,13 @@ interface ChartIndicatorLegendProps {
   onRemove: (key: IndicatorKey) => void;
   onOpenSettings?: (key: IndicatorKey) => void;
   onCreateEmaAlert?: (period: number) => void;
+  chartPosition?: ChartPositionMatch | null;
+  showAvgEntryLine?: boolean;
+  showTradeMarkers?: boolean;
+  pricePrecision?: number;
+  hiddenForCompareMode?: boolean;
+  onToggleAvgEntryLine?: () => void;
+  onToggleTradeMarkers?: () => void;
 }
 
 interface LegendRow {
@@ -41,6 +50,13 @@ export function ChartIndicatorLegend({
   onRemove,
   onOpenSettings,
   onCreateEmaAlert,
+  chartPosition = null,
+  showAvgEntryLine = true,
+  showTradeMarkers = true,
+  pricePrecision = 2,
+  hiddenForCompareMode = false,
+  onToggleAvgEntryLine,
+  onToggleTradeMarkers,
 }: ChartIndicatorLegendProps) {
   const rows: LegendRow[] = [];
 
@@ -118,7 +134,18 @@ export function ChartIndicatorLegend({
     });
   }
 
-  if (rows.length === 0) return null;
+  const hasAvgEntry =
+    chartPosition?.avgBuyPrice !== null &&
+    chartPosition?.avgBuyPrice !== undefined &&
+    chartPosition.avgBuyPrice > 0;
+  const executionCount = chartPosition?.executions.length ?? 0;
+  const showPositionRow = Boolean(
+    chartPosition?.hasMatchedHolding &&
+      !hiddenForCompareMode &&
+      (hasAvgEntry || executionCount > 0)
+  );
+
+  if (rows.length === 0 && !showPositionRow) return null;
 
   const typography = resolveIndicatorLegendTypography(indicators.legendTypography);
   const fontFamilyCss = getIndicatorFontFamilyCss(typography.fontFamily);
@@ -293,6 +320,85 @@ export function ChartIndicatorLegend({
           </div>
         );
       })}
+
+      {showPositionRow && chartPosition && (
+        <div
+          data-testid="indicator-legend-position"
+          className="pointer-events-auto flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded bg-[#131722]/75 px-1.5 py-0.5 leading-normal text-[#d1d4dc] transition-colors hover:bg-[#1e222d]/95"
+        >
+          {hasAvgEntry && chartPosition.avgBuyPrice !== null && (
+            <button
+              type="button"
+              data-testid="legend-toggle-avg-entry"
+              aria-pressed={showAvgEntryLine}
+              title={
+                showAvgEntryLine
+                  ? 'Hide Average Entry price line'
+                  : 'Show Average Entry price line'
+              }
+              onClick={onToggleAvgEntryLine}
+              className={`inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[#2a2e39]/80 ${
+                showAvgEntryLine ? 'text-[#bae6fd]' : 'text-[#5d606b]'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  showAvgEntryLine ? 'bg-[#38bdf8]' : 'bg-[#5d606b]'
+                }`}
+              />
+              <span
+                style={{ fontSize: `${badgeFontSize}px` }}
+                className={`tabular-nums ${showAvgEntryLine ? '' : 'line-through opacity-75'}`}
+              >
+                Avg {getCurrencySymbol(chartPosition.currency)}
+                {formatPrice(chartPosition.avgBuyPrice, pricePrecision)}
+              </span>
+              {showAvgEntryLine ? (
+                <Eye className="h-3 w-3 shrink-0 text-[#7dd3fc]" />
+              ) : (
+                <EyeOff className="h-3 w-3 shrink-0 text-[#f59e0b]" />
+              )}
+            </button>
+          )}
+
+          {executionCount > 0 && (
+            <button
+              type="button"
+              data-testid="legend-toggle-trade-markers"
+              aria-pressed={showTradeMarkers}
+              title={
+                showTradeMarkers
+                  ? 'Hide Buy/Sell trade execution markers'
+                  : 'Show Buy/Sell trade execution markers'
+              }
+              onClick={onToggleTradeMarkers}
+              className={`inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[#2a2e39]/80 ${
+                showTradeMarkers ? 'text-[#d1d4dc]' : 'text-[#5d606b]'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className="inline-flex items-center gap-0.5 font-mono text-[8px] font-bold"
+              >
+                <span className={showTradeMarkers ? 'text-[#089981]' : 'text-[#5d606b]'}>▲</span>
+                <span className={showTradeMarkers ? 'text-[#f23645]' : 'text-[#5d606b]'}>▼</span>
+              </span>
+              <span
+                style={{ fontSize: `${badgeFontSize}px` }}
+                className={`tabular-nums ${showTradeMarkers ? '' : 'line-through opacity-75'}`}
+              >
+                Trades ({executionCount})
+              </span>
+              {showTradeMarkers ? (
+                <Eye className="h-3 w-3 shrink-0 text-[#868993]" />
+              ) : (
+                <EyeOff className="h-3 w-3 shrink-0 text-[#f59e0b]" />
+              )}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

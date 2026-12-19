@@ -16,12 +16,12 @@ import type {
   MarketPair,
   PortfolioHolding,
   StockSearchResult,
-  TickerQuote,
   WatchlistCollapsedSections,
   WatchlistFlagColor,
   WatchlistFlagValue,
   WatchlistSectionKey,
 } from '../types/trading';
+import { useQuotesSnapshot, useSymbolQuote } from '../services/quoteStore';
 import { isDemoMode } from '../utils/demoMode';
 import {
   formatCurrencyAmount,
@@ -45,6 +45,7 @@ import {
   computePortfolioSummary,
   formatQuantity,
   resolveWatchlistHoldingBadge,
+  type WatchlistHoldingsLookup,
 } from '../utils/portfolio';
 import {
   getWatchlistSectionKey,
@@ -164,6 +165,415 @@ class WatchlistRowErrorBoundary extends React.Component<
   }
 }
 
+interface WatchlistRowProps {
+  symbol: string;
+  index: number;
+  prevInSection: number | null;
+  nextInSection: number | null;
+  isSelected: boolean;
+  pair?: MarketPair;
+  stockInfo?: StockSearchResult;
+  rawFlag?: WatchlistFlagValue;
+  holdingsLookup: WatchlistHoldingsLookup;
+  onDragStartIndex: (index: number) => void;
+  onDropAtIndex: (index: number) => void;
+  onDragEnd: () => void;
+  onOpenFlagPopover: (symbol: string, x: number, y: number) => void;
+  onClearFlagPopover: () => void;
+  onSetSymbolFlag: (symbol: string, color: WatchlistFlagValue) => void;
+  onSelectSymbol: (symbol: string) => void;
+  onReorderSymbols: (fromIndex: number, toIndex: number) => void;
+  onRemoveSymbol: (symbol: string) => void;
+  onCloseMobile: () => void;
+}
+
+const WatchlistRow = React.memo(function WatchlistRow({
+  symbol,
+  index,
+  prevInSection,
+  nextInSection,
+  isSelected,
+  pair,
+  stockInfo,
+  rawFlag,
+  holdingsLookup,
+  onDragStartIndex,
+  onDropAtIndex,
+  onDragEnd,
+  onOpenFlagPopover,
+  onClearFlagPopover,
+  onSetSymbolFlag,
+  onSelectSymbol,
+  onReorderSymbols,
+  onRemoveSymbol,
+  onCloseMobile,
+}: WatchlistRowProps) {
+  const quote = useSymbolQuote(symbol);
+  const rawPrice = quote?.price ?? pair?.priceUsd;
+  const price =
+    typeof rawPrice === 'number' && Number.isFinite(rawPrice) ? rawPrice : undefined;
+  const rawChangePct = quote?.changePct ?? pair?.change24h;
+  const changePct =
+    typeof rawChangePct === 'number' && Number.isFinite(rawChangePct)
+      ? rawChangePct
+      : undefined;
+  const isUp = (changePct ?? 0) >= 0;
+
+  let displayLabel = symbol;
+  let chainBadge: string | null = null;
+  let isOkx = false;
+  let isStock = false;
+  let isRatio = false;
+  let holdingBadge: ReturnType<typeof resolveWatchlistHoldingBadge> = null;
+  try {
+    displayLabel = formatSymbolDisplay(symbol) || symbol;
+    chainBadge = getSymbolChainBadge(symbol);
+    isOkx = isOkxSymbol(symbol);
+    isRatio = isRatioSymbol(symbol);
+    isStock = isStockSymbol(symbol);
+    holdingBadge = isRatio ? null : resolveWatchlistHoldingBadge(symbol, holdingsLookup, price);
+    if (
+      holdingBadge &&
+      price !== undefined &&
+      Number.isFinite(price) &&
+      price > 0 &&
+      (!isStock || !quote?.currency || quote.currency === 'USD')
+    ) {
+      const liveUsdValue = holdingBadge.quantity * price;
+      holdingBadge = {
+        ...holdingBadge,
+        usdValue: liveUsdValue,
+        tooltip: `In Portfolio: ${formatQuantity(holdingBadge.quantity)} ${holdingBadge.baseTicker} (${formatCurrencyAmount(liveUsdValue, 'USD', 2)})`,
+      };
+    }
+  } catch {
+    displayLabel = symbol;
+  }
+
+  const prefix = !isRatio && isStock && quote ? getCurrencySymbol(quote.currency) : '';
+  const flagMeta =
+    rawFlag !== undefined && rawFlag !== null ? FLAG_COLOR_META[rawFlag] : undefined;
+  const flagColor: WatchlistFlagValue = flagMeta && rawFlag !== undefined ? rawFlag : null;
+  const flagHex = flagMeta ? flagMeta.hex : null;
+
+  return (
+    <li
+      draggable
+      onDragStart={() => onDragStartIndex(index)}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={() => onDropAtIndex(index)}
+      onDragEnd={onDragEnd}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onOpenFlagPopover(symbol, e.clientX, e.clientY);
+      }}
+      className={`group relative flex items-center justify-between px-2 py-[var(--vv-watchlist-row-py)] transition-colors ${
+        isSelected ? 'bg-[#2962ff]/15' : 'hover:bg-[#1e222d]'
+      }`}
+    >
+      {/* Left-Side Clickable Bookmark Flag (Click cycles color; Right-click opens picker) */}
+      <button
+        type="button"
+        data-testid={`watchlist-flag-${symbol}`}
+        data-flag-value={flagColor !== null ? flagColor : 'none'}
+        aria-label={
+          flagMeta
+            ? `${displayLabel} flag: ${flagMeta.label}. Click to cycle or right-click to choose`
+            : `Flag ${displayLabel}. Click to cycle or right-click to choose`
+        }
+        title={
+          flagMeta
+            ? `Flag: ${flagMeta.label} (Click to cycle · Right-click for menu)`
+            : 'Flag symbol (Click to cycle · Right-click for menu)'
+        }
+        onClick={(e) => {
+          e.stopPropagation();
+          onClearFlagPopover();
+          onSetSymbolFlag(symbol, nextWatchlistFlagColor(flagColor));
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenFlagPopover(symbol, e.clientX, e.clientY);
+        }}
+        className={`mr-1 flex h-5 w-4 shrink-0 items-center justify-center rounded transition-opacity ${
+          flagHex !== null
+            ? 'opacity-100'
+            : 'text-[#5d606b] opacity-40 hover:opacity-100 group-hover:opacity-80'
+        }`}
+      >
+        <Bookmark
+          className="h-3 w-3"
+          style={flagHex !== null ? { color: flagHex, fill: flagHex } : undefined}
+        />
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          onSelectSymbol(symbol);
+          if (window.innerWidth < 1024) onCloseMobile();
+        }}
+        className="flex min-w-0 flex-1 items-center justify-between gap-1 text-left"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 pr-0.5">
+          <AssetIcon
+            symbol={symbol}
+            assetType={isStock ? 'stock' : 'crypto'}
+            logoUrl={pair?.logoUrl}
+            size={18}
+          />
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center gap-1">
+              <span
+                title={displayLabel}
+                className={`shrink-0 max-w-full truncate font-mono font-semibold leading-tight text-[length:var(--vv-ticker-size)] ${
+                  isSelected ? 'text-white' : 'text-[#d1d4dc]'
+                }`}
+              >
+                {displayLabel}
+              </span>
+              {holdingBadge && (
+                <span
+                  data-testid={`watchlist-holding-badge-${symbol}`}
+                  title={holdingBadge.tooltip}
+                  className="min-w-0 shrink truncate rounded border border-[#2962ff]/30 bg-[#2962ff]/15 px-1 py-[1px] font-mono text-[8.5px] font-medium leading-none text-[#7ba4ff] tabular-nums"
+                >
+                  {holdingBadge.formattedQty}
+                </span>
+              )}
+            </div>
+            <div className="truncate font-mono text-[9px] text-[#787b86]">
+              {isRatio
+                ? 'Cross-Asset Ratio'
+                : chainBadge
+                  ? `${chainBadge} DEX`
+                  : isKrakenSymbol(symbol)
+                    ? 'Kraken Spot'
+                    : isKucoinSymbol(symbol)
+                      ? 'KuCoin Spot'
+                      : isOkx
+                        ? 'OKX Spot'
+                        : isFuturesSymbol(symbol) || stockInfo?.quoteType === 'FUTURE'
+                          ? `Futures · ${quote?.currency || 'USD'}`
+                          : isStock
+                            ? `${stockInfo?.quoteType === 'ETF' ? 'ETF' : 'Stock'} · ${quote?.currency || 'USD'}`
+                            : 'Binance Spot'}
+            </div>
+          </div>
+        </div>
+
+        <div className="shrink-0 pl-1 text-right font-mono tabular-nums">
+          <div className="font-medium leading-tight text-white text-[length:var(--vv-price-size)]">
+            {price !== undefined
+              ? `${prefix}${formatPrice(
+                  price,
+                  isRatio
+                    ? inferRatioPricePrecision(price)
+                    : isStock
+                      ? 2
+                      : pair?.pricePrecision
+                )}`
+              : '—'}
+          </div>
+          <div
+            className={`leading-tight text-[length:var(--vv-pct-size)] ${
+              changePct !== undefined
+                ? isUp
+                  ? 'text-[#089981]'
+                  : 'text-[#f23645]'
+                : 'text-[#5d606b]'
+            }`}
+          >
+            {formatPercent(changePct)}
+          </div>
+        </div>
+      </button>
+
+      {/* Hover / Focus Reorder + Remove Controls (Desktop only) */}
+      <div className="absolute right-1.5 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded border border-[#2a2e39] bg-[#131722]/95 px-1 py-0.5 opacity-0 shadow-md transition-opacity group-hover:opacity-100 focus-within:opacity-100 md:flex">
+        <button
+          type="button"
+          disabled={prevInSection === null}
+          aria-label={`Move ${displayLabel} up`}
+          title="Move up"
+          onClick={() => {
+            if (prevInSection !== null) {
+              onReorderSymbols(index, prevInSection);
+            }
+          }}
+          className="rounded p-0.5 text-[#787b86] hover:bg-[#2a2e39] hover:text-white disabled:opacity-30"
+        >
+          <ArrowUp className="h-3 w-3" />
+        </button>
+        <button
+          type="button"
+          disabled={nextInSection === null}
+          aria-label={`Move ${displayLabel} down`}
+          title="Move down"
+          onClick={() => {
+            if (nextInSection !== null) {
+              onReorderSymbols(index, nextInSection);
+            }
+          }}
+          className="rounded p-0.5 text-[#787b86] hover:bg-[#2a2e39] hover:text-white disabled:opacity-30"
+        >
+          <ArrowDown className="h-3 w-3" />
+        </button>
+        <button
+          type="button"
+          aria-label={`Remove ${displayLabel} from watchlist`}
+          title="Remove"
+          onClick={() => onRemoveSymbol(symbol)}
+          className="rounded p-0.5 text-[#787b86] hover:bg-[#f23645]/15 hover:text-[#f23645]"
+        >
+          <Trash2 className="h-3 w-3" />
+        </button>
+      </div>
+    </li>
+  );
+});
+
+interface SidebarPortfolioTabProps {
+  holdings: PortfolioHolding[];
+  activeSymbol: string;
+  pairMap: Map<string, MarketPair>;
+  mobileFullScreen: boolean;
+  detailsExpanded: boolean;
+  onSelectSymbol: (symbol: string) => void;
+  onOpenFullPortfolio: () => void;
+  onClose: () => void;
+}
+
+const SidebarPortfolioTab = React.memo(function SidebarPortfolioTab({
+  holdings,
+  activeSymbol,
+  pairMap,
+  mobileFullScreen,
+  detailsExpanded,
+  onSelectSymbol,
+  onOpenFullPortfolio,
+  onClose,
+}: SidebarPortfolioTabProps) {
+  const quotes = useQuotesSnapshot();
+  const portfolioSummary = useMemo(
+    () => computePortfolioSummary(holdings, quotes),
+    [holdings, quotes]
+  );
+
+  return (
+    <div
+      className={
+        mobileFullScreen
+          ? detailsExpanded
+            ? 'flex max-h-[42vh] shrink-0 flex-col overflow-hidden'
+            : 'flex min-h-0 flex-1 flex-col overflow-hidden'
+          : detailsExpanded
+            ? 'flex min-h-[150px] flex-[1_1_42%] flex-col overflow-hidden'
+            : 'flex min-h-0 flex-1 flex-col overflow-hidden'
+      }
+    >
+      <div className="border-b border-[#2a2e39] bg-[#0b0e11]/70 px-3 py-2.5">
+        <div className="text-[11px] text-[#787b86]">Total Value</div>
+        <div className="mt-0.5 font-mono text-sm font-semibold text-white tabular-nums">
+          {formatCurrencyAmount(portfolioSummary.totalValue, portfolioSummary.primaryCurrency)}
+        </div>
+        <div
+          className={`mt-0.5 font-mono text-[11px] tabular-nums ${
+            holdings.length === 0
+              ? 'text-[#787b86]'
+              : portfolioSummary.totalPnl >= 0
+                ? 'text-[#089981]'
+                : 'text-[#f23645]'
+          }`}
+        >
+          {formatCurrencyAmount(
+            portfolioSummary.totalPnl,
+            portfolioSummary.primaryCurrency,
+            2,
+            true
+          )}{' '}
+          ({formatPercent(portfolioSummary.totalPnlPct)})
+        </div>
+
+        <button
+          type="button"
+          onClick={onOpenFullPortfolio}
+          className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded bg-[#2962ff] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1e53e5] transition-colors"
+        >
+          <ExternalLink className="h-3 w-3" />
+          <span>Manage Portfolio</span>
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto">
+        {holdings.length === 0 ? (
+          <div className="p-4 text-center text-xs text-[#787b86]">
+            No holdings yet. Open Manage Portfolio to track crypto &amp; stock positions.
+          </div>
+        ) : (
+          <ul className="divide-y divide-[#1e222d]">
+            {holdings.map((h) => {
+              const val = computeHoldingValuation(h, quotes[h.symbol]);
+              const displayLabel = formatSymbolDisplay(h.symbol);
+              const isSelected = h.symbol === activeSymbol;
+              const pnlUp = (val.unrealizedPnl ?? 0) >= 0;
+
+              return (
+                <li key={h.id}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectSymbol(h.symbol);
+                      if (window.innerWidth < 1024) onClose();
+                    }}
+                    className={`flex w-full items-center justify-between gap-1.5 px-3 py-[var(--vv-portfolio-sidebar-py)] text-left transition-colors ${
+                      isSelected ? 'bg-[#2962ff]/15' : 'hover:bg-[#1e222d]'
+                    }`}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2 pr-1.5">
+                      <AssetIcon
+                        symbol={h.symbol}
+                        assetType={h.assetType}
+                        logoUrl={pairMap.get(h.symbol)?.logoUrl}
+                        size={20}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-mono font-semibold leading-tight text-white text-[length:var(--vv-ticker-size)]">
+                          {displayLabel}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-[#787b86] tabular-nums">
+                          {formatQuantity(h.quantity)} · {getSymbolSourceLabel(h.symbol)}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="shrink-0 text-right font-mono tabular-nums">
+                      <div className="font-medium leading-tight text-white text-[length:var(--vv-price-size)]">
+                        {formatCurrencyAmount(val.marketValue ?? val.costBasis, h.currency, 2)}
+                      </div>
+                      <div
+                        className={`leading-tight text-[length:var(--vv-pct-size)] ${
+                          val.unrealizedPnl !== null
+                            ? pnlUp
+                              ? 'text-[#089981]'
+                              : 'text-[#f23645]'
+                            : 'text-[#5d606b]'
+                        }`}
+                      >
+                        {val.unrealizedPnlPct !== null ? formatPercent(val.unrealizedPnlPct) : '—'}
+                      </div>
+                    </div>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+});
+
 interface WatchlistSidebarProps {
   isOpen: boolean;
   watchlist: string[];
@@ -179,7 +589,6 @@ interface WatchlistSidebarProps {
   okxPairs: MarketPair[];
   dexPairs: Record<string, MarketPair>;
   stockMeta: Record<string, StockSearchResult>;
-  quotes: Record<string, TickerQuote>;
   onSelectSymbol: (symbol: string) => void;
   onAddSymbol: (symbol: string, pair?: MarketPair, stockInfo?: StockSearchResult) => void;
   onRemoveSymbol: (symbol: string) => void;
@@ -207,7 +616,6 @@ export function WatchlistSidebar({
   okxPairs,
   dexPairs,
   stockMeta,
-  quotes,
   onSelectSymbol,
   onAddSymbol,
   onRemoveSymbol,
@@ -519,15 +927,35 @@ export function WatchlistSidebar({
     };
   }, [isOpen, sidebarTab, searchQuery, watchlistSet, hasAnyCexMatch, inlineRatioCandidate]);
 
-  const portfolioSummary = useMemo(
-    () => computePortfolioSummary(holdings, quotes),
-    [holdings, quotes]
+  const holdingsLookup = useMemo(
+    () => buildWatchlistHoldingsLookup(holdings, {}),
+    [holdings]
   );
 
-  const holdingsLookup = useMemo(
-    () => buildWatchlistHoldingsLookup(holdings, quotes),
-    [holdings, quotes]
+  const handleOpenFlagPopover = React.useCallback((symbol: string, x: number, y: number) => {
+    setFlagPopover({ symbol, x, y });
+  }, []);
+
+  const handleClearFlagPopover = React.useCallback(() => {
+    setFlagPopover(null);
+  }, []);
+
+  const dragIndexRef = useRef<number | null>(dragIndex);
+  dragIndexRef.current = dragIndex;
+
+  const handleDropAtIndex = React.useCallback(
+    (targetIndex: number) => {
+      if (dragIndexRef.current !== null && dragIndexRef.current !== targetIndex) {
+        onReorderSymbols(dragIndexRef.current, targetIndex);
+      }
+      setDragIndex(null);
+    },
+    [onReorderSymbols]
   );
+
+  const handleDragEnd = React.useCallback(() => {
+    setDragIndex(null);
+  }, []);
 
   const flagCounts = useMemo(() => {
     const counts: Record<WatchlistFlagColor, number> = {
@@ -1131,56 +1559,6 @@ export function WatchlistSidebar({
                         {!isCollapsed && (
                           <ul className="divide-y divide-[#1e222d]">
                             {section.items.map(({ symbol, index }, sectionIdx) => {
-                              const quote = quotes[symbol];
-                              const pair = pairMap.get(symbol);
-                              const stockInfo = stockMeta[symbol];
-                              const isSelected = symbol === activeSymbol;
-                              const rawPrice = quote?.price ?? pair?.priceUsd;
-                              const price =
-                                typeof rawPrice === 'number' && Number.isFinite(rawPrice)
-                                  ? rawPrice
-                                  : undefined;
-                              const rawChangePct = quote?.changePct ?? pair?.change24h;
-                              const changePct =
-                                typeof rawChangePct === 'number' && Number.isFinite(rawChangePct)
-                                  ? rawChangePct
-                                  : undefined;
-                              const isUp = (changePct ?? 0) >= 0;
-                              let displayLabel = symbol;
-                              let chainBadge: string | null = null;
-                              let isOkx = false;
-                              let isStock = false;
-                              let isRatio = false;
-                              let holdingBadge: ReturnType<typeof resolveWatchlistHoldingBadge> = null;
-                              try {
-                                displayLabel = formatSymbolDisplay(symbol) || symbol;
-                                chainBadge = getSymbolChainBadge(symbol);
-                                isOkx = isOkxSymbol(symbol);
-                                isRatio = isRatioSymbol(symbol);
-                                isStock = isStockSymbol(symbol);
-                                holdingBadge = isRatio
-                                  ? null
-                                  : resolveWatchlistHoldingBadge(
-                                      symbol,
-                                      holdingsLookup,
-                                      price
-                                    );
-                              } catch {
-                                displayLabel = symbol;
-                              }
-                              const prefix =
-                                !isRatio && isStock && quote
-                                  ? getCurrencySymbol(quote.currency)
-                                  : '';
-                              const rawFlag =
-                                watchlistFlags !== undefined ? watchlistFlags[symbol] : undefined;
-                              const flagMeta =
-                                rawFlag !== undefined && rawFlag !== null
-                                  ? FLAG_COLOR_META[rawFlag]
-                                  : undefined;
-                              const flagColor: WatchlistFlagValue =
-                                flagMeta && rawFlag !== undefined ? rawFlag : null;
-                              const flagHex = flagMeta ? flagMeta.hex : null;
                               const prevInSection =
                                 sectionIdx > 0 ? section.items[sectionIdx - 1].index : null;
                               const nextInSection =
@@ -1194,198 +1572,31 @@ export function WatchlistSidebar({
                                   symbol={symbol}
                                   onRemove={onRemoveSymbol}
                                 >
-                                  <li
-                                    draggable
-                                    onDragStart={() => setDragIndex(index)}
-                                    onDragOver={(e) => e.preventDefault()}
-                                    onDrop={() => {
-                                      if (dragIndex !== null && dragIndex !== index) {
-                                        onReorderSymbols(dragIndex, index);
-                                      }
-                                      setDragIndex(null);
-                                    }}
-                                    onDragEnd={() => setDragIndex(null)}
-                                    onContextMenu={(e) => {
-                                      e.preventDefault();
-                                      setFlagPopover({
-                                        symbol,
-                                        x: e.clientX,
-                                        y: e.clientY,
-                                      });
-                                    }}
-                                    className={`group relative flex items-center justify-between px-2 py-[var(--vv-watchlist-row-py)] transition-colors ${
-                                      isSelected ? 'bg-[#2962ff]/15' : 'hover:bg-[#1e222d]'
-                                    }`}
-                                  >
-                                    {/* Left-Side Clickable Bookmark Flag (Click cycles color; Right-click opens picker) */}
-                                    <button
-                                      type="button"
-                                      data-testid={`watchlist-flag-${symbol}`}
-                                      data-flag-value={flagColor !== null ? flagColor : 'none'}
-                                      aria-label={
-                                        flagMeta
-                                          ? `${displayLabel} flag: ${flagMeta.label}. Click to cycle or right-click to choose`
-                                          : `Flag ${displayLabel}. Click to cycle or right-click to choose`
-                                      }
-                                      title={
-                                        flagMeta
-                                          ? `Flag: ${flagMeta.label} (Click to cycle · Right-click for menu)`
-                                          : 'Flag symbol (Click to cycle · Right-click for menu)'
-                                      }
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setFlagPopover(null);
-                                        onSetSymbolFlag(symbol, nextWatchlistFlagColor(flagColor));
-                                      }}
-                                      onContextMenu={(e) => {
-                                        e.preventDefault();
-                                        e.stopPropagation();
-                                        setFlagPopover({
-                                          symbol,
-                                          x: e.clientX,
-                                          y: e.clientY,
-                                        });
-                                      }}
-                                      className={`mr-1 flex h-5 w-4 shrink-0 items-center justify-center rounded transition-opacity ${
-                                        flagHex !== null
-                                          ? 'opacity-100'
-                                          : 'text-[#5d606b] opacity-40 hover:opacity-100 group-hover:opacity-80'
-                                      }`}
-                                    >
-                                      <Bookmark
-                                        className="h-3 w-3"
-                                        style={
-                                          flagHex !== null
-                                            ? { color: flagHex, fill: flagHex }
-                                            : undefined
-                                        }
-                                      />
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        onSelectSymbol(symbol);
-                                        if (window.innerWidth < 1024) onClose();
-                                      }}
-                                      className="flex min-w-0 flex-1 items-center justify-between gap-1 text-left"
-                                    >
-                                      <div className="flex min-w-0 flex-1 items-center gap-1.5 pr-0.5">
-                                        <AssetIcon
-                                          symbol={symbol}
-                                          assetType={isStock ? 'stock' : 'crypto'}
-                                          logoUrl={pair?.logoUrl}
-                                          size={18}
-                                        />
-                                        <div className="min-w-0 flex-1">
-                                          <div className="flex min-w-0 items-center gap-1">
-                                            <span
-                                              title={displayLabel}
-                                              className={`shrink-0 max-w-full truncate font-mono font-semibold leading-tight text-[length:var(--vv-ticker-size)] ${
-                                                isSelected ? 'text-white' : 'text-[#d1d4dc]'
-                                              }`}
-                                            >
-                                              {displayLabel}
-                                            </span>
-                                            {holdingBadge && (
-                                              <span
-                                                data-testid={`watchlist-holding-badge-${symbol}`}
-                                                title={holdingBadge.tooltip}
-                                                className="min-w-0 shrink truncate rounded border border-[#2962ff]/30 bg-[#2962ff]/15 px-1 py-[1px] font-mono text-[8.5px] font-medium leading-none text-[#7ba4ff] tabular-nums"
-                                              >
-                                                {holdingBadge.formattedQty}
-                                              </span>
-                                            )}
-                                          </div>
-                                          <div className="truncate font-mono text-[9px] text-[#787b86]">
-                                            {isRatio
-                                              ? 'Cross-Asset Ratio'
-                                              : chainBadge
-                                                ? `${chainBadge} DEX`
-                                                : isKrakenSymbol(symbol)
-                                                  ? 'Kraken Spot'
-                                                  : isKucoinSymbol(symbol)
-                                                    ? 'KuCoin Spot'
-                                                    : isOkx
-                                                      ? 'OKX Spot'
-                                                      : isFuturesSymbol(symbol) ||
-                                                          stockInfo?.quoteType === 'FUTURE'
-                                                        ? `Futures · ${quote?.currency || 'USD'}`
-                                                        : isStock
-                                                          ? `${stockInfo?.quoteType === 'ETF' ? 'ETF' : 'Stock'} · ${quote?.currency || 'USD'}`
-                                                          : 'Binance Spot'}
-                                          </div>
-                                        </div>
-                                      </div>
-
-                                      <div className="shrink-0 pl-1 text-right font-mono tabular-nums">
-                                        <div className="font-medium leading-tight text-white text-[length:var(--vv-price-size)]">
-                                          {price !== undefined
-                                            ? `${prefix}${formatPrice(
-                                                price,
-                                                isRatio
-                                                  ? inferRatioPricePrecision(price)
-                                                  : isStock
-                                                    ? 2
-                                                    : pair?.pricePrecision
-                                              )}`
-                                            : '—'}
-                                        </div>
-                                        <div
-                                          className={`leading-tight text-[length:var(--vv-pct-size)] ${
-                                            changePct !== undefined
-                                              ? isUp
-                                                ? 'text-[#089981]'
-                                                : 'text-[#f23645]'
-                                              : 'text-[#5d606b]'
-                                          }`}
-                                        >
-                                          {formatPercent(changePct)}
-                                        </div>
-                                      </div>
-                                    </button>
-
-                                    {/* Hover / Focus Reorder + Remove Controls (Desktop only) */}
-                                    <div className="absolute right-1.5 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded border border-[#2a2e39] bg-[#131722]/95 px-1 py-0.5 opacity-0 shadow-md transition-opacity group-hover:opacity-100 focus-within:opacity-100 md:flex">
-                                      <button
-                                        type="button"
-                                        disabled={prevInSection === null}
-                                        aria-label={`Move ${displayLabel} up`}
-                                        title="Move up"
-                                        onClick={() => {
-                                          if (prevInSection !== null) {
-                                            onReorderSymbols(index, prevInSection);
-                                          }
-                                        }}
-                                        className="rounded p-0.5 text-[#787b86] hover:bg-[#2a2e39] hover:text-white disabled:opacity-30"
-                                      >
-                                        <ArrowUp className="h-3 w-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={nextInSection === null}
-                                        aria-label={`Move ${displayLabel} down`}
-                                        title="Move down"
-                                        onClick={() => {
-                                          if (nextInSection !== null) {
-                                            onReorderSymbols(index, nextInSection);
-                                          }
-                                        }}
-                                        className="rounded p-0.5 text-[#787b86] hover:bg-[#2a2e39] hover:text-white disabled:opacity-30"
-                                      >
-                                        <ArrowDown className="h-3 w-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        aria-label={`Remove ${displayLabel} from watchlist`}
-                                        title="Remove"
-                                        onClick={() => onRemoveSymbol(symbol)}
-                                        className="rounded p-0.5 text-[#787b86] hover:bg-[#f23645]/15 hover:text-[#f23645]"
-                                      >
-                                        <Trash2 className="h-3 w-3" />
-                                      </button>
-                                    </div>
-                                  </li>
+                                  <WatchlistRow
+                                    symbol={symbol}
+                                    index={index}
+                                    prevInSection={prevInSection}
+                                    nextInSection={nextInSection}
+                                    isSelected={symbol === activeSymbol}
+                                    pair={pairMap.get(symbol)}
+                                    stockInfo={stockMeta[symbol]}
+                                    rawFlag={
+                                      watchlistFlags !== undefined
+                                        ? watchlistFlags[symbol]
+                                        : undefined
+                                    }
+                                    holdingsLookup={holdingsLookup}
+                                    onDragStartIndex={setDragIndex}
+                                    onDropAtIndex={handleDropAtIndex}
+                                    onDragEnd={handleDragEnd}
+                                    onOpenFlagPopover={handleOpenFlagPopover}
+                                    onClearFlagPopover={handleClearFlagPopover}
+                                    onSetSymbolFlag={onSetSymbolFlag}
+                                    onSelectSymbol={onSelectSymbol}
+                                    onReorderSymbols={onReorderSymbols}
+                                    onRemoveSymbol={onRemoveSymbol}
+                                    onCloseMobile={onClose}
+                                  />
                                 </WatchlistRowErrorBoundary>
                               );
                             })}
@@ -1471,125 +1682,17 @@ export function WatchlistSidebar({
             )}
           </div>
         ) : (
-          /* Compact Portfolio Tab inside Right Sidebar */
-          <div
-            className={
-              mobileFullScreen
-                ? detailsExpanded
-                  ? 'flex max-h-[42vh] shrink-0 flex-col overflow-hidden'
-                  : 'flex min-h-0 flex-1 flex-col overflow-hidden'
-                : detailsExpanded
-                  ? 'flex min-h-[150px] flex-[1_1_42%] flex-col overflow-hidden'
-                  : 'flex min-h-0 flex-1 flex-col overflow-hidden'
-            }
-          >
-            <div className="border-b border-[#2a2e39] bg-[#0b0e11]/70 px-3 py-2.5">
-              <div className="text-[11px] text-[#787b86]">Total Value</div>
-              <div className="mt-0.5 font-mono text-sm font-semibold text-white tabular-nums">
-                {formatCurrencyAmount(
-                  portfolioSummary.totalValue,
-                  portfolioSummary.primaryCurrency
-                )}
-              </div>
-              <div
-                className={`mt-0.5 font-mono text-[11px] tabular-nums ${
-                  holdings.length === 0
-                    ? 'text-[#787b86]'
-                    : portfolioSummary.totalPnl >= 0
-                      ? 'text-[#089981]'
-                      : 'text-[#f23645]'
-                }`}
-              >
-                {formatCurrencyAmount(
-                  portfolioSummary.totalPnl,
-                  portfolioSummary.primaryCurrency,
-                  2,
-                  true
-                )}{' '}
-                ({formatPercent(portfolioSummary.totalPnlPct)})
-              </div>
-
-              <button
-                type="button"
-                onClick={onOpenFullPortfolio}
-                className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded bg-[#2962ff] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1e53e5] transition-colors"
-              >
-                <ExternalLink className="h-3 w-3" />
-                <span>Manage Portfolio</span>
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto">
-              {holdings.length === 0 ? (
-                <div className="p-4 text-center text-xs text-[#787b86]">
-                  No holdings yet. Open Manage Portfolio to track crypto &amp; stock positions.
-                </div>
-              ) : (
-                <ul className="divide-y divide-[#1e222d]">
-                  {holdings.map((h) => {
-                    const val = computeHoldingValuation(h, quotes[h.symbol]);
-                    const displayLabel = formatSymbolDisplay(h.symbol);
-                    const isSelected = h.symbol === activeSymbol;
-                    const pnlUp = (val.unrealizedPnl ?? 0) >= 0;
-
-                    return (
-                      <li key={h.id}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onSelectSymbol(h.symbol);
-                            if (window.innerWidth < 1024) onClose();
-                          }}
-                          className={`flex w-full items-center justify-between gap-1.5 px-3 py-[var(--vv-portfolio-sidebar-py)] text-left transition-colors ${
-                            isSelected ? 'bg-[#2962ff]/15' : 'hover:bg-[#1e222d]'
-                          }`}
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-2 pr-1.5">
-                            <AssetIcon
-                              symbol={h.symbol}
-                              assetType={h.assetType}
-                              logoUrl={pairMap.get(h.symbol)?.logoUrl}
-                              size={20}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate font-mono font-semibold leading-tight text-white text-[length:var(--vv-ticker-size)]">
-                                {displayLabel}
-                              </div>
-                              <div className="truncate font-mono text-[10px] text-[#787b86] tabular-nums">
-                                {formatQuantity(h.quantity)} · {getSymbolSourceLabel(h.symbol)}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="shrink-0 text-right font-mono tabular-nums">
-                            <div className="font-medium leading-tight text-white text-[length:var(--vv-price-size)]">
-                              {formatCurrencyAmount(
-                                val.marketValue ?? val.costBasis,
-                                h.currency,
-                                2
-                              )}
-                            </div>
-                            <div
-                              className={`leading-tight text-[length:var(--vv-pct-size)] ${
-                                val.unrealizedPnl !== null
-                                  ? pnlUp
-                                    ? 'text-[#089981]'
-                                    : 'text-[#f23645]'
-                                  : 'text-[#5d606b]'
-                              }`}
-                            >
-                              {val.unrealizedPnlPct !== null
-                                ? formatPercent(val.unrealizedPnlPct)
-                                : '—'}
-                            </div>
-                          </div>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
-          </div>
+          /* Compact Portfolio Tab inside Right Sidebar (subscribes to quotes only while visible) */
+          <SidebarPortfolioTab
+            holdings={holdings}
+            activeSymbol={activeSymbol}
+            pairMap={pairMap}
+            mobileFullScreen={mobileFullScreen}
+            detailsExpanded={detailsExpanded}
+            onSelectSymbol={onSelectSymbol}
+            onOpenFullPortfolio={onOpenFullPortfolio}
+            onClose={onClose}
+          />
         )}
 
         {/* Scrollable Ticker Details Drawer (Desktop right sidebar & Mobile/Narrow Watchlist tab) */}
@@ -1597,7 +1700,6 @@ export function WatchlistSidebar({
           symbol={activeSymbol}
           pair={pairMap.get(activeSymbol)}
           stockInfo={stockMeta[activeSymbol]}
-          quote={quotes[activeSymbol]}
           fallbackRange={activeBarsSummary}
           pricePrecision={activePricePrecision}
           expanded={detailsExpanded}
