@@ -48,6 +48,8 @@ import {
   getEffectiveTransactionsForHolding,
 } from '../utils/portfolio';
 import { AssetIcon } from './AssetIcon';
+import { authFetch, useFirebaseAuthUser } from '../utils/authFetch';
+import { buildDemoPortfolioAnalytics } from '../utils/demoMode';
 import { PortfolioCharts } from './PortfolioCharts';
 import {
   PortfolioTransactionModal,
@@ -84,6 +86,8 @@ interface PortfolioViewProps {
   onDeleteHolding: (id: string) => void;
   onOpenChart: (symbol: string) => void;
   onClose: () => void;
+  demoMode?: boolean;
+  onExitDemo?: () => void;
 }
 
 type SortKey =
@@ -432,6 +436,8 @@ export function PortfolioView({
   onDeleteHolding,
   onOpenChart,
   onClose,
+  demoMode = false,
+  onExitDemo,
 }: PortfolioViewProps) {
   const [range, setRange] = useState<PortfolioAnalyticsRange>('30d');
   const [activeTab, setActiveTab] = useState<'assets' | 'transactions'>('assets');
@@ -442,7 +448,9 @@ export function PortfolioView({
   const [modal, setModal] = useState<PortfolioModalState>({ kind: 'none' });
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
-  const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>(() =>
+    demoMode && holdings[0] ? { [holdings[0].id]: true } : {}
+  );
   const [confirmDeleteTxKey, setConfirmDeleteTxKey] = useState<string | null>(null);
 
   const [analytics, setAnalytics] = useState<PortfolioAnalyticsResponse | null>(null);
@@ -503,36 +511,78 @@ export function PortfolioView({
     [holdings]
   );
 
+  const { user: authUser, authReady, signIn: handleSignIn } = useFirebaseAuthUser();
+  const [analyticsAuthRequired, setAnalyticsAuthRequired] = useState(false);
+
+  const demoAnalytics = useMemo(
+    () => (demoMode ? buildDemoPortfolioAnalytics(holdings, range, quotes) : null),
+    [demoMode, holdings, range, quotes]
+  );
+
   // Fetch historical portfolio curve, BTC benchmark, live USD FX rates, and 1h/24h/7d/30d metrics
   useEffect(() => {
+    if (demoMode) {
+      setAnalytics(null);
+      setAnalyticsLoading(false);
+      setAnalyticsError(null);
+      setAnalyticsAuthRequired(false);
+      return;
+    }
+
     if (holdings.length === 0) {
       setAnalytics(null);
       setAnalyticsLoading(false);
       setAnalyticsError(null);
+      setAnalyticsAuthRequired(false);
+      return;
+    }
+
+    if (!authReady) return;
+    if (!authUser) {
+      setAnalytics(null);
+      setAnalyticsLoading(false);
+      setAnalyticsError(null);
+      setAnalyticsAuthRequired(true);
       return;
     }
 
     const controller = new AbortController();
+    setAnalyticsAuthRequired(false);
     setAnalyticsLoading(true);
     setAnalyticsError(null);
 
     const payloadHoldings = JSON.parse(holdingsSignature);
 
-    fetch('/api/portfolio/analytics', {
+    authFetch('/api/portfolio/analytics', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ holdings: payloadHoldings, range }),
       signal: controller.signal,
     })
       .then(async (res) => {
+        if (!res || res.status === 401) {
+          if (!controller.signal.aborted) {
+            setAnalytics(null);
+            setAnalyticsAuthRequired(true);
+            setAnalyticsError(null);
+          }
+          return null;
+        }
         if (!res.ok) {
           const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
-          throw new Error(errBody?.error || `Analytics HTTP ${res.status}`);
+          throw new Error(
+            errBody?.error ||
+              (res.status === 403
+                ? 'Owner access required to view portfolio analytics.'
+                : res.status === 429
+                  ? 'Too many analytics requests. Please wait a moment.'
+                  : `Analytics HTTP ${res.status}`)
+          );
         }
         return (await res.json()) as PortfolioAnalyticsResponse;
       })
       .then((data) => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && data) {
           setAnalytics(data);
         }
       })
@@ -549,7 +599,7 @@ export function PortfolioView({
       });
 
     return () => controller.abort();
-  }, [holdings.length, holdingsSignature, range]);
+  }, [demoMode, holdings.length, holdingsSignature, range, authReady, authUser?.uid]);
 
   // Escape closes export menu / confirm delete -> row menu -> inner modal -> Portfolio view
   useEffect(() => {
@@ -596,8 +646,9 @@ export function PortfolioView({
     return () => document.removeEventListener('mousedown', onMouseDown);
   }, [exportMenuOpen]);
 
-  const fxRatesToUsd = analytics?.fxRatesToUsd;
-  const assetMetrics = analytics?.assetMetrics;
+  const activeAnalytics = demoMode ? demoAnalytics : analytics;
+  const fxRatesToUsd = activeAnalytics?.fxRatesToUsd;
+  const assetMetrics = activeAnalytics?.assetMetrics;
 
   // Combine live WebSocket quotes with analytics latest prices as graceful fallback
   const effectiveQuotes = useMemo(() => {
@@ -609,12 +660,12 @@ export function PortfolioView({
           symbol: sym,
           price: m.latestPrice,
           changePct: m.change24h ?? 0,
-          updatedAt: analytics?.generatedAt ?? Date.now(),
+          updatedAt: activeAnalytics?.generatedAt ?? Date.now(),
         };
       }
     }
     return merged;
-  }, [quotes, assetMetrics, analytics?.generatedAt]);
+  }, [quotes, assetMetrics, activeAnalytics?.generatedAt]);
 
   const dashboard = useMemo(
     () => computePortfolioDashboardSummary(holdings, effectiveQuotes, fxRatesToUsd, assetMetrics),
@@ -762,13 +813,31 @@ export function PortfolioView({
           </button>
 
           <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-            <div className="flex items-baseline gap-2">
+            <div className="flex items-center gap-2">
               <h1 className="text-sm font-semibold uppercase tracking-wider text-[#868993]">
                 Portfolio
               </h1>
               <span className="font-mono text-[11px] text-[#5d606b] tabular-nums">
                 {holdings.length} {holdings.length === 1 ? 'asset' : 'assets'}
               </span>
+              {demoMode && (
+                <span
+                  data-testid="portfolio-demo-banner"
+                  className="inline-flex items-center gap-1.5 rounded border border-[#2962ff]/35 bg-[#2962ff]/12 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase tracking-wider text-[#8cb4ff]"
+                >
+                  <span>Demo Mode</span>
+                  {onExitDemo && (
+                    <button
+                      type="button"
+                      data-testid="exit-demo-btn"
+                      onClick={onExitDemo}
+                      className="border-l border-[#2962ff]/35 pl-1.5 normal-case tracking-normal text-[#c8d8ff] transition-colors hover:text-white"
+                    >
+                      Exit
+                    </button>
+                  )}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-baseline gap-2.5">
@@ -890,15 +959,17 @@ export function PortfolioView({
       <div className="flex-1 overflow-y-auto px-4 py-4 md:px-6 space-y-4">
         {/* 2. TOP TWO-COLUMN ANALYTICS ROW */}
         <PortfolioCharts
-          points={analytics?.points ?? []}
-          valuationMode={analytics?.valuationMode ?? 'backtest'}
+          points={activeAnalytics?.points ?? []}
+          valuationMode={activeAnalytics?.valuationMode ?? 'backtest'}
           range={range}
           onRangeChange={setRange}
           allocations={dashboard.allocations}
           totalValueUsd={dashboard.totalValueUsd}
           dexPairs={dexPairs}
-          loading={analyticsLoading}
-          error={analyticsError}
+          loading={demoMode ? false : analyticsLoading}
+          error={demoMode ? null : analyticsError}
+          authRequired={demoMode ? false : analyticsAuthRequired}
+          onSignIn={() => void handleSignIn()}
           privacyMode={privacyMode}
           hasHoldings={holdings.length > 0}
           onOpenChart={onOpenChart}

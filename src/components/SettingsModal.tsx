@@ -42,6 +42,8 @@ import {
   validateWorkspaceBackup,
 } from '../utils/storage';
 import { PWAInstallButton } from './PWAInstallButton';
+import type { DemoMarketBriefPreview } from '../utils/demoMode';
+import { formatPercent, formatPrice, formatSymbolDisplay } from '../utils/market';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -61,6 +63,8 @@ interface SettingsModalProps {
     settingsOverride?: MarketBriefSettings
   ) => Promise<{ ok: boolean; message: string }>;
   onClose: () => void;
+  demoMode?: boolean;
+  demoBriefPreview?: DemoMarketBriefPreview | null;
 }
 
 export function SettingsModal({
@@ -79,6 +83,8 @@ export function SettingsModal({
   onUpdateMarketBrief,
   onSendBriefNow,
   onClose,
+  demoMode = false,
+  demoBriefPreview = null,
 }: SettingsModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [backupMessage, setBackupMessage] = useState<{
@@ -864,7 +870,7 @@ export function SettingsModal({
                 <button
                   type="button"
                   data-testid="send-brief-now-btn"
-                  disabled={sendingBrief || !user}
+                  disabled={sendingBrief || (!user && !demoMode)}
                   onClick={handleSendBriefClick}
                   className="flex w-full items-center justify-center gap-1.5 rounded bg-[#2962ff] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1e53e5] disabled:cursor-not-allowed disabled:opacity-50"
                 >
@@ -876,11 +882,11 @@ export function SettingsModal({
                   ) : (
                     <>
                       <Send className="h-3.5 w-3.5" />
-                      <span>Send Brief Now</span>
+                      <span>{demoMode ? 'Preview Brief Now' : 'Send Brief Now'}</span>
                     </>
                   )}
                 </button>
-                {!user && (
+                {!user && !demoMode && (
                   <p className="mt-1.5 text-[11px] text-[#787b86]">
                     Sign in with Google above to sync your brief settings and send a Telegram
                     preview.
@@ -895,6 +901,96 @@ export function SettingsModal({
                   >
                     {briefStatus.text}
                   </p>
+                )}
+
+                {demoMode && demoBriefPreview && (
+                  <div
+                    data-testid="demo-market-brief-preview"
+                    className="mt-3 space-y-2 rounded border border-[#2a2e39] bg-[#131722] p-2.5 text-[11px] text-[#d1d4dc]"
+                  >
+                    <div className="flex items-center justify-between gap-2 border-b border-[#1e222d] pb-1.5">
+                      <span className="font-semibold text-white">Sample Brief Preview</span>
+                      <span className="font-mono text-[10px] text-[#7dd3fc]">
+                        {demoBriefPreview.cadenceLabel} · {demoBriefPreview.depthLabel}
+                      </span>
+                    </div>
+
+                    {demoBriefPreview.portfolioSummary && (
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-[#787b86]">
+                          Portfolio
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-[#f8fafc] tabular-nums">
+                          {demoBriefPreview.portfolioSummary}
+                        </div>
+                      </div>
+                    )}
+
+                    {demoBriefPreview.movers.length > 0 && (
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-[#787b86]">
+                          Top Watchlist Movers
+                        </div>
+                        <div className="mt-1 space-y-0.5">
+                          {demoBriefPreview.movers.map((m) => (
+                            <div
+                              key={m.symbol}
+                              className="flex items-center justify-between font-mono text-[11px] tabular-nums"
+                            >
+                              <span className="text-[#d1d4dc]">
+                                {formatSymbolDisplay(m.symbol)}
+                              </span>
+                              <span className="flex items-center gap-2">
+                                <span className="text-[#94a3b8]">${formatPrice(m.price)}</span>
+                                <span
+                                  className={
+                                    m.changePct >= 0 ? 'text-[#26a69a]' : 'text-[#ef5350]'
+                                  }
+                                >
+                                  {formatPercent(m.changePct)}
+                                </span>
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {demoBriefPreview.approachingAlerts.length > 0 && (
+                      <div>
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-[#787b86]">
+                          Approaching Alerts
+                        </div>
+                        <div className="mt-1 space-y-0.5">
+                          {demoBriefPreview.approachingAlerts.map((a, idx) => (
+                            <div
+                              key={`${a.symbol}-${idx}`}
+                              className="flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <span className="truncate text-[#d1d4dc]">
+                                {formatSymbolDisplay(a.symbol)} · {a.conditionLabel}
+                              </span>
+                              <span className="shrink-0 font-mono text-[#7dd3fc] tabular-nums">
+                                {a.distancePct.toFixed(1)}% away
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {demoBriefPreview.aiRecap && (
+                      <div className="border-t border-[#1e222d] pt-1.5">
+                        <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-[#f59e0b]">
+                          <Sparkles className="h-3 w-3" />
+                          <span>AI Market Recap (Demo)</span>
+                        </div>
+                        <p className="mt-0.5 leading-relaxed text-[#94a3b8]">
+                          {demoBriefPreview.aiRecap}
+                        </p>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

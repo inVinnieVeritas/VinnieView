@@ -1,0 +1,128 @@
+# VinnieView
+
+**A private, single-tenant market command center combining TradingView-style multi-asset charting with CoinMarketCap-style portfolio tracking, real-time alerts, and automated Telegram market briefs.**
+
+Built with React, TypeScript, Express, Firebase (Auth & Firestore), Google AI Studio (Gemini API), and Google Cloud Run.
+
+---
+
+## 1. Overview & Concept
+
+Most active investors juggle separate tabs for technical charting, cross-asset watchlists, portfolio P&L ledgers, and price alerts. **VinnieView** unifies those workflows into one fast, dark-themed personal workspace:
+
+- **TradingView-style Technical Charting** — Multi-timeframe candlesticks across crypto, equities, futures, and custom ratio pairs, paired with persistent drawing tools, moving-average overlays, % performance comparison mode, and side-panel market analytics.
+- **CoinMarketCap-style Portfolio & Trade Ledger** — Real-time holdings valuation, unrealized and realized P&L, transaction-weighted equity curves, BTC benchmark comparison, and an inline per-asset buy/sell transaction history with fees, notes, and CSV export.
+- **Automated Alerts & Market Briefs** — Static price levels and dynamic moving-average (EMA) alerts backed by Telegram forwarding and scheduled market digest reports, all locked down behind single-tenant owner authentication.
+
+---
+
+## 2. Screenshots
+
+### Charts Page
+
+![VinnieView Charts Page](docs/charts-page.png)
+
+The **Charts Page** centers on an interactive multi-asset candlestick canvas (`BTCUSDT` 1D shown above) with:
+- **Compare Mode Overlay** plotting relative % performance (`ETHUSDT`) directly alongside the active chart with quick toggle controls.
+- **Technical Overlays & Volume** including configurable EMA ribbons (`EMA 20`, `50`, `200`) and volume histogram.
+- **Persistent Drawings & Fluent 3D Annotations** featuring custom trendlines, dashed horizontal support/resistance levels, and resizable/rotatable Microsoft Fluent 3D chart stickers anchored to `(timestamp, price)` coordinates.
+- **Right-Hand Multi-Asset Watchlist** organized into collapsible **Crypto**, **Stocks & Futures**, and **Ratios** (such as `BTCUSDT / NVDA`) sections with color-coded flags and quick search.
+- **Symbol Details Analytics** beneath the watchlist: a multi-window **Performance** matrix (`1W`, `1M`, `3M`, `6M`, `YTD`, `1Y`), a **Technicals** oscillator/moving-average summary gauge, and a multi-year **Seasonals** overlay.
+
+---
+
+### Portfolio Page
+
+![VinnieView Portfolio Page](docs/portfolio-page.png)
+
+The **Portfolio Page** provides a full CoinMarketCap-style holdings and P&L dashboard (shown above in `?demo=1` mode with sample in-memory data):
+- **Holdings Equity Curve** (`24h`, `7d`, `30d`, `90d`, `All`) with a toggle between historical value and asset allocation views.
+- **Performance vs. BTC** normalized % return chart benchmarking your portfolio trajectory directly against Bitcoin.
+- **Summary Metric Cards** displaying **All-Time Profit** (split into unrealized and realized P&L), **Cost Basis**, and **Best / Worst Performer** highlights.
+- **Holdings Table & Expandable Transaction History Drawer** showing per-asset price, multi-horizon changes (`1h`, `24h`, `7d`, `30d`), position value, average buy price, P&L, and an inline collapsible ledger of individual `BUY` / `SELL` fills with timestamps, execution prices, totals, fees, notes, inline edit/delete controls, Privacy masking, and **Export CSV** (Transactions ledger or Summary snapshot).
+
+---
+
+## 3. Key Features
+
+### Charting & Technical Analysis (TradingView-Style)
+- **Multi-Asset Coverage:** Stream and chart spot crypto pairs, equities, ETFs, futures, DEX pairs, and synthetic **Ratio Charts** (e.g., `BTCUSDT / NVDA`, `ETHUSDT / BTCUSDT`) across intraday (`1m`–`4h`) and higher timeframes (`1D`, `1W`, `1M`).
+- **Compare Mode (% Performance Overlay):** Overlay one or more assets onto the active chart to compare relative percentage moves over the visible window, with one-click switching into a dedicated Ratio Chart.
+- **Indicators & Study Controls:** Configurable EMA, SMA, Bollinger Bands, VWAP, Volume, RSI, and MACD overlays with customizable periods, colors, widths, and line styles.
+- **Persistent Drawing Tools & Stickers:** Trendlines, rays, horizontal support/resistance levels, price channels, Fibonacci retracements, boxes, text notes, and **Microsoft Fluent 3D / GIPHY chart stickers** with TradingView-style corner resize handles, free/snapped rotation, flip/opacity controls, and undo/redo history synced per symbol.
+- **Sidebar Market Widgets:** Volume vs. 30-day average meter, multi-horizon **Performance** matrix, composite **Technicals** gauge, **Seasonals** year-over-year comparison, and **Gemini-powered Key Facts** for quick fundamental and catalyst context.
+
+### Portfolio & Transaction Tracking (CoinMarketCap-Style)
+- **Real-Time Valuation & P&L:** Tracks total portfolio equity, 24h change, total cost basis, unrealized P&L, realized P&L from partial or full sells, and automatic **Best & Worst Performer** attribution.
+- **Equity Curve & BTC Benchmark:** Replays historical position quantities and prices across `24h`, `7d`, `30d`, `90d`, and `All` ranges alongside a normalized **Performance vs. BTC** comparison curve.
+- **Full Transaction Ledger:** Record backdated buys and sells with exact date/time, execution price, quantity, brokerage/exchange fees, and trade notes; editing or deleting any fill immediately recalculates position quantity, average cost basis, and realized/unrealized P&L.
+- **CSV Export & Privacy Mode:** Export either a complete timestamped **Transactions CSV** ledger or a one-row-per-asset **Summary CSV** snapshot, and toggle **Privacy Mode** to mask dollar balances on screen.
+
+### Alerts Engine
+- **Static Price Alerts:** Create `Above`, `Below`, or `Crosses` triggers directly from the Alerts panel or by clicking levels on the chart, complete with quick percentage offset buttons and optional trade notes.
+- **Dynamic EMA Alerts:** Track live moving-average conditions (`Crosses Above`, `Crosses Below`, or `Within %` proximity) across customizable EMA periods and timeframes (`candle close` or `live price`), evaluated in multi-symbol batches with live EMA distance previews and active/triggered history management.
+
+### Automated Reports & Telegram Integration
+- **Instant Alert Forwarding:** Triggered static price and dynamic EMA alerts forward directly to your configured Telegram chat, alongside optional browser / Web Push notifications.
+- **Scheduled Market Briefs:** Configure daily or weekly Telegram market digests (compact or detailed) with independent toggles for Portfolio P&L summary, top Watchlist Movers, Approaching Alerts (with customizable proximity threshold), and an optional Gemini AI Market Recap.
+- **Gemini Key Facts:** On-demand AI-generated ticker snapshots for quick equity and crypto context inside the symbol details card.
+
+### Built-in Security
+- **Fail-Closed Single-Tenant Owner Allowlist:** Sensitive single-tenant routes (Telegram notifications, alert/brief synchronization, forced brief runs, and paid/AI endpoints) verify the caller's Firebase ID token and enforce an explicit owner match via `VINNIEVIEW_OWNER_EMAIL` or `VINNIEVIEW_OWNER_UID`, failing closed with `403 Forbidden` if unconfigured or mismatched.
+- **Authenticated Paid & High-Fanout Endpoints:** Gemini Key Facts, GIPHY search, portfolio historical analytics, and batch EMA evaluation require a verified Firebase ID token, with clean sign-in prompts on the client when logged out.
+- **Tiered Rate Limiting:** In-memory per-IP and per-user rate limiting behind Cloud Run proxy headers protects AI, GIPHY, Telegram, and analytics endpoints while keeping standard quote and candlestick polling smooth.
+- **Hardened Firestore Security Rules:** User workspaces, watchlists, per-symbol drawings, portfolio holdings, and alerts are strictly scoped to the authenticated owner's UID without wildcard catch-all collection access.
+- **Header-First Cron Authentication:** Scheduled background endpoints authenticate via a high-entropy `CRON_SECRET` passed in request headers (`x-cron-secret` or `Authorization: Bearer`).
+
+---
+
+## 4. Demo Mode (`?demo=1`)
+
+Append `?demo=1` to the application URL to explore VinnieView immediately with realistic client-side mock data:
+
+- Pre-populates sample crypto and equity holdings, multi-lot buy/sell transaction history with fees and notes, a local dated equity curve across all ranges, active and triggered price/EMA alerts, an inline Market Brief preview, annotated chart drawings (trendline + support/resistance), Fluent 3D chart stickers, a Compare Mode overlay, and sample ratio pairs.
+- Runs **strictly in client-side memory** — no Firestore reads or writes, no `localStorage` persistence, and no calls to paid, analytics, alert, or GIPHY backend endpoints.
+- Real authenticated behavior and Firestore security rules remain completely unaffected when `?demo=1` is not present.
+
+---
+
+## 5. Tech Stack & Self-Hosting Setup
+
+### Tech Stack
+- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS, KLineCharts (financial charting), Recharts (portfolio analytics), Lucide Icons
+- **Backend & Hosting:** Node.js 22, Express (`server.ts`), Google Cloud Run
+- **Data & Auth:** Firebase Authentication (Google Sign-In) & Cloud Firestore
+- **Integrations:** Google AI Studio / Gemini API (`@google/genai`), GIPHY API, Telegram Bot API, Web Push (VAPID)
+
+### Local Development
+
+```bash
+# 1. Install dependencies
+npm install
+
+# 2. Configure environment variables
+cp .env.example .env
+
+# 3. Start the full-stack development server (Express + Vite on port 3000)
+npm run dev
+
+# 4. Type-check and build for production
+npm run lint
+npm run build
+npm start
+```
+
+### Environment Variables
+
+Configure the following environment variables in `.env` for local development or in your Google Cloud Run / AI Studio secret manager for production:
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Yes (for AI features) | Server-side Gemini API key used for ticker Key Facts and Scheduled Market Brief AI recaps. |
+| `VINNIEVIEW_OWNER_EMAIL` | Yes (or UID) | Case-insensitive Google account email permitted to access single-tenant owner routes (Telegram, sync, AI, and analytics). |
+| `VINNIEVIEW_OWNER_UID` | Alternative to email | Firebase Auth UID allowlist alternative or complement to `VINNIEVIEW_OWNER_EMAIL`. |
+| `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot API token from `@BotFather` for delivering instant alerts and scheduled market briefs. |
+| `TELEGRAM_CHAT_ID` | Optional | Target Telegram chat or channel ID receiving VinnieView notifications and digests. |
+| `CRON_SECRET` | Optional (for scheduler) | High-entropy shared secret (32+ random bytes recommended) sent via `x-cron-secret` or `Authorization: Bearer` header by your scheduler. |
+| `VINNIEVIEW_GIPHY_API_KEY` | Optional | Server-side GIPHY Developer API key powering the chart GIF & Sticker search tab. |
+| `VITE_VAPID_PUBLIC_KEY` | Optional | Base64URL Web Push VAPID public key enabling background browser push alert subscriptions. |

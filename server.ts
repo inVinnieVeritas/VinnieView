@@ -53,6 +53,15 @@ import {
   type BriefWatchlistQuote,
   type MarketBriefPayload,
 } from './src/utils/marketBrief.ts';
+import {
+  checkOwnerAccess,
+  evaluateCronSecret,
+  getOwnerStartupWarning,
+  InMemoryRateLimiter,
+  normalizeClientIp,
+  parseOwnerAllowlistConfig,
+  type CronSecretEvaluation,
+} from './src/utils/serverSecurity.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -3257,31 +3266,129 @@ function isValidServerAlertSymbol(symbol: string): boolean {
   return ALERT_SYMBOL_FALLBACK_REGEX.test(trimmed);
 }
 
-function isValidCronSecret(req: express.Request): boolean {
-  const expected = process.env.CRON_SECRET?.trim() ?? '';
-  if (!expected) return false;
+const lastCronQueryDeprecationWarnByRoute = new Map<string, number>();
+const CRON_QUERY_WARN_THROTTLE_MS = 60_000;
 
-  const headerRaw = req.header('x-cron-secret');
-  const authHeader = req.header('authorization') ?? '';
-  const bearerRaw = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const queryRaw = typeof req.query.secret === 'string' ? req.query.secret : '';
+function checkCronSecretRequest(req: express.Request, routeLabel: string): CronSecretEvaluation {
+  const evaluation = evaluateCronSecret(
+    {
+      headerSecret: req.header('x-cron-secret'),
+      authorizationHeader: req.header('authorization'),
+      querySecret: typeof req.query.secret === 'string' ? req.query.secret : null,
+    },
+    process.env.CRON_SECRET
+  );
 
-  const candidates = [
-    headerRaw ? headerRaw.trim() : '',
-    bearerRaw,
-    queryRaw.trim(),
-  ].filter(Boolean);
-
-  if (candidates.length === 0) return false;
-
-  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
-  for (const candidate of candidates) {
-    const candidateDigest = crypto.createHash('sha256').update(candidate, 'utf8').digest();
-    if (crypto.timingSafeEqual(expectedDigest, candidateDigest)) {
-      return true;
+  if (evaluation.authorized && evaluation.deprecatedQueryUsed) {
+    const now = Date.now();
+    const lastWarn = lastCronQueryDeprecationWarnByRoute.get(routeLabel) ?? 0;
+    if (now - lastWarn >= CRON_QUERY_WARN_THROTTLE_MS) {
+      lastCronQueryDeprecationWarnByRoute.set(routeLabel, now);
+      console.warn(
+        `[Security Deprecation] ${routeLabel} authenticated using ?secret= query parameter. Migrate your cron scheduler to send the secret via the x-cron-secret or Authorization: Bearer header so secrets do not appear in URLs or logs.`
+      );
     }
   }
-  return false;
+
+  return evaluation;
+}
+
+const aiTelegramRateLimiter = new InMemoryRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 12,
+});
+const paidFanoutRateLimiter = new InMemoryRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 45,
+});
+const cronRateLimiter = new InMemoryRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 30,
+});
+const authAttemptRateLimiter = new InMemoryRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 90,
+});
+const marketPollingRateLimiter = new InMemoryRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 450,
+});
+
+const DEDICATED_RATE_LIMITED_PATHS = new Set<string>([
+  '/ticker/key-facts',
+  '/giphy/search',
+  '/portfolio/analytics',
+  '/alerts/ema-evaluate',
+  '/alerts/sync',
+  '/alerts/notify-telegram',
+  '/alerts/test-telegram',
+  '/brief/sync',
+  '/cron/check-alerts',
+  '/cron/market-brief',
+]);
+
+function getRequestClientIp(req: express.Request): string {
+  return normalizeClientIp(req.ip || req.socket?.remoteAddress || null);
+}
+
+function enforceRateLimit(
+  limiter: InMemoryRateLimiter,
+  key: string,
+  res: express.Response
+): boolean {
+  const result = limiter.consume(key);
+  res.setHeader('X-RateLimit-Limit', String(result.limit));
+  res.setHeader('X-RateLimit-Remaining', String(result.remaining));
+  if (!result.allowed) {
+    res.setHeader('Retry-After', String(result.retryAfterSeconds));
+    res.status(429).json({
+      ok: false,
+      code: 'rate_limited',
+      error: 'Too many requests. Please wait a moment and try again.',
+      retryAfterSeconds: result.retryAfterSeconds,
+    });
+    return false;
+  }
+  return true;
+}
+
+async function requireAuthorizedUser(
+  req: express.Request,
+  res: express.Response,
+  options: {
+    requireOwnerConfigured: boolean;
+    limiter: InMemoryRateLimiter;
+    authErrorMessage?: string;
+  }
+): Promise<VerifiedFirebaseUser | null> {
+  const clientIp = getRequestClientIp(req);
+  if (!enforceRateLimit(authAttemptRateLimiter, `auth-ip:${clientIp}`, res)) {
+    return null;
+  }
+
+  const authUser = await verifyFirebaseIdToken(req);
+  const ownerConfig = parseOwnerAllowlistConfig();
+  const access = checkOwnerAccess(authUser, ownerConfig, {
+    requireConfigured: options.requireOwnerConfigured,
+  });
+
+  if (!access.allowed) {
+    res.status(access.status).json({
+      ok: false,
+      code: access.code,
+      error:
+        access.status === 401 && options.authErrorMessage
+          ? options.authErrorMessage
+          : access.error,
+    });
+    return null;
+  }
+
+  if (!enforceRateLimit(options.limiter, `uid:${authUser!.uid}`, res)) {
+    return null;
+  }
+
+  return authUser!;
 }
 
 function extractBearerToken(req: express.Request): string | null {
@@ -5214,9 +5321,35 @@ async function fetchRatioQuotesServer(
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '512kb' }));
 
+  const ownerStartupWarning = getOwnerStartupWarning(parseOwnerAllowlistConfig());
+  if (ownerStartupWarning) {
+    console.warn(ownerStartupWarning);
+  }
+
+  // Generous per-IP rate limit for normal market quotes, klines, and search polling
+  app.use('/api', (req, res, next) => {
+    if (DEDICATED_RATE_LIMITED_PATHS.has(req.path)) {
+      next();
+      return;
+    }
+    const clientIp = getRequestClientIp(req);
+    if (!enforceRateLimit(marketPollingRateLimiter, `market:${clientIp}`, res)) {
+      return;
+    }
+    next();
+  });
+
   app.post('/api/portfolio/analytics', async (req, res) => {
+    const authUser = await requireAuthorizedUser(req, res, {
+      requireOwnerConfigured: false,
+      limiter: paidFanoutRateLimiter,
+      authErrorMessage: 'Sign in required to load historical portfolio analytics.',
+    });
+    if (!authUser) return;
+
     const body = req.body as Record<string, unknown> | null;
     if (!body || typeof body !== 'object') {
       res.status(400).json({ error: 'Invalid JSON request body.' });
@@ -6915,11 +7048,12 @@ async function startServer() {
   // AND to the minimal non-sensitive Firestore cold-start mirror, returning any alerts
   // triggered while the user was away so the client reconciles Firestore.
   app.post('/api/alerts/sync', async (req, res) => {
-    const authUser = await verifyFirebaseIdToken(req);
-    if (!authUser) {
-      res.status(401).json({ error: 'Authentication required.' });
-      return;
-    }
+    const authUser = await requireAuthorizedUser(req, res, {
+      requireOwnerConfigured: true,
+      limiter: paidFanoutRateLimiter,
+      authErrorMessage: 'Authentication required.',
+    });
+    if (!authUser) return;
 
     const body = req.body as { alerts?: unknown } | null;
     if (!body || !Array.isArray(body.alerts) || body.alerts.length > MAX_ALERTS_PER_USER) {
@@ -7084,6 +7218,13 @@ async function startServer() {
 
   // Compute live dynamic EMA values & evaluation states for client-side chart badges and multi-timeframe EMA alerts
   app.post('/api/alerts/ema-evaluate', async (req, res) => {
+    const authUser = await requireAuthorizedUser(req, res, {
+      requireOwnerConfigured: false,
+      limiter: paidFanoutRateLimiter,
+      authErrorMessage: 'Sign in required to evaluate live EMA alerts.',
+    });
+    if (!authUser) return;
+
     const body = req.body as { items?: unknown } | null;
     if (!body || !Array.isArray(body.items) || body.items.length > 50) {
       res.status(400).json({ error: 'items must be an array of at most 50 EMA alert queries.' });
@@ -7231,11 +7372,12 @@ async function startServer() {
 
   // Deliver a Telegram notification when a live in-browser alert triggers
   app.post('/api/alerts/notify-telegram', async (req, res) => {
-    const authUser = await verifyFirebaseIdToken(req);
-    if (!authUser) {
-      res.status(401).json({ error: 'Authentication required.' });
-      return;
-    }
+    const authUser = await requireAuthorizedUser(req, res, {
+      requireOwnerConfigured: true,
+      limiter: aiTelegramRateLimiter,
+      authErrorMessage: 'Authentication required.',
+    });
+    if (!authUser) return;
 
     const body = req.body as Record<string, unknown> | null;
     if (!body || typeof body !== 'object') {
@@ -7335,11 +7477,12 @@ async function startServer() {
 
   // Send a test Telegram alert from the Alerts panel
   app.post('/api/alerts/test-telegram', async (req, res) => {
-    const authUser = await verifyFirebaseIdToken(req);
-    if (!authUser) {
-      res.status(401).json({ ok: false, error: 'Sign in to send a test Telegram alert.' });
-      return;
-    }
+    const authUser = await requireAuthorizedUser(req, res, {
+      requireOwnerConfigured: true,
+      limiter: aiTelegramRateLimiter,
+      authErrorMessage: 'Sign in to send a test Telegram alert.',
+    });
+    if (!authUser) return;
 
     const result = await sendTelegramMessage(formatTelegramTestMessage(authUser.email));
     res.setHeader('Cache-Control', 'no-store');
@@ -7362,7 +7505,13 @@ async function startServer() {
   const handleCronCheckAlerts = async (req: express.Request, res: express.Response) => {
     res.setHeader('Cache-Control', 'no-store');
 
-    if (!isValidCronSecret(req)) {
+    const clientIp = getRequestClientIp(req);
+    if (!enforceRateLimit(cronRateLimiter, `cron-alerts:${clientIp}`, res)) {
+      return;
+    }
+
+    const cronAuth = checkCronSecretRequest(req, '/api/cron/check-alerts');
+    if (!cronAuth.authorized) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
@@ -7618,11 +7767,12 @@ async function startServer() {
 
   // Sync Scheduled Market Brief settings, watchlist, and minimal portfolio to server memory + cold-start Firestore mirror
   app.post('/api/brief/sync', async (req, res) => {
-    const firebaseUser = await verifyFirebaseIdToken(req);
-    if (!firebaseUser) {
-      res.status(401).json({ error: 'Unauthorized' });
-      return;
-    }
+    const firebaseUser = await requireAuthorizedUser(req, res, {
+      requireOwnerConfigured: true,
+      limiter: paidFanoutRateLimiter,
+      authErrorMessage: 'Unauthorized',
+    });
+    if (!firebaseUser) return;
 
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const snapshot: ServerBriefSnapshot = {
@@ -7651,20 +7801,34 @@ async function startServer() {
   // Protected by CRON_SECRET (x-cron-secret, Authorization: Bearer, or ?secret=).
   // Also allows authenticated signed-in users to trigger an immediate preview via POST ?force=true.
   const handleCronMarketBrief = async (req: express.Request, res: express.Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+
+    const clientIp = getRequestClientIp(req);
+    if (!enforceRateLimit(cronRateLimiter, `cron-brief:${clientIp}`, res)) {
+      return;
+    }
+
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const force =
       req.query.force === 'true' ||
       req.query.force === '1' ||
       body.force === true;
 
-    const cronAuthorized = isValidCronSecret(req);
+    const cronAuth = checkCronSecretRequest(req, '/api/cron/market-brief');
+    const cronAuthorized = cronAuth.authorized;
     let firebaseUser: VerifiedFirebaseUser | null = null;
 
     if (!cronAuthorized) {
       if (req.method === 'POST' && force) {
-        firebaseUser = await verifyFirebaseIdToken(req);
-      }
-      if (!firebaseUser) {
+        firebaseUser = await requireAuthorizedUser(req, res, {
+          requireOwnerConfigured: true,
+          limiter: aiTelegramRateLimiter,
+          authErrorMessage: 'Sign in required to send a manual market brief.',
+        });
+        if (!firebaseUser) {
+          return;
+        }
+      } else {
         res.status(401).json({ error: 'Unauthorized' });
         return;
       }
@@ -8746,6 +8910,13 @@ async function startServer() {
   });
 
   app.post('/api/ticker/key-facts', async (req, res) => {
+    const authUser = await requireAuthorizedUser(req, res, {
+      requireOwnerConfigured: false,
+      limiter: aiTelegramRateLimiter,
+      authErrorMessage: 'Sign in required to generate Key Facts.',
+    });
+    if (!authUser) return;
+
     const body = req.body as Record<string, unknown> | undefined;
     const rawSymbol = typeof body?.symbol === 'string' ? body.symbol.trim() : '';
     if (!rawSymbol || !isValidServerAlertSymbol(rawSymbol)) {
@@ -8943,6 +9114,13 @@ async function startServer() {
   }
 
   app.get('/api/giphy/search', async (req, res) => {
+    const authUser = await requireAuthorizedUser(req, res, {
+      requireOwnerConfigured: false,
+      limiter: paidFanoutRateLimiter,
+      authErrorMessage: 'Sign in required to search GIPHY stickers and GIFs.',
+    });
+    if (!authUser) return;
+
     const apiKey = (process.env.VINNIEVIEW_GIPHY_API_KEY || '').trim();
     const rawType = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : '';
     const endpointType: 'stickers' | 'gifs' = rawType === 'gifs' || rawType === 'gif' ? 'gifs' : 'stickers';

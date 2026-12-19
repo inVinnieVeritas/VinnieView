@@ -260,19 +260,6 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(alertId);
       }
-
-      // Any additional user-owned subcollection documents under /users/{userId}
-      match /{subcollection}/{docId} {
-        allow get, create, update, delete: if isOwner(userId) &&
-          isValidId(userId) &&
-          isValidId(docId) &&
-          !(subcollection in ['symbolDrawings', 'portfolio', 'alerts']);
-
-        allow list: if isOwner(userId) &&
-          isValidId(userId) &&
-          !(subcollection in ['symbolDrawings', 'portfolio', 'alerts']) &&
-          resource.data.ownerId == request.auth.uid;
-      }
     }
   }
 }

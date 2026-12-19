@@ -166,7 +166,17 @@ export async function signOutUser(): Promise<void> {
   await firebaseSignOut(auth);
 }
 
+function isDemoUrlActive(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).get('demo') === '1';
+  } catch {
+    return false;
+  }
+}
+
 async function testConnection(): Promise<void> {
+  if (isDemoUrlActive()) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {

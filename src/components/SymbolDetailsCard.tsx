@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import { ChevronDown, ChevronUp, Loader2, Lock, RefreshCw, Sparkles } from 'lucide-react';
+import { authFetch, useFirebaseAuthUser } from '../utils/authFetch';
 import type {
   MarketPair,
   StockSearchResult,
@@ -388,8 +389,22 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
   const effectiveFdv = assetType === 'stock' ? null : (stats?.fdv ?? null);
   const effectiveVolToMcap = stats?.volumeToMarketCap ?? null;
 
+  const { user: authUser, authReady, signIn: handleSignIn } = useFirebaseAuthUser();
+
+  useEffect(() => {
+    if (authUser) {
+      setKeyFactsError((prev) =>
+        prev && prev.toLowerCase().includes('sign in') ? null : prev
+      );
+    }
+  }, [authUser]);
+
   // Strictly opt-in Gemini Key Facts trigger (button click ONLY)
   const handleGenerateKeyFacts = useCallback(async () => {
+    if (!authUser) {
+      setKeyFactsError('Sign in required to generate Key Facts.');
+      return;
+    }
     if (!livePrice || !Number.isFinite(livePrice) || livePrice <= 0) {
       setKeyFactsError('Waiting for live price data.');
       return;
@@ -399,7 +414,7 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
     const targetSymbol = symbol;
 
     try {
-      const response = await fetch('/api/ticker/key-facts', {
+      const response = await authFetch('/api/ticker/key-facts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -417,6 +432,10 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
           volumeRatio: volumeComparison.ratio,
         }),
       });
+      if (!response) {
+        setKeyFactsError('Sign in required to generate Key Facts.');
+        return;
+      }
       const data = (await response.json().catch(() => null)) as {
         ok?: boolean;
         summary?: string;
@@ -426,7 +445,15 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
       } | null;
 
       if (!response.ok || !data?.ok || !data.summary) {
-        setKeyFactsError(data?.error ?? 'Unable to generate Key Facts right now.');
+        if (response.status === 401) {
+          setKeyFactsError('Sign in required to generate Key Facts.');
+        } else if (response.status === 403) {
+          setKeyFactsError(data?.error ?? 'Owner access required to generate Key Facts.');
+        } else if (response.status === 429) {
+          setKeyFactsError(data?.error ?? 'Too many Key Facts requests. Please wait a moment.');
+        } else {
+          setKeyFactsError(data?.error ?? 'Unable to generate Key Facts right now.');
+        }
         return;
       }
 
@@ -444,6 +471,7 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
       setKeyFactsLoading(false);
     }
   }, [
+    authUser,
     symbol,
     assetName,
     livePrice,
@@ -776,6 +804,26 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
                   <span>{formatRelativeAge(keyFacts.generatedAt, relativeNow)}</span>
                   {keyFactsLoading && <span className="text-[#5b8cff]">Refreshing...</span>}
                 </div>
+              </div>
+            ) : authReady && !authUser ? (
+              <div
+                data-testid="key-facts-signin-required"
+                className="space-y-2 rounded border border-[#1e222d] bg-[#131722]/70 p-2"
+              >
+                <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-[#d1d4dc]">
+                  <Lock className="h-3 w-3 text-[#787b86]" />
+                  <span>Sign in required</span>
+                </div>
+                <p className="text-[10px] leading-snug text-[#787b86]">
+                  Sign in with Google to generate on-demand Key Facts.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleSignIn()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded border border-[#2962ff]/50 bg-[#2962ff]/15 px-2.5 py-1.5 text-[11px] font-medium text-[#5b8cff] transition-colors hover:bg-[#2962ff]/25 hover:text-white"
+                >
+                  <span>Sign in with Google</span>
+                </button>
               </div>
             ) : (
               <div className="space-y-2">

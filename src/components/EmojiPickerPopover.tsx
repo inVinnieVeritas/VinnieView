@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Clock, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
+import { Clock, Loader2, Lock, RefreshCw, Search, Sparkles, X } from 'lucide-react';
+import { authFetch, useFirebaseAuthUser } from '../utils/authFetch';
 import type { GiphyMediaType, GiphySearchItem } from '../types/trading';
 import type {
   EmojiCatalogCategoryId,
@@ -232,10 +233,24 @@ export function EmojiPickerPopover({
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
+  const { user: authUser, authReady, signIn: handleSignIn } = useFirebaseAuthUser();
+  const [authRequired, setAuthRequired] = useState(false);
+
   useEffect(() => {
     if (!isOpen || activeTab !== 'gifs') return;
+    if (!authReady) return;
+    if (!authUser) {
+      setAuthRequired(true);
+      setLoadingGifs(false);
+      setApiConfigured(true);
+      setApiMessage(null);
+      setGifItems([]);
+      setHasMore(false);
+      return;
+    }
 
     const controller = new AbortController();
+    setAuthRequired(false);
     setLoadingGifs(true);
     setApiMessage(null);
     setOffset(0);
@@ -252,11 +267,40 @@ export function EmojiPickerPopover({
 
     (async () => {
       try {
-        const res = await fetch(`/api/giphy/search?${params.toString()}`, {
+        const res = await authFetch(`/api/giphy/search?${params.toString()}`, {
           signal: controller.signal,
         });
+        if (controller.signal.aborted) return;
+
+        if (!res) {
+          setAuthRequired(true);
+          setGifItems([]);
+          setHasMore(false);
+          return;
+        }
+
         const data = (await res.json().catch(() => null)) as GiphyApiResponse | null;
         if (controller.signal.aborted) return;
+
+        if (res.status === 401) {
+          setAuthRequired(true);
+          setGifItems([]);
+          setHasMore(false);
+          return;
+        }
+
+        if (res.status === 403 || res.status === 429) {
+          setApiConfigured(true);
+          setGifItems([]);
+          setHasMore(false);
+          setApiMessage(
+            data?.error ??
+              (res.status === 403
+                ? 'Owner access required to search GIPHY.'
+                : 'Too many GIPHY requests. Please wait a moment.')
+          );
+          return;
+        }
 
         if (!data) {
           setApiConfigured(true);
@@ -302,10 +346,10 @@ export function EmojiPickerPopover({
     })();
 
     return () => controller.abort();
-  }, [isOpen, activeTab, mediaType, debouncedQuery, fetchNonce]);
+  }, [isOpen, activeTab, mediaType, debouncedQuery, fetchNonce, authReady, authUser?.uid]);
 
   const handleLoadMore = useCallback(async () => {
-    if (loadingMore || !hasMore || !apiConfigured) return;
+    if (loadingMore || !hasMore || !apiConfigured || !authUser) return;
     setLoadingMore(true);
     try {
       const endpointType = mediaType === 'gif' ? 'gifs' : 'stickers';
@@ -317,7 +361,12 @@ export function EmojiPickerPopover({
       if (debouncedQuery) {
         params.set('q', debouncedQuery);
       }
-      const res = await fetch(`/api/giphy/search?${params.toString()}`);
+      const res = await authFetch(`/api/giphy/search?${params.toString()}`);
+      if (!res || res.status === 401) {
+        setAuthRequired(true);
+        setHasMore(false);
+        return;
+      }
       const data = (await res.json().catch(() => null)) as GiphyApiResponse | null;
       if (res.ok && data && Array.isArray(data.items)) {
         setGifItems((prev) => {
@@ -340,7 +389,7 @@ export function EmojiPickerPopover({
     } finally {
       setLoadingMore(false);
     }
-  }, [loadingMore, hasMore, apiConfigured, mediaType, offset, debouncedQuery]);
+  }, [loadingMore, hasMore, apiConfigured, authUser, mediaType, offset, debouncedQuery]);
 
   const handlePickGif = (item: GiphySearchItem) => {
     const updated = saveRecentGif(item);
@@ -749,7 +798,26 @@ export function EmojiPickerPopover({
               </div>
             )}
 
-            {!apiConfigured ? (
+            {authRequired ? (
+              <div
+                data-testid="giphy-signin-required"
+                className="flex flex-col items-center justify-center rounded border border-[#2a2e39] bg-[#0b0e11] px-3 py-6 text-center"
+              >
+                <Lock className="mb-2 h-5 w-5 text-[#5b8cff]" />
+                <div className="text-xs font-semibold text-white">Sign in required</div>
+                <p className="mt-1 text-[11px] leading-relaxed text-[#868993]">
+                  Sign in with Google to search GIPHY stickers and GIFs. Local 3D icons in the
+                  Icons tab work anytime.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleSignIn()}
+                  className="mt-3 flex items-center gap-1.5 rounded border border-[#2962ff]/60 bg-[#2962ff]/20 px-3 py-1.5 text-[11px] font-medium text-[#5b8cff] transition-colors hover:bg-[#2962ff]/30 hover:text-white"
+                >
+                  <span>Sign in with Google</span>
+                </button>
+              </div>
+            ) : !apiConfigured ? (
               <div
                 data-testid="giphy-unconfigured-state"
                 className="flex flex-col items-center justify-center rounded border border-[#2a2e39] bg-[#0b0e11] px-3 py-6 text-center"

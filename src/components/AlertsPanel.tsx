@@ -51,6 +51,8 @@ import {
   type BrowserPushPermission,
 } from '../utils/pwa';
 import { AssetIcon } from './AssetIcon';
+import { authFetch } from '../utils/authFetch';
+import { computeDemoEmaPreview } from '../utils/demoMode';
 
 export interface CreateAlertInput {
   symbol: string;
@@ -89,6 +91,7 @@ interface AlertsPanelProps {
   onUpdatePushSubscription: (sub: PushSubscriptionRecord | null) => Promise<void>;
   onSendTestTelegram?: () => Promise<{ ok: boolean; message: string }>;
   onOpenSignIn?: () => void;
+  demoMode?: boolean;
 }
 
 type AlertFilterTab = 'active' | 'triggered' | 'all';
@@ -117,6 +120,7 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
   onUpdatePushSubscription,
   onSendTestTelegram,
   onOpenSignIn,
+  demoMode = false,
 }) => {
   const [alertMode, setAlertMode] = useState<AlertType>(
     draft?.alertType === 'ema' ? 'ema' : 'price'
@@ -228,6 +232,19 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
       setEmaPreview({ loading: false, value: null, distancePct: null });
       return;
     }
+    if (demoMode) {
+      const preview = computeDemoEmaPreview(symbol, parsedPreviewPeriod, emaTimeframe, livePrice);
+      setEmaPreview({
+        loading: false,
+        value: preview.value,
+        distancePct: preview.distancePct,
+      });
+      return;
+    }
+    if (!isSignedIn) {
+      setEmaPreview({ loading: false, value: null, distancePct: null });
+      return;
+    }
 
     let cancelled = false;
     setEmaPreview((prev) => ({ ...prev, loading: true }));
@@ -235,7 +252,7 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          const res = await fetch('/api/alerts/ema-evaluate', {
+          const res = await authFetch('/api/alerts/ema-evaluate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -253,7 +270,7 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
               ],
             }),
           });
-          if (!res.ok || cancelled) {
+          if (!res || !res.ok || cancelled) {
             if (!cancelled) setEmaPreview({ loading: false, value: null, distancePct: null });
             return;
           }
@@ -287,6 +304,8 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
     mode,
     open,
     alertMode,
+    demoMode,
+    isSignedIn,
     symbol,
     parsedPreviewPeriod,
     emaTimeframe,
@@ -663,17 +682,32 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[11px] text-[#787b86]">
                   <label htmlFor="alert-ema-period-input">EMA Period</label>
-                  <span className="tabular-nums text-[11px] text-[#7dd3fc]">
-                    {emaPreview.loading
-                      ? 'Computing EMA...'
-                      : emaPreview.value !== null
-                        ? `${formatTimeframeBadge(emaTimeframe)} EMA ${parsedPreviewPeriod}: $${formatPrice(emaPreview.value)}${
-                            emaPreview.distancePct !== null
-                              ? ` (${emaPreview.distancePct >= 0 ? '+' : ''}${emaPreview.distancePct.toFixed(2)}%)`
-                              : ''
-                          }`
-                        : 'Computed dynamically'}
-                  </span>
+                  {!isSignedIn && !demoMode ? (
+                    onOpenSignIn ? (
+                      <button
+                        type="button"
+                        onClick={onOpenSignIn}
+                        data-testid="ema-preview-signin-btn"
+                        className="text-[11px] font-medium text-[#5b8cff] hover:underline"
+                      >
+                        Sign in required for live EMA
+                      </button>
+                    ) : (
+                      <span className="text-[11px] text-[#868993]">Sign in required for live EMA</span>
+                    )
+                  ) : (
+                    <span className="tabular-nums text-[11px] text-[#7dd3fc]">
+                      {emaPreview.loading
+                        ? 'Computing EMA...'
+                        : emaPreview.value !== null
+                          ? `${formatTimeframeBadge(emaTimeframe)} EMA ${parsedPreviewPeriod}: $${formatPrice(emaPreview.value)}${
+                              emaPreview.distancePct !== null
+                                ? ` (${emaPreview.distancePct >= 0 ? '+' : ''}${emaPreview.distancePct.toFixed(2)}%)`
+                                : ''
+                            }`
+                          : 'Computed dynamically'}
+                    </span>
+                  )}
                 </div>
                 <input
                   id="alert-ema-period-input"
@@ -1009,14 +1043,18 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
               <button
                 type="button"
                 data-testid="send-test-telegram-btn"
-                disabled={telegramBusy || !isSignedIn}
+                disabled={telegramBusy || (!isSignedIn && !demoMode)}
                 onClick={() => void handleTestTelegram()}
                 className="inline-flex h-7 items-center gap-1.5 rounded border border-[#38bdf8]/45 bg-[#38bdf8]/12 px-2.5 text-[11px] font-medium text-[#7dd3fc] transition-colors hover:bg-[#38bdf8]/22 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Send className="h-3 w-3" />
-                {telegramBusy ? 'Sending...' : 'Send Test Telegram Alert'}
+                {telegramBusy
+                  ? 'Sending...'
+                  : demoMode
+                    ? 'Preview Test Telegram Alert'
+                    : 'Send Test Telegram Alert'}
               </button>
-              {!isSignedIn && onOpenSignIn && (
+              {!isSignedIn && !demoMode && onOpenSignIn && (
                 <button
                   type="button"
                   onClick={onOpenSignIn}

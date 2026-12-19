@@ -216,6 +216,7 @@ interface ChartCanvasProps {
   onSelectInterval: (interval: TimeframeInterval) => void;
   onLatestBar?: (bar: OhlcBar) => void;
   onActiveBarsSummary?: (summary: ActiveBarsSummary | null) => void;
+  onInitialBarsLoaded?: (symbol: string, bars: OhlcBar[]) => void;
   onResolvedPrecision?: (symbol: string, pricePrecision: number, volumePrecision: number) => void;
   onCreateAlertAtPrice?: (symbol: string, price: number, note?: string) => void;
   onCreateEmaAlert?: (symbol: string, period: number, timeframe: TimeframeInterval) => void;
@@ -707,6 +708,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
       onSelectInterval,
       onLatestBar,
       onActiveBarsSummary,
+      onInitialBarsLoaded,
       onResolvedPrecision,
       onCreateAlertAtPrice,
       onCreateEmaAlert,
@@ -789,6 +791,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     const onHistoryStateChangeRef = useRef(onHistoryStateChange);
     const onLatestBarRef = useRef(onLatestBar);
     const onActiveBarsSummaryRef = useRef(onActiveBarsSummary);
+    const onInitialBarsLoadedRef = useRef(onInitialBarsLoaded);
     const onResolvedPrecisionRef = useRef(onResolvedPrecision);
     const dexPollTimerRef = useRef<number | null>(null);
     const stockPollTimerRef = useRef<number | null>(null);
@@ -829,6 +832,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
     onHistoryStateChangeRef.current = onHistoryStateChange;
     onLatestBarRef.current = onLatestBar;
     onActiveBarsSummaryRef.current = onActiveBarsSummary;
+    onInitialBarsLoadedRef.current = onInitialBarsLoaded;
     onResolvedPrecisionRef.current = onResolvedPrecision;
     selectedDrawingRef.current = selectedDrawing;
     textNoteEditorRef.current = textNoteEditor;
@@ -2183,6 +2187,9 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
               const last = bars.length > 0 ? bars[bars.length - 1] : null;
               if (last) onLatestBarRef.current?.(last);
               onActiveBarsSummaryRef.current?.(computeRecentBarsSummary(bars));
+              if (bars.length > 0) {
+                onInitialBarsLoadedRef.current?.(sym.ticker, bars);
+              }
 
               const canPaginateLeft = isKraken
                 ? false
@@ -2651,6 +2658,7 @@ export const ChartCanvas = React.forwardRef<ChartCanvasHandle, ChartCanvasProps>
         historyRef.current = reconcileRemoteHistory(historyRef.current, savedDrawings);
         notifyHistoryState();
         renderOverlaysFromSnapshot(savedDrawings, selectedIdRef.current);
+        scheduleGifProjectionRef.current();
       }
     }, [drawingsRevision, savedDrawings, renderOverlaysFromSnapshot, notifyHistoryState]);
 

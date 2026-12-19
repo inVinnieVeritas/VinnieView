@@ -1,0 +1,1202 @@
+import type {
+  AssetType,
+  CompareOverlayItem,
+  EmaAlertSnapshot,
+  MarketBriefSettings,
+  OhlcBar,
+  PortfolioAnalyticsPoint,
+  PortfolioAnalyticsRange,
+  PortfolioAnalyticsResponse,
+  PortfolioAssetMetrics,
+  PortfolioHolding,
+  PortfolioTransaction,
+  PriceAlert,
+  SerializedDrawing,
+  StockSearchResult,
+  TickerQuote,
+  TimeframeInterval,
+  WorkspaceState,
+} from '../types/trading';
+import {
+  computePortfolioDashboardSummary,
+  FALLBACK_FX_RATES_TO_USD,
+  getFxRateToUsd,
+  recalculateFromTransactions,
+} from './portfolio';
+import { formatCurrencyAmount, formatPercent, formatPrice, formatSymbolDisplay } from './market';
+import { createDefaultWorkspace } from './storage';
+
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+
+export const DEMO_WATCHLIST_SYMBOLS: readonly string[] = [
+  'BTCUSDT',
+  'ETHUSDT',
+  'SOLUSDT',
+  'LINKUSDT',
+  'NVDA',
+  'MSFT',
+  'AAPL',
+  'RATIO:BTCUSDT/NVDA',
+  'RATIO:ETHUSDT/BTCUSDT',
+];
+
+export interface DemoMarketBriefPreview {
+  generatedAt: number;
+  cadenceLabel: string;
+  depthLabel: string;
+  portfolioSummary: string | null;
+  movers: Array<{ symbol: string; price: number; changePct: number }>;
+  approachingAlerts: Array<{ symbol: string; conditionLabel: string; distancePct: number }>;
+  aiRecap: string | null;
+}
+
+export function isDemoMode(search?: string): boolean {
+  const query =
+    typeof search === 'string'
+      ? search
+      : typeof window !== 'undefined'
+        ? window.location.search
+        : '';
+  if (!query) return false;
+  try {
+    return new URLSearchParams(query).get('demo') === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function buildExitDemoUrl(href?: string): string {
+  const raw =
+    typeof href === 'string'
+      ? href
+      : typeof window !== 'undefined'
+        ? window.location.href
+        : '/';
+  try {
+    const parsed = new URL(raw, 'http://localhost');
+    parsed.searchParams.delete('demo');
+    const search = parsed.searchParams.toString();
+    return `${parsed.pathname}${search ? `?${search}` : ''}${parsed.hash}`;
+  } catch {
+    return '/';
+  }
+}
+
+interface DemoSeedAsset {
+  id: string;
+  symbol: string;
+  assetType: AssetType;
+  currency: string;
+  notes?: string;
+  price: number;
+  change1h: number;
+  change24h: number;
+  change7d: number;
+  change30d: number;
+  transactions: Array<{
+    id: string;
+    type: 'buy' | 'sell';
+    quantity: number;
+    price: number;
+    fee: number;
+    daysAgo: number;
+    hourOffset?: number;
+    notes?: string;
+  }>;
+}
+
+const DEMO_SEED_ASSETS: readonly DemoSeedAsset[] = [
+  {
+    id: 'demo_btc',
+    symbol: 'BTCUSDT',
+    assetType: 'crypto',
+    currency: 'USD',
+    notes: 'Core macro BTC allocation',
+    price: 96_420,
+    change1h: 0.42,
+    change24h: 2.84,
+    change7d: 6.45,
+    change30d: 14.9,
+    transactions: [
+      {
+        id: 'demo_tx_btc_1',
+        type: 'buy',
+        quantity: 0.45,
+        price: 62_800,
+        fee: 28.26,
+        daysAgo: 218,
+        hourOffset: 9,
+        notes: 'Initial spot accumulation on daily 50 EMA retest',
+      },
+      {
+        id: 'demo_tx_btc_2',
+        type: 'buy',
+        quantity: 0.35,
+        price: 71_450,
+        fee: 25.0,
+        daysAgo: 132,
+        hourOffset: 14,
+        notes: 'Breakout add above range highs',
+      },
+      {
+        id: 'demo_tx_btc_3',
+        type: 'sell',
+        quantity: 0.15,
+        price: 91_800,
+        fee: 13.77,
+        daysAgo: 47,
+        hourOffset: 17,
+        notes: 'Partial profit trim into psychological resistance',
+      },
+      {
+        id: 'demo_tx_btc_4',
+        type: 'buy',
+        quantity: 0.2,
+        price: 88_250,
+        fee: 17.65,
+        daysAgo: 18,
+        hourOffset: 11,
+        notes: 'Reloaded dip near 4H support zone',
+      },
+    ],
+  },
+  {
+    id: 'demo_nvda',
+    symbol: 'NVDA',
+    assetType: 'stock',
+    currency: 'USD',
+    notes: 'AI compute leader',
+    price: 141.85,
+    change1h: 0.65,
+    change24h: 3.12,
+    change7d: 5.8,
+    change30d: 11.4,
+    transactions: [
+      {
+        id: 'demo_tx_nvda_1',
+        type: 'buy',
+        quantity: 85,
+        price: 94.6,
+        fee: 2.45,
+        daysAgo: 196,
+        hourOffset: 15,
+        notes: 'Core equity entry post-split consolidation',
+      },
+      {
+        id: 'demo_tx_nvda_2',
+        type: 'buy',
+        quantity: 75,
+        price: 116.4,
+        fee: 2.1,
+        daysAgo: 104,
+        hourOffset: 16,
+        notes: 'Added on earnings pullback',
+      },
+      {
+        id: 'demo_tx_nvda_3',
+        type: 'sell',
+        quantity: 20,
+        price: 138.9,
+        fee: 1.35,
+        daysAgo: 26,
+        hourOffset: 19,
+        notes: 'Rebalanced position weight below 25%',
+      },
+    ],
+  },
+  {
+    id: 'demo_eth',
+    symbol: 'ETHUSDT',
+    assetType: 'crypto',
+    currency: 'USD',
+    notes: 'Spot ETH & L2 beta',
+    price: 3_485,
+    change1h: -0.18,
+    change24h: 1.56,
+    change7d: 4.12,
+    change30d: 8.65,
+    transactions: [
+      {
+        id: 'demo_tx_eth_1',
+        type: 'buy',
+        quantity: 5.2,
+        price: 2_690,
+        fee: 13.99,
+        daysAgo: 175,
+        hourOffset: 10,
+        notes: 'Multi-month range low bid',
+      },
+      {
+        id: 'demo_tx_eth_2',
+        type: 'buy',
+        quantity: 3.2,
+        price: 3_120,
+        fee: 9.98,
+        daysAgo: 62,
+        hourOffset: 13,
+        notes: 'Trend continuation add',
+      },
+    ],
+  },
+  {
+    id: 'demo_sol',
+    symbol: 'SOLUSDT',
+    assetType: 'crypto',
+    currency: 'USD',
+    notes: 'High-beta L1 momentum',
+    price: 214.6,
+    change1h: 0.94,
+    change24h: 4.68,
+    change7d: 9.35,
+    change30d: 18.2,
+    transactions: [
+      {
+        id: 'demo_tx_sol_1',
+        type: 'buy',
+        quantity: 90,
+        price: 138.5,
+        fee: 12.46,
+        daysAgo: 164,
+        hourOffset: 8,
+        notes: 'Accumulated on weekly support reclaim',
+      },
+      {
+        id: 'demo_tx_sol_2',
+        type: 'buy',
+        quantity: 55,
+        price: 164.2,
+        fee: 9.03,
+        daysAgo: 84,
+        hourOffset: 18,
+        notes: 'Added on volume breakout',
+      },
+      {
+        id: 'demo_tx_sol_3',
+        type: 'sell',
+        quantity: 30,
+        price: 206.5,
+        fee: 6.2,
+        daysAgo: 21,
+        hourOffset: 12,
+        notes: 'Locked partial gains above $205',
+      },
+    ],
+  },
+  {
+    id: 'demo_msft',
+    symbol: 'MSFT',
+    assetType: 'stock',
+    currency: 'USD',
+    notes: 'Cloud & enterprise compounder',
+    price: 446.2,
+    change1h: -0.11,
+    change24h: -0.64,
+    change7d: 1.45,
+    change30d: 4.3,
+    transactions: [
+      {
+        id: 'demo_tx_msft_1',
+        type: 'buy',
+        quantity: 30,
+        price: 408.5,
+        fee: 1.85,
+        daysAgo: 188,
+        hourOffset: 15,
+        notes: 'Long-term quality compounder tranche 1',
+      },
+      {
+        id: 'demo_tx_msft_2',
+        type: 'buy',
+        quantity: 18,
+        price: 429.0,
+        fee: 1.4,
+        daysAgo: 73,
+        hourOffset: 17,
+        notes: 'Post-guidance dip fill',
+      },
+    ],
+  },
+  {
+    id: 'demo_aapl',
+    symbol: 'AAPL',
+    assetType: 'stock',
+    currency: 'USD',
+    notes: 'Defensive mega-cap anchor',
+    price: 234.4,
+    change1h: 0.08,
+    change24h: 0.72,
+    change7d: 2.1,
+    change30d: 5.15,
+    transactions: [
+      {
+        id: 'demo_tx_aapl_1',
+        type: 'buy',
+        quantity: 50,
+        price: 204.8,
+        fee: 1.5,
+        daysAgo: 151,
+        hourOffset: 14,
+        notes: 'Defensive tech allocation',
+      },
+      {
+        id: 'demo_tx_aapl_2',
+        type: 'buy',
+        quantity: 22,
+        price: 221.3,
+        fee: 1.1,
+        daysAgo: 68,
+        hourOffset: 16,
+        notes: 'Added ahead of holiday quarter',
+      },
+      {
+        id: 'demo_tx_aapl_3',
+        type: 'sell',
+        quantity: 10,
+        price: 232.0,
+        fee: 0.95,
+        daysAgo: 14,
+        hourOffset: 18,
+        notes: 'Small trim for dry powder',
+      },
+    ],
+  },
+  {
+    id: 'demo_link',
+    symbol: 'LINKUSDT',
+    assetType: 'crypto',
+    currency: 'USD',
+    notes: 'Oracle & RWA infrastructure',
+    price: 19.84,
+    change1h: -0.35,
+    change24h: -1.92,
+    change7d: -2.4,
+    change30d: 12.8,
+    transactions: [
+      {
+        id: 'demo_tx_link_1',
+        type: 'buy',
+        quantity: 400,
+        price: 14.65,
+        fee: 5.86,
+        daysAgo: 112,
+        hourOffset: 11,
+        notes: 'Accumulation below $15',
+      },
+      {
+        id: 'demo_tx_link_2',
+        type: 'buy',
+        quantity: 220,
+        price: 21.4,
+        fee: 4.71,
+        daysAgo: 29,
+        hourOffset: 20,
+        notes: 'Breakout follow-through entry',
+      },
+    ],
+  },
+];
+
+const DEMO_SEED_BY_SYMBOL = new Map<string, DemoSeedAsset>(
+  DEMO_SEED_ASSETS.map((asset) => [asset.symbol.toUpperCase(), asset])
+);
+
+export function createDemoPortfolioHoldings(nowMs = Date.now()): PortfolioHolding[] {
+  return DEMO_SEED_ASSETS.map((seed) => {
+    const transactions: PortfolioTransaction[] = seed.transactions.map((tx) => ({
+      id: tx.id,
+      type: tx.type,
+      quantity: tx.quantity,
+      price: tx.price,
+      fee: tx.fee,
+      date: nowMs - tx.daysAgo * DAY_MS + (tx.hourOffset ?? 12) * HOUR_MS,
+      ...(tx.notes ? { notes: tx.notes } : {}),
+    }));
+
+    const { quantity, avgBuyPrice, realizedPnl } = recalculateFromTransactions(transactions);
+
+    return {
+      id: seed.id,
+      symbol: seed.symbol,
+      assetType: seed.assetType,
+      quantity,
+      avgBuyPrice,
+      currency: seed.currency,
+      ...(seed.notes ? { notes: seed.notes } : {}),
+      realizedPnl,
+      transactions,
+    };
+  });
+}
+
+export function createDemoQuotes(nowMs = Date.now()): Record<string, TickerQuote> {
+  const quotes: Record<string, TickerQuote> = {};
+  for (const seed of DEMO_SEED_ASSETS) {
+    const prevPrice = seed.price / (1 + seed.change24h / 100);
+    quotes[seed.symbol] = {
+      symbol: seed.symbol,
+      price: seed.price,
+      changePct: seed.change24h,
+      priceChange: Number((seed.price - prevPrice).toFixed(4)),
+      change24h: seed.change24h,
+      previousClose: Number(prevPrice.toFixed(4)),
+      currency: seed.currency,
+      updatedAt: nowMs,
+    };
+  }
+  return quotes;
+}
+
+export function createDemoStockMeta(): Record<string, StockSearchResult> {
+  return {
+    NVDA: {
+      symbol: 'NVDA',
+      name: 'NVIDIA Corporation',
+      exchange: 'NASDAQ',
+      quoteType: 'EQUITY',
+      assetType: 'stock',
+    },
+    MSFT: {
+      symbol: 'MSFT',
+      name: 'Microsoft Corporation',
+      exchange: 'NASDAQ',
+      quoteType: 'EQUITY',
+      assetType: 'stock',
+    },
+    AAPL: {
+      symbol: 'AAPL',
+      name: 'Apple Inc.',
+      exchange: 'NASDAQ',
+      quoteType: 'EQUITY',
+      assetType: 'stock',
+    },
+  };
+}
+
+export function createDemoAlerts(nowMs = Date.now()): PriceAlert[] {
+  return [
+    {
+      id: 'demo_alert_btc_100k',
+      symbol: 'BTCUSDT',
+      source: 'binance',
+      alertType: 'price',
+      condition: 'above',
+      targetPrice: 98_500,
+      note: 'Breakout watch ahead of $100k macro resistance',
+      active: true,
+      triggeredAt: null,
+      createdAt: nowMs - 6 * DAY_MS,
+      updatedAt: nowMs - 6 * DAY_MS,
+    },
+    {
+      id: 'demo_alert_nvda_pullback',
+      symbol: 'NVDA',
+      source: 'yahoo',
+      alertType: 'price',
+      condition: 'below',
+      targetPrice: 138.0,
+      note: 'Potential add zone on VWAP / prior breakout retest',
+      active: true,
+      triggeredAt: null,
+      createdAt: nowMs - 4 * DAY_MS,
+      updatedAt: nowMs - 4 * DAY_MS,
+    },
+    {
+      id: 'demo_alert_eth_ema50',
+      symbol: 'ETHUSDT',
+      source: 'binance',
+      alertType: 'ema',
+      condition: 'crosses_above',
+      targetPrice: 3_342.5,
+      emaPeriod: 50,
+      emaTimeframe: '1d',
+      emaTriggerOn: 'candle_close',
+      lastEmaValue: 3_342.5,
+      note: 'Daily 50 EMA trend acceleration confirmation',
+      active: true,
+      triggeredAt: null,
+      createdAt: nowMs - 5 * DAY_MS,
+      updatedAt: nowMs - 2 * HOUR_MS,
+    },
+    {
+      id: 'demo_alert_btc_ema200',
+      symbol: 'BTCUSDT',
+      source: 'binance',
+      alertType: 'ema',
+      condition: 'within_pct',
+      targetPrice: 93_980,
+      emaPeriod: 200,
+      emaTimeframe: '4h',
+      emaTriggerOn: 'live_price',
+      withinPct: 2.5,
+      lastEmaValue: 93_980,
+      note: 'Alert when price approaches 4H 200 EMA support',
+      active: true,
+      triggeredAt: null,
+      createdAt: nowMs - 3 * DAY_MS,
+      updatedAt: nowMs - 1 * HOUR_MS,
+    },
+    {
+      id: 'demo_alert_sol_triggered',
+      symbol: 'SOLUSDT',
+      source: 'binance',
+      alertType: 'price',
+      condition: 'above',
+      targetPrice: 208.0,
+      note: 'Momentum expansion target hit — review trailing stop',
+      active: false,
+      triggeredAt: nowMs - 3.5 * HOUR_MS,
+      createdAt: nowMs - 9 * DAY_MS,
+      updatedAt: nowMs - 3.5 * HOUR_MS,
+    },
+    {
+      id: 'demo_alert_nvda_triggered',
+      symbol: 'NVDA',
+      source: 'yahoo',
+      alertType: 'price',
+      condition: 'above',
+      targetPrice: 138.5,
+      note: 'Range breakout confirmed on above-average volume',
+      active: false,
+      triggeredAt: nowMs - 19 * HOUR_MS,
+      createdAt: nowMs - 12 * DAY_MS,
+      updatedAt: nowMs - 19 * HOUR_MS,
+    },
+  ];
+}
+
+export function computeDemoEmaPreview(
+  symbol: string,
+  period: number,
+  timeframe: TimeframeInterval,
+  livePrice?: number
+): { value: number | null; distancePct: number | null } {
+  const seed = DEMO_SEED_BY_SYMBOL.get(symbol.trim().toUpperCase());
+  const basePrice =
+    typeof livePrice === 'number' && Number.isFinite(livePrice) && livePrice > 0
+      ? livePrice
+      : seed?.price ?? null;
+  if (basePrice === null) {
+    return { value: null, distancePct: null };
+  }
+
+  const tfFactor =
+    timeframe === '1w'
+      ? 0.055
+      : timeframe === '1d'
+        ? 0.032
+        : timeframe === '4h'
+          ? 0.018
+          : timeframe === '1h'
+            ? 0.009
+            : 0.004;
+  const periodFactor = Math.min(2.2, Math.max(0.4, Math.log10(Math.max(2, period)) / 1.7));
+  const offsetPct = tfFactor * periodFactor;
+  const emaValue = Number((basePrice * (1 - offsetPct)).toFixed(basePrice >= 1000 ? 2 : 4));
+  const distancePct = Number((((basePrice - emaValue) / emaValue) * 100).toFixed(2));
+  return { value: emaValue, distancePct };
+}
+
+export function createDemoEmaSnapshots(
+  alerts: PriceAlert[],
+  quotes: Record<string, TickerQuote>,
+  nowMs = Date.now()
+): Record<string, EmaAlertSnapshot> {
+  const snapshots: Record<string, EmaAlertSnapshot> = {};
+  for (const alert of alerts) {
+    if (alert.alertType !== 'ema') continue;
+    const livePrice =
+      quotes[alert.symbol]?.price ?? DEMO_SEED_BY_SYMBOL.get(alert.symbol.toUpperCase())?.price;
+    const preview = computeDemoEmaPreview(
+      alert.symbol,
+      alert.emaPeriod ?? 50,
+      alert.emaTimeframe ?? '1d',
+      livePrice
+    );
+    snapshots[alert.id] = {
+      emaValue: preview.value ?? alert.lastEmaValue ?? null,
+      evaluatedPrice: livePrice ?? null,
+      distancePct: preview.distancePct,
+      updatedAt: nowMs,
+    };
+  }
+  return snapshots;
+}
+
+export function createDemoCompareOverlays(): CompareOverlayItem[] {
+  return [
+    {
+      symbol: 'ETHUSDT',
+      color: '#f59e0b',
+      visible: true,
+    },
+  ];
+}
+
+export function createDemoChartDrawings(nowMs = Date.now()): SerializedDrawing[] {
+  const stepMs = 4 * HOUR_MS;
+  const latestTs = Math.floor(nowMs / stepMs) * stepMs;
+  const btcPrice = DEMO_SEED_BY_SYMBOL.get('BTCUSDT')?.price ?? 96_420;
+  const support = Number((btcPrice * 0.942).toFixed(2));
+  const resistance = Number((btcPrice * 1.028).toFixed(2));
+  const trendStart = Number((btcPrice * 0.915).toFixed(2));
+  const trendEnd = Number((btcPrice * 0.978).toFixed(2));
+  const rocketPrice = Number((btcPrice * 1.012).toFixed(2));
+
+  return [
+    {
+      id: 'demo_draw_trendline',
+      name: 'segment',
+      points: [
+        { timestamp: latestTs - 42 * stepMs, value: trendStart },
+        { timestamp: latestTs - 8 * stepMs, value: trendEnd },
+      ],
+      styles: {
+        color: '#2962ff',
+        lineStyle: 'solid',
+        lineWidth: 2,
+      },
+      lock: false,
+    },
+    {
+      id: 'demo_draw_resistance',
+      name: 'horizontalStraightLine',
+      points: [{ timestamp: latestTs - 20 * stepMs, value: resistance }],
+      styles: {
+        color: '#ef5350',
+        lineStyle: 'dashed',
+        lineWidth: 1.5,
+      },
+      lock: false,
+    },
+    {
+      id: 'demo_draw_support',
+      name: 'horizontalStraightLine',
+      points: [{ timestamp: latestTs - 32 * stepMs, value: support }],
+      styles: {
+        color: '#26a69a',
+        lineStyle: 'dashed',
+        lineWidth: 1.5,
+      },
+      lock: false,
+    },
+    {
+      id: 'demo_draw_sticker_rocket',
+      name: 'emojiMarker',
+      points: [{ timestamp: latestTs - 12 * stepMs, value: rocketPrice }],
+      styles: {
+        color: '#2962ff',
+        lineStyle: 'solid',
+        lineWidth: 2,
+      },
+      lock: false,
+      extendData: {
+        symbol: '🚀',
+        fontSize: 44,
+        color: '#f8fafc',
+        rotation: -10,
+        opacity: 1,
+        label: 'Breakout',
+      },
+    },
+    {
+      id: 'demo_draw_sticker_target',
+      name: 'emojiMarker',
+      points: [{ timestamp: latestTs - 4 * stepMs, value: resistance }],
+      styles: {
+        color: '#ef5350',
+        lineStyle: 'solid',
+        lineWidth: 2,
+      },
+      lock: false,
+      extendData: {
+        symbol: '🎯',
+        fontSize: 38,
+        color: '#f8fafc',
+        rotation: 0,
+        opacity: 0.95,
+        label: 'Target',
+      },
+    },
+  ];
+}
+
+export function createDemoChartDrawingsFromBars(
+  bars: readonly OhlcBar[],
+  _symbol = 'BTCUSDT'
+): SerializedDrawing[] {
+  if (bars.length < 12) return [];
+
+  const windowBars = bars.slice(-Math.min(52, bars.length));
+  const n = windowBars.length;
+  const roundPrice = (v: number): number =>
+    v >= 1000 ? Number(v.toFixed(2)) : v >= 1 ? Number(v.toFixed(4)) : Number(v.toFixed(6));
+
+  // Find swing lows for rising/structure trendline across left and right halves
+  const leftStart = Math.max(2, Math.floor(n * 0.08));
+  const leftEnd = Math.max(leftStart + 2, Math.floor(n * 0.45));
+  const rightStart = Math.max(leftEnd + 2, Math.floor(n * 0.58));
+  const rightEnd = Math.max(rightStart + 1, n - 4);
+
+  let leftLowBar = windowBars[leftStart];
+  for (let i = leftStart; i <= leftEnd; i++) {
+    if (windowBars[i].low < leftLowBar.low) leftLowBar = windowBars[i];
+  }
+
+  let rightLowBar = windowBars[rightStart];
+  for (let i = rightStart; i <= rightEnd; i++) {
+    if (windowBars[i].low < rightLowBar.low) rightLowBar = windowBars[i];
+  }
+
+  // Find highest high (resistance) and overall window range
+  let peakBar = windowBars[0];
+  let troughBar = windowBars[0];
+  for (const bar of windowBars) {
+    if (bar.high > peakBar.high) peakBar = bar;
+    if (bar.low < troughBar.low) troughBar = bar;
+  }
+
+  const priceSpan = Math.max(peakBar.high - troughBar.low, peakBar.close * 0.015);
+  const resistancePrice = roundPrice(peakBar.high);
+  const supportPrice = roundPrice(Math.min(leftLowBar.low, rightLowBar.low));
+
+  // Place Rocket sticker above the strongest bullish candle in the right half
+  const rallyStart = Math.floor(n * 0.52);
+  let rallyBar = windowBars[Math.max(rallyStart, n - 10)];
+  let bestGain = -Infinity;
+  for (let i = rallyStart; i < n - 2; i++) {
+    const gain = windowBars[i].close - windowBars[i].open;
+    if (gain > bestGain) {
+      bestGain = gain;
+      rallyBar = windowBars[i];
+    }
+  }
+  const rocketPrice = roundPrice(rallyBar.high + priceSpan * 0.14);
+
+  // Place Target sticker near resistance on the right side (avoid overlapping rocket)
+  const targetIdx = Math.max(0, n - 4);
+  const targetBar =
+    windowBars[targetIdx].timestamp === rallyBar.timestamp && targetIdx >= 2
+      ? windowBars[targetIdx - 2]
+      : windowBars[targetIdx];
+  const targetPrice = roundPrice(resistancePrice + priceSpan * 0.04);
+
+  return [
+    {
+      id: 'demo_draw_trendline',
+      name: 'segment',
+      points: [
+        { timestamp: leftLowBar.timestamp, value: roundPrice(leftLowBar.low) },
+        { timestamp: rightLowBar.timestamp, value: roundPrice(rightLowBar.low) },
+      ],
+      styles: {
+        color: '#2962ff',
+        lineStyle: 'solid',
+        lineWidth: 2,
+      },
+      lock: false,
+    },
+    {
+      id: 'demo_draw_resistance',
+      name: 'horizontalStraightLine',
+      points: [{ timestamp: peakBar.timestamp, value: resistancePrice }],
+      styles: {
+        color: '#ef5350',
+        lineStyle: 'dashed',
+        lineWidth: 1.5,
+      },
+      lock: false,
+    },
+    {
+      id: 'demo_draw_support',
+      name: 'horizontalStraightLine',
+      points: [{ timestamp: leftLowBar.timestamp, value: supportPrice }],
+      styles: {
+        color: '#26a69a',
+        lineStyle: 'dashed',
+        lineWidth: 1.5,
+      },
+      lock: false,
+    },
+    {
+      id: 'demo_draw_sticker_rocket',
+      name: 'emojiMarker',
+      points: [{ timestamp: rallyBar.timestamp, value: rocketPrice }],
+      styles: {
+        color: '#2962ff',
+        lineStyle: 'solid',
+        lineWidth: 2,
+      },
+      lock: false,
+      extendData: {
+        symbol: '🚀',
+        fontSize: 44,
+        color: '#f8fafc',
+        rotation: -10,
+        opacity: 1,
+        label: 'Breakout',
+      },
+    },
+    {
+      id: 'demo_draw_sticker_target',
+      name: 'emojiMarker',
+      points: [{ timestamp: targetBar.timestamp, value: targetPrice }],
+      styles: {
+        color: '#ef5350',
+        lineStyle: 'solid',
+        lineWidth: 2,
+      },
+      lock: false,
+      extendData: {
+        symbol: '🎯',
+        fontSize: 38,
+        color: '#f8fafc',
+        rotation: 0,
+        opacity: 0.95,
+        label: 'Target',
+      },
+    },
+  ];
+}
+
+export function createDemoWorkspace(nowMs = Date.now()): WorkspaceState {
+  const base = createDefaultWorkspace();
+  return {
+    ...base,
+    activeSymbol: 'BTCUSDT',
+    activeInterval: '4h',
+    watchlist: [...DEMO_WATCHLIST_SYMBOLS],
+    drawingsBySymbol: {
+      BTCUSDT: createDemoChartDrawings(nowMs),
+    },
+    marketBrief: {
+      cadence: 'daily',
+      depth: 'detailed',
+      dayOfWeek: 'sunday',
+      includePortfolioPnl: true,
+      includeWatchlistMovers: true,
+      includeApproachingAlerts: true,
+      approachingThresholdPct: 3,
+      includeAiRecap: true,
+    },
+    updatedAt: nowMs,
+  };
+}
+
+export function buildDemoMarketBriefPreview(
+  settings: MarketBriefSettings,
+  holdings: PortfolioHolding[],
+  alerts: PriceAlert[],
+  quotes: Record<string, TickerQuote>,
+  nowMs = Date.now()
+): DemoMarketBriefPreview {
+  const dashboard = computePortfolioDashboardSummary(holdings, quotes);
+  const cadenceLabel =
+    settings.cadence === 'off'
+      ? 'Paused (Preview)'
+      : settings.cadence === 'weekly'
+        ? `Weekly (${settings.dayOfWeek.toUpperCase()})`
+        : 'Daily 08:30 CET';
+  const depthLabel = settings.depth === 'detailed' ? 'Detailed Digest' : 'Compact Digest';
+
+  const portfolioSummary = settings.includePortfolioPnl
+    ? `Total Equity ${formatCurrencyAmount(dashboard.totalValueUsd, 'USD', 2)} (${formatCurrencyAmount(
+        dashboard.change24hUsd,
+        'USD',
+        2,
+        true
+      )} / ${formatPercent(dashboard.change24hPct)} 24h) · All-Time P&L ${formatCurrencyAmount(
+        dashboard.allTimeProfitUsd,
+        'USD',
+        2,
+        true
+      )} (${formatPercent(dashboard.allTimeProfitPct)})`
+    : null;
+
+  const movers = settings.includeWatchlistMovers
+    ? DEMO_WATCHLIST_SYMBOLS.map((sym) => {
+        const q = quotes[sym];
+        const seed = DEMO_SEED_BY_SYMBOL.get(sym);
+        return {
+          symbol: sym,
+          price: q?.price ?? seed?.price ?? 0,
+          changePct: q?.changePct ?? seed?.change24h ?? 0,
+        };
+      })
+        .filter((item) => item.price > 0)
+        .sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct))
+        .slice(0, settings.depth === 'detailed' ? 6 : 4)
+    : [];
+
+  const thresholdPct = settings.approachingThresholdPct || 3;
+  const approachingAlerts = settings.includeApproachingAlerts
+    ? alerts
+        .filter((a) => a.active && a.targetPrice > 0)
+        .map((a) => {
+          const livePrice =
+            quotes[a.symbol]?.price ?? DEMO_SEED_BY_SYMBOL.get(a.symbol.toUpperCase())?.price ?? 0;
+          const distancePct =
+            livePrice > 0 ? Math.abs(((a.targetPrice - livePrice) / livePrice) * 100) : 99;
+          const conditionLabel =
+            a.alertType === 'ema'
+              ? `${(a.emaTimeframe ?? '1d').toUpperCase()} EMA ${a.emaPeriod ?? 50} ($${formatPrice(
+                  a.targetPrice
+                )})`
+              : `${a.condition === 'below' ? 'Below' : 'Above'} $${formatPrice(a.targetPrice)}`;
+          return {
+            symbol: formatSymbolDisplay(a.symbol),
+            conditionLabel,
+            distancePct: Number(distancePct.toFixed(2)),
+          };
+        })
+        .filter((item) => item.distancePct <= Math.max(thresholdPct, 3.5))
+        .sort((a, b) => a.distancePct - b.distancePct)
+    : [];
+
+  const aiRecap = settings.includeAiRecap
+    ? `Risk appetite remains constructive across both spot crypto and mega-cap AI equities, led by SOL (+4.68%) and NVDA (+3.12%) while MSFT and LINK consolidate modestly. Portfolio beta is outpacing BTC over the trailing 30-day window with realized gains already locked on BTC, NVDA, and SOL; key near-term catalysts are BTC's $98.5k–$100k resistance cluster and NVDA holding $138 support.`
+    : null;
+
+  return {
+    generatedAt: nowMs,
+    cadenceLabel,
+    depthLabel,
+    portfolioSummary,
+    movers,
+    approachingAlerts,
+    aiRecap,
+  };
+}
+
+interface RangeCurveSpec {
+  pointCount: number;
+  spanMs: number;
+  startPortfolioScale: number;
+  btcTotalReturnPct: number;
+  waveAmp: number;
+  btcWaveAmp: number;
+}
+
+const DEMO_RANGE_SPECS: Record<PortfolioAnalyticsRange, RangeCurveSpec> = {
+  '24h': {
+    pointCount: 25,
+    spanMs: 24 * HOUR_MS,
+    startPortfolioScale: 0.978,
+    btcTotalReturnPct: 2.84,
+    waveAmp: 0.0045,
+    btcWaveAmp: 0.45,
+  },
+  '7d': {
+    pointCount: 29,
+    spanMs: 7 * DAY_MS,
+    startPortfolioScale: 0.946,
+    btcTotalReturnPct: 6.45,
+    waveAmp: 0.011,
+    btcWaveAmp: 1.25,
+  },
+  '30d': {
+    pointCount: 31,
+    spanMs: 30 * DAY_MS,
+    startPortfolioScale: 0.892,
+    btcTotalReturnPct: 14.9,
+    waveAmp: 0.019,
+    btcWaveAmp: 2.4,
+  },
+  '90d': {
+    pointCount: 46,
+    spanMs: 90 * DAY_MS,
+    startPortfolioScale: 0.805,
+    btcTotalReturnPct: 26.8,
+    waveAmp: 0.028,
+    btcWaveAmp: 4.1,
+  },
+  all: {
+    pointCount: 64,
+    spanMs: 220 * DAY_MS,
+    startPortfolioScale: 0.685,
+    btcTotalReturnPct: 48.2,
+    waveAmp: 0.036,
+    btcWaveAmp: 6.5,
+  },
+};
+
+function computeHeldQuantityAtTimestamp(holding: PortfolioHolding, tsMs: number): number {
+  const txs = holding.transactions;
+  if (!Array.isArray(txs) || txs.length === 0) {
+    return holding.quantity;
+  }
+  const dated = txs.filter((tx) => tx.date > 0);
+  if (dated.length === 0) return holding.quantity;
+
+  let qty = 0;
+  for (const tx of dated) {
+    if (tx.date <= tsMs) {
+      qty = tx.type === 'buy' ? qty + tx.quantity : Math.max(0, qty - tx.quantity);
+    }
+  }
+  return qty;
+}
+
+export function buildDemoPortfolioAnalytics(
+  holdings: PortfolioHolding[],
+  range: PortfolioAnalyticsRange,
+  quotes: Record<string, TickerQuote>,
+  nowMs = Date.now()
+): PortfolioAnalyticsResponse {
+  const fxRatesToUsd: Record<string, number> = { ...FALLBACK_FX_RATES_TO_USD };
+
+  if (holdings.length === 0) {
+    return {
+      range,
+      valuationMode: 'dated',
+      fxRatesToUsd,
+      points: [],
+      assetMetrics: {},
+      portfolioChange24hUsd: 0,
+      portfolioChange24hPct: 0,
+      warnings: [],
+      generatedAt: nowMs,
+    };
+  }
+
+  let totalValueUsd = 0;
+  let totalPrev24hUsd = 0;
+  const assetMetrics: Record<string, PortfolioAssetMetrics> = {};
+  const holdingMeta: Array<{
+    holding: PortfolioHolding;
+    latestPriceUsd: number;
+    rangeReturnPct: number;
+    phase: number;
+  }> = [];
+
+  holdings.forEach((h, idx) => {
+    const seed = DEMO_SEED_BY_SYMBOL.get(h.symbol.toUpperCase());
+    const quote = quotes[h.symbol];
+    const latestPrice =
+      quote && Number.isFinite(quote.price) && quote.price > 0
+        ? quote.price
+        : seed?.price ?? (h.avgBuyPrice > 0 ? h.avgBuyPrice : 100);
+    const fxRate = getFxRateToUsd(h.currency, fxRatesToUsd);
+    const latestPriceUsd = latestPrice * fxRate;
+    const change24h =
+      seed?.change24h ??
+      (quote && Number.isFinite(quote.changePct) ? quote.changePct : 1.15);
+    const change7d = seed?.change7d ?? Number((change24h * 2.2).toFixed(2));
+    const change30d = seed?.change30d ?? Number((change24h * 4.1).toFixed(2));
+
+    const valueUsd = h.quantity * latestPriceUsd;
+    totalValueUsd += valueUsd;
+    const denom = 1 + change24h / 100;
+    totalPrev24hUsd += denom > 0.01 ? valueUsd / denom : valueUsd;
+
+    assetMetrics[h.symbol] = {
+      symbol: h.symbol,
+      latestPrice,
+      latestPriceUsd,
+      change1h: seed?.change1h ?? Number((change24h * 0.16).toFixed(2)),
+      change24h: Number(change24h.toFixed(2)),
+      change7d,
+      change30d,
+    };
+
+    const rangeReturnPct =
+      range === '24h'
+        ? change24h
+        : range === '7d'
+          ? change7d
+          : range === '30d'
+            ? change30d
+            : range === '90d'
+              ? change30d * 1.95
+              : change30d * 3.1;
+
+    holdingMeta.push({
+      holding: h,
+      latestPriceUsd,
+      rangeReturnPct,
+      phase: (idx + 1) * 0.85,
+    });
+  });
+
+  const portfolioChange24hUsd = Number((totalValueUsd - totalPrev24hUsd).toFixed(2));
+  const portfolioChange24hPct =
+    totalPrev24hUsd > 0
+      ? Number((((totalValueUsd - totalPrev24hUsd) / totalPrev24hUsd) * 100).toFixed(2))
+      : 0;
+
+  const spec = DEMO_RANGE_SPECS[range];
+  const startTs = nowMs - spec.spanMs;
+  const stepMs = spec.pointCount > 1 ? spec.spanMs / (spec.pointCount - 1) : spec.spanMs;
+
+  // Replay dated holdings quantities + deterministic per-asset historical price paths
+  const rawSeries: Array<{ timestamp: number; valueUsd: number; btcReturnPct: number }> = [];
+  for (let i = 0; i < spec.pointCount; i++) {
+    const t = spec.pointCount > 1 ? i / (spec.pointCount - 1) : 1;
+    const timestamp = Math.round(startTs + i * stepMs);
+    const envelope = Math.sin(Math.PI * t);
+    const easedProgress = t + 0.08 * Math.sin(Math.PI * 2 * t) * envelope;
+
+    let stepValueUsd = 0;
+    if (i === spec.pointCount - 1) {
+      stepValueUsd = totalValueUsd;
+    } else {
+      for (const meta of holdingMeta) {
+        const qtyAtTs =
+          range === 'all' || range === '90d'
+            ? computeHeldQuantityAtTimestamp(meta.holding, timestamp)
+            : meta.holding.quantity;
+        if (qtyAtTs <= 0) continue;
+
+        const startFactor = Math.max(0.35, 1 / (1 + meta.rangeReturnPct / 100));
+        const wave =
+          envelope *
+          (Math.sin(t * Math.PI * 3.5 + meta.phase) * 0.65 +
+            Math.cos(t * Math.PI * 7.0 - meta.phase * 0.6) * 0.35);
+        const priceFactor = startFactor + (1 - startFactor) * easedProgress + spec.waveAmp * wave;
+        stepValueUsd += qtyAtTs * meta.latestPriceUsd * Math.max(0.2, priceFactor);
+      }
+      if (stepValueUsd <= 0) {
+        stepValueUsd = totalValueUsd * (spec.startPortfolioScale + (1 - spec.startPortfolioScale) * easedProgress);
+      }
+    }
+
+    const btcWave =
+      envelope *
+      (Math.sin(t * Math.PI * 4.0 - 0.25) * 0.7 + Math.sin(t * Math.PI * 8.5 + 0.6) * 0.3);
+    const btcReturnPct =
+      i === 0
+        ? 0
+        : i === spec.pointCount - 1
+          ? spec.btcTotalReturnPct
+          : Number((spec.btcTotalReturnPct * easedProgress + spec.btcWaveAmp * btcWave).toFixed(2));
+
+    rawSeries.push({
+      timestamp,
+      valueUsd: Number(Math.max(1, stepValueUsd).toFixed(2)),
+      btcReturnPct,
+    });
+  }
+
+  const baseStartValue = rawSeries[0]?.valueUsd || Math.max(1, totalValueUsd);
+  const points: PortfolioAnalyticsPoint[] = rawSeries.map((pt, idx) => ({
+    timestamp: pt.timestamp,
+    portfolioValueUsd: pt.valueUsd,
+    portfolioReturnPct:
+      idx === 0
+        ? 0
+        : Number((((pt.valueUsd - baseStartValue) / baseStartValue) * 100).toFixed(2)),
+    btcReturnPct: pt.btcReturnPct,
+  }));
+
+  return {
+    range,
+    valuationMode: 'dated',
+    fxRatesToUsd,
+    points,
+    assetMetrics,
+    portfolioChange24hUsd,
+    portfolioChange24hPct,
+    warnings: [],
+    generatedAt: nowMs,
+  };
+}

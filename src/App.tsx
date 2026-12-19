@@ -7,6 +7,7 @@ import {
   signInWithGoogle,
   signOutUser,
 } from './firebase';
+import { authFetch } from './utils/authFetch';
 import {
   addCloudWatchlistSymbol,
   createCloudAlert,
@@ -131,6 +132,19 @@ import {
   saveLocalWorkspace,
 } from './utils/storage';
 import {
+  buildDemoMarketBriefPreview,
+  buildExitDemoUrl,
+  createDemoAlerts,
+  createDemoChartDrawingsFromBars,
+  createDemoCompareOverlays,
+  createDemoEmaSnapshots,
+  createDemoPortfolioHoldings,
+  createDemoQuotes,
+  createDemoStockMeta,
+  createDemoWorkspace,
+  isDemoMode,
+} from './utils/demoMode';
+import {
   COMPARE_OVERLAY_COLORS,
   inferRatioPricePrecision,
   isRatioSymbol,
@@ -158,10 +172,25 @@ interface PendingMergePayload {
 }
 
 function VinnieViewApp() {
-  const [workspace, setWorkspace] = useState<WorkspaceState>(() => loadLocalWorkspace());
-  const [portfolio, setPortfolio] = useState<PortfolioHolding[]>(() => loadLocalPortfolio());
-  const [alerts, setAlerts] = useState<PriceAlert[]>(() => loadLocalAlerts());
-  const [emaSnapshots, setEmaSnapshots] = useState<Record<string, EmaAlertSnapshot>>({});
+  const demoMode = useMemo(() => isDemoMode(), []);
+  const handleExitDemo = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.location.assign(buildExitDemoUrl(window.location.href));
+    }
+  }, []);
+
+  const [workspace, setWorkspace] = useState<WorkspaceState>(() =>
+    demoMode ? createDemoWorkspace() : loadLocalWorkspace()
+  );
+  const [portfolio, setPortfolio] = useState<PortfolioHolding[]>(() =>
+    demoMode ? createDemoPortfolioHoldings() : loadLocalPortfolio()
+  );
+  const [alerts, setAlerts] = useState<PriceAlert[]>(() =>
+    demoMode ? createDemoAlerts() : loadLocalAlerts()
+  );
+  const [emaSnapshots, setEmaSnapshots] = useState<Record<string, EmaAlertSnapshot>>(() =>
+    demoMode ? createDemoEmaSnapshots(createDemoAlerts(), createDemoQuotes()) : {}
+  );
   const [pushSubscription, setPushSubscription] = useState<PushSubscriptionRecord | null>(null);
   const [alertDraft, setAlertDraft] = useState<AlertDraft | null>(null);
   const [alertsOpen, setAlertsOpen] = useState(false);
@@ -176,19 +205,25 @@ function VinnieViewApp() {
   const [isMobileViewport, setIsMobileViewport] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 1024 : false
   );
-  const [mobileTab, setMobileTab] = useState<MobileTabId>('chart');
+  const [mobileTab, setMobileTab] = useState<MobileTabId>(() =>
+    demoMode ? 'portfolio' : 'chart'
+  );
 
   const [pairs, setPairs] = useState<MarketPair[]>([]);
   const [krakenPairs, setKrakenPairs] = useState<MarketPair[]>([]);
   const [kucoinPairs, setKucoinPairs] = useState<MarketPair[]>([]);
   const [okxPairs, setOkxPairs] = useState<MarketPair[]>([]);
   const [dexPairs, setDexPairs] = useState<Record<string, MarketPair>>({});
-  const [stockMeta, setStockMeta] = useState<Record<string, StockSearchResult>>({});
+  const [stockMeta, setStockMeta] = useState<Record<string, StockSearchResult>>(() =>
+    demoMode ? createDemoStockMeta() : {}
+  );
   const [resolvedPrecisions, setResolvedPrecisions] = useState<
     Record<string, { pricePrecision: number; volumePrecision: number }>
   >({});
   const [loadingPairs, setLoadingPairs] = useState(true);
-  const [quotes, setQuotes] = useState<Record<string, TickerQuote>>({});
+  const [quotes, setQuotes] = useState<Record<string, TickerQuote>>(() =>
+    demoMode ? createDemoQuotes() : {}
+  );
 
   const [activeTool, setActiveTool] = useState<DrawingToolId>('cursor');
   const [magnetMode, setMagnetMode] = useState<MagnetMode>('normal');
@@ -207,13 +242,14 @@ function VinnieViewApp() {
   const [indicatorsOpen, setIndicatorsOpen] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareOverlays, setCompareOverlays] = useState<CompareOverlayItem[]>(() =>
-    loadCompareOverlays()
+    demoMode ? createDemoCompareOverlays() : loadCompareOverlays()
   );
+  const demoAnchoredSymbolsRef = useRef<Set<string>>(new Set());
   const [indicatorSettingsTarget, setIndicatorSettingsTarget] = useState<IndicatorKey | null>(
     null
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [portfolioOpen, setPortfolioOpen] = useState(false);
+  const [portfolioOpen, setPortfolioOpen] = useState(() => demoMode);
   const [watchlistOpen, setWatchlistOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
@@ -854,24 +890,28 @@ function VinnieViewApp() {
     };
   }, [ratioTickerKey]);
 
-  // Persist workspace, portfolio, alerts & compare overlays to localStorage continuously
+  // Persist workspace, portfolio, alerts & compare overlays to localStorage continuously (disabled in ?demo=1)
   useEffect(() => {
+    if (demoMode) return;
     saveLocalWorkspace(workspace, {
       allowEmptyWatchlist: explicitEmptyWatchlistRef.current,
     });
-  }, [workspace]);
+  }, [demoMode, workspace]);
 
   useEffect(() => {
+    if (demoMode) return;
     saveLocalPortfolio(portfolio, { allowEmpty: explicitEmptyPortfolioRef.current });
-  }, [portfolio]);
+  }, [demoMode, portfolio]);
 
   useEffect(() => {
+    if (demoMode) return;
     saveLocalAlerts(alerts);
-  }, [alerts]);
+  }, [demoMode, alerts]);
 
   useEffect(() => {
+    if (demoMode) return;
     saveCompareOverlays(compareOverlays);
-  }, [compareOverlays]);
+  }, [demoMode, compareOverlays]);
 
   // Evaluate armed price alerts against live streaming quotes
   useEffect(() => {
@@ -990,7 +1030,11 @@ function VinnieViewApp() {
 
   useEffect(() => {
     const emaAlerts = alertsRef.current.filter((a) => isEmaAlert(a)).slice(0, 50);
-    if (emaAlerts.length === 0) {
+    if (demoMode) {
+      setEmaSnapshots(createDemoEmaSnapshots(emaAlerts, quotesRef.current));
+      return;
+    }
+    if (!user || emaAlerts.length === 0) {
       setEmaSnapshots({});
       return;
     }
@@ -998,11 +1042,12 @@ function VinnieViewApp() {
     let cancelled = false;
 
     const evaluateEmaAlerts = async () => {
+      if (!auth.currentUser) return;
       const currentList = alertsRef.current.filter((a) => isEmaAlert(a)).slice(0, 50);
       if (currentList.length === 0) return;
 
       try {
-        const res = await fetch('/api/alerts/ema-evaluate', {
+        const res = await authFetch('/api/alerts/ema-evaluate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1032,7 +1077,7 @@ function VinnieViewApp() {
             }),
           }),
         });
-        if (!res.ok || cancelled) return;
+        if (!res || !res.ok || cancelled) return;
 
         const payload = (await res.json()) as {
           snapshots?: Record<
@@ -1193,7 +1238,7 @@ function VinnieViewApp() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeEmaAlertsKey]);
+  }, [activeEmaAlertsKey, demoMode, user?.uid]);
 
   // Keep Starter-Tier background alert checker in sync with the signed-in user's alerts
   // and reconcile any alerts triggered by /api/cron/check-alerts back into Firestore.
@@ -1312,8 +1357,19 @@ function VinnieViewApp() {
     };
   }, [clearAllPendingWatchlistTimers]);
 
-  // Firebase Auth listener & initial Cloud Sync bootstrap
+  // Firebase Auth listener & initial Cloud Sync bootstrap (strictly disabled in ?demo=1)
   useEffect(() => {
+    if (demoMode) {
+      userRef.current = null;
+      authReadyRef.current = true;
+      cloudReadyUidRef.current = null;
+      setUser(null);
+      setAuthReady(true);
+      setCloudReadyUid(null);
+      setSaveStatus('local');
+      return;
+    }
+
     let retryTimer: number | null = null;
     let onlineHandler: (() => void) | null = null;
 
@@ -1550,7 +1606,7 @@ function VinnieViewApp() {
       clearBootstrapRetry();
       unsub();
     };
-  }, [clearAllPendingWatchlistTimers]);
+  }, [demoMode, clearAllPendingWatchlistTimers]);
 
   // Live cross-device Firestore listener for workspace metadata
   useEffect(() => {
@@ -1948,15 +2004,19 @@ function VinnieViewApp() {
       const now = Date.now();
       const nextPreview: WorkspaceState = { ...updater(workspaceRef.current), updatedAt: now };
       workspaceRef.current = nextPreview;
-      saveLocalWorkspace(nextPreview, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+      if (!demoMode) {
+        saveLocalWorkspace(nextPreview, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+      }
       setWorkspace((prev) => {
         const next: WorkspaceState = { ...updater(prev), updatedAt: now };
         workspaceRef.current = next;
         return next;
       });
-      scheduleCloudMetaSave();
+      if (!demoMode) {
+        scheduleCloudMetaSave();
+      }
     },
-    [scheduleCloudMetaSave]
+    [demoMode, scheduleCloudMetaSave]
   );
 
   const updatePortfolio = useCallback(
@@ -1964,11 +2024,15 @@ function VinnieViewApp() {
       const next = sanitizeHoldingsList(updater(portfolioRef.current));
       explicitEmptyPortfolioRef.current = next.length === 0;
       portfolioRef.current = next;
-      saveLocalPortfolio(next, { allowEmpty: explicitEmptyPortfolioRef.current });
+      if (!demoMode) {
+        saveLocalPortfolio(next, { allowEmpty: explicitEmptyPortfolioRef.current });
+      }
       setPortfolio(next);
-      scheduleCloudPortfolioSave();
+      if (!demoMode) {
+        scheduleCloudPortfolioSave();
+      }
     },
-    [scheduleCloudPortfolioSave]
+    [demoMode, scheduleCloudPortfolioSave]
   );
 
   const registerAssetMeta = useCallback(
@@ -2446,7 +2510,9 @@ function VinnieViewApp() {
         updatedAt: now,
       };
       workspaceRef.current = nextPreview;
-      saveLocalWorkspace(nextPreview, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+      if (!demoMode) {
+        saveLocalWorkspace(nextPreview, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+      }
       setWorkspace((prev) => {
         const next: WorkspaceState = {
           ...prev,
@@ -2456,9 +2522,11 @@ function VinnieViewApp() {
         workspaceRef.current = next;
         return next;
       });
-      scheduleCloudDisplaySave(cleanDisplay);
+      if (!demoMode) {
+        scheduleCloudDisplaySave(cleanDisplay);
+      }
     },
-    [scheduleCloudDisplaySave]
+    [demoMode, scheduleCloudDisplaySave]
   );
 
   const handleMarketBriefChange = useCallback((brief: MarketBriefSettings) => {
@@ -2470,7 +2538,9 @@ function VinnieViewApp() {
       updatedAt: now,
     };
     workspaceRef.current = next;
-    saveLocalWorkspace(next, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+    if (!demoMode) {
+      saveLocalWorkspace(next, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+    }
     setWorkspace((prev) => {
       const updated: WorkspaceState = {
         ...prev,
@@ -2572,7 +2642,9 @@ function VinnieViewApp() {
       updatedAt: now,
     };
     workspaceRef.current = nextPreview;
-    saveLocalWorkspace(nextPreview, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+    if (!demoMode) {
+      saveLocalWorkspace(nextPreview, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+    }
     setWorkspace((curr) => {
       const next: WorkspaceState = {
         ...curr,
@@ -2671,7 +2743,9 @@ function VinnieViewApp() {
         updatedAt: now,
       };
       workspaceRef.current = next;
-      saveLocalWorkspace(next);
+      if (!demoMode) {
+        saveLocalWorkspace(next);
+      }
       setWorkspace((prev) => {
         const res = appendWatchlistSymbol(prev.watchlist, normalized);
         const updated: WorkspaceState = {
@@ -2766,7 +2840,9 @@ function VinnieViewApp() {
         updatedAt: now,
       };
       workspaceRef.current = next;
-      saveLocalWorkspace(next, { allowEmptyWatchlist: isExplicitEmpty });
+      if (!demoMode) {
+        saveLocalWorkspace(next, { allowEmptyWatchlist: isExplicitEmpty });
+      }
       setWorkspace((curr) => {
         const filtered = removeWatchlistSymbol(curr.watchlist, symbol);
         const currFlags = curr.watchlistFlags ? { ...curr.watchlistFlags } : undefined;
@@ -2830,7 +2906,9 @@ function VinnieViewApp() {
         updatedAt: now,
       };
       workspaceRef.current = next;
-      saveLocalWorkspace(next, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+      if (!demoMode) {
+        saveLocalWorkspace(next, { allowEmptyWatchlist: explicitEmptyWatchlistRef.current });
+      }
       setWorkspace((curr) => {
         const updated: WorkspaceState = {
           ...curr,
@@ -2904,7 +2982,9 @@ function VinnieViewApp() {
         updatedAt: now,
       };
       workspaceRef.current = next;
-      saveLocalWorkspace(next);
+      if (!demoMode) {
+        saveLocalWorkspace(next);
+      }
       setWorkspace((curr) => {
         if (
           fromIndex < 0 ||
@@ -3077,6 +3157,10 @@ function VinnieViewApp() {
   }, []);
 
   const handleSignIn = useCallback(async () => {
+    if (demoMode) {
+      handleExitDemo();
+      return;
+    }
     setAuthError(null);
     try {
       await signInWithGoogle();
@@ -3085,7 +3169,7 @@ function VinnieViewApp() {
       setAuthError(msg);
       setSettingsOpen(true);
     }
-  }, []);
+  }, [demoMode, handleExitDemo]);
 
   const handleSignOut = useCallback(async () => {
     setAuthError(null);
@@ -3101,6 +3185,12 @@ function VinnieViewApp() {
     ok: boolean;
     message: string;
   }> => {
+    if (demoMode) {
+      return {
+        ok: true,
+        message: 'Demo preview: simulated Telegram test alert ready (no external message sent).',
+      };
+    }
     const currentUser = userRef.current;
     if (!currentUser) {
       return { ok: false, message: 'Sign in first to send a test Telegram alert.' };
@@ -3137,12 +3227,22 @@ function VinnieViewApp() {
           err instanceof Error ? err.message : 'Network error sending test Telegram alert.',
       };
     }
-  }, []);
+  }, [demoMode]);
 
   const handleSendBriefNow = useCallback(
     async (
       settingsOverride?: MarketBriefSettings
     ): Promise<{ ok: boolean; message: string }> => {
+      if (demoMode) {
+        const activeSettings = sanitizeMarketBriefSettings(
+          settingsOverride ?? workspaceRef.current.marketBrief
+        );
+        const aiNote = activeSettings.includeAiRecap ? ' with demo AI recap' : '';
+        return {
+          ok: true,
+          message: `Demo preview generated${aiNote} below (no Telegram or API call sent).`,
+        };
+      }
       const currentUser = userRef.current;
       if (!currentUser) {
         return { ok: false, message: 'Sign in first to send a Market Brief preview.' };
@@ -3222,7 +3322,49 @@ function VinnieViewApp() {
         };
       }
     },
-    []
+    [demoMode]
+  );
+
+  const demoBriefPreview = useMemo(
+    () =>
+      demoMode
+        ? buildDemoMarketBriefPreview(
+            sanitizeMarketBriefSettings(workspace.marketBrief),
+            portfolio,
+            alerts,
+            quotes
+          )
+        : null,
+    [demoMode, workspace.marketBrief, portfolio, alerts, quotes]
+  );
+
+  const handleInitialBarsLoaded = useCallback(
+    (loadedSymbol: string, bars: OhlcBar[]) => {
+      if (!demoMode) return;
+      if (loadedSymbol !== 'BTCUSDT') return;
+      if (demoAnchoredSymbolsRef.current.has(loadedSymbol)) return;
+
+      const existing = workspaceRef.current.drawingsBySymbol[loadedSymbol] ?? [];
+      if (existing.length > 0 && !existing.every((d) => d.id.startsWith('demo_draw_'))) {
+        demoAnchoredSymbolsRef.current.add(loadedSymbol);
+        return;
+      }
+
+      const anchored = createDemoChartDrawingsFromBars(bars, loadedSymbol);
+      if (anchored.length === 0) return;
+
+      demoAnchoredSymbolsRef.current.add(loadedSymbol);
+      setWorkspace((prev) => ({
+        ...prev,
+        drawingsBySymbol: {
+          ...prev.drawingsBySymbol,
+          [loadedSymbol]: anchored,
+        },
+        updatedAt: Date.now(),
+      }));
+      setDrawingsRevision((r) => r + 1);
+    },
+    [demoMode]
   );
 
   const handleDismissLocalMerge = useCallback(() => {
@@ -3672,6 +3814,7 @@ function VinnieViewApp() {
             onSelectInterval={handleSelectInterval}
             onLatestBar={handleLatestBar}
             onActiveBarsSummary={setActiveBarsSummary}
+            onInitialBarsLoaded={demoMode ? handleInitialBarsLoaded : undefined}
             onResolvedPrecision={handleResolvedPrecision}
             onCreateAlertAtPrice={handleCreateAlertAtPrice}
             onCreateEmaAlert={handleCreateEmaAlert}
@@ -3705,6 +3848,8 @@ function VinnieViewApp() {
             onUpdateHolding={handleUpdateHolding}
             onDeleteHolding={handleDeleteHolding}
             onOpenChart={(sym) => handleSelectSymbol(sym)}
+            demoMode={demoMode}
+            onExitDemo={handleExitDemo}
             onClose={() => {
               setPortfolioOpen(false);
               setMobileTab('chart');
@@ -3768,6 +3913,7 @@ function VinnieViewApp() {
             onUpdatePushSubscription={handleUpdatePushSubscription}
             onSendTestTelegram={handleSendTestTelegram}
             onOpenSignIn={handleSignIn}
+            demoMode={demoMode}
           />
         )}
 
@@ -3839,6 +3985,7 @@ function VinnieViewApp() {
           onUpdatePushSubscription={handleUpdatePushSubscription}
           onSendTestTelegram={handleSendTestTelegram}
           onOpenSignIn={handleSignIn}
+          demoMode={demoMode}
         />
       )}
 
@@ -3892,6 +4039,8 @@ function VinnieViewApp() {
         onUpdateMarketBrief={handleMarketBriefChange}
         onSendBriefNow={handleSendBriefNow}
         onClose={() => setSettingsOpen(false)}
+        demoMode={demoMode}
+        demoBriefPreview={demoBriefPreview}
       />
     </div>
   );

@@ -58,4 +58,6 @@ test('firestore.rules enforces strict owner isolation while allowing flexible wo
   // Ensure no rigid key allowlists block Display & Typography or future workspace preference fields
   assert.doesNotMatch(rulesContent, /affectedKeys\(\)\.hasOnly\(/);
   assert.doesNotMatch(rulesContent, /\.keys\(\)\.hasOnly\(/);
+  // Ensure the broad wildcard subcollection catch-all rule has been removed
+  assert.doesNotMatch(rulesContent, /match\s+\/\{subcollection\}\/\{docId\}/);
 });

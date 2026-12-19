@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { Lock } from 'lucide-react';
 import {
   Area,
   AreaChart,
@@ -33,6 +34,8 @@ interface PortfolioChartsProps {
   dexPairs: Record<string, MarketPair>;
   loading: boolean;
   error: string | null;
+  authRequired?: boolean;
+  onSignIn?: () => void;
   privacyMode: boolean;
   hasHoldings: boolean;
   onOpenChart: (symbol: string) => void;
@@ -173,6 +176,8 @@ export function PortfolioCharts({
   dexPairs,
   loading,
   error,
+  authRequired = false,
+  onSignIn,
   privacyMode,
   hasHoldings,
   onOpenChart,
@@ -390,6 +395,26 @@ export function PortfolioCharts({
                 ))}
               </div>
             </div>
+          ) : authRequired && points.length === 0 ? (
+            <div
+              data-testid="portfolio-analytics-signin-required"
+              className="flex h-full flex-col items-center justify-center rounded border border-[#2a2e39] bg-[#131722]/60 px-4 text-center"
+            >
+              <Lock className="mb-2 h-5 w-5 text-[#5b8cff]" />
+              <div className="text-xs font-semibold text-white">Sign in required</div>
+              <p className="mt-1 max-w-xs text-[11px] leading-relaxed text-[#868993]">
+                Sign in with Google to load historical portfolio curves and benchmark analytics.
+              </p>
+              {onSignIn && (
+                <button
+                  type="button"
+                  onClick={onSignIn}
+                  className="mt-3 rounded border border-[#2962ff]/60 bg-[#2962ff]/20 px-3 py-1.5 text-[11px] font-medium text-[#5b8cff] transition-colors hover:bg-[#2962ff]/30 hover:text-white"
+                >
+                  Sign in with Google
+                </button>
+              )}
+            </div>
           ) : loading && points.length === 0 ? (
             <div className="flex h-full flex-col justify-between py-2">
               <div className="h-full w-full animate-pulse rounded bg-[#131722]" />
@@ -485,6 +510,11 @@ export function PortfolioCharts({
           {!hasHoldings ? (
             <div className="flex h-full items-center justify-center rounded border border-dashed border-[#1e222d] text-xs text-[#5d606b]">
               Benchmark unlocks once holdings are added.
+            </div>
+          ) : authRequired && points.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center rounded border border-[#2a2e39] bg-[#131722]/60 px-4 text-center text-xs text-[#868993]">
+              <Lock className="mb-1.5 h-4 w-4 text-[#5b8cff]" />
+              <span>Sign in to view BTC benchmark</span>
             </div>
           ) : loading && points.length === 0 ? (
             <div className="h-full w-full animate-pulse rounded bg-[#131722]" />
