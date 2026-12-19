@@ -1,8 +1,25 @@
-import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import {
+  ALERT_ID_REGEX,
+  MAX_ALERTS_PER_USER,
+  MAX_BRIEF_PORTFOLIO_ITEMS,
+  MAX_BRIEF_WATCHLIST_ITEMS,
+  fetchAlertMirrorFromFirestore,
+  fetchBriefMirrorFromFirestore,
+  fetchUserFirestoreAlertsViaRest,
+  markFirestoreAlertTriggeredViaRest,
+  patchAlertMirrorInFirestore,
+  patchBriefMirrorInFirestore,
+  verifyFirebaseIdToken,
+  type MirrorAlertEntry,
+  type ServerAlertRecord,
+  type ServerBriefSnapshot,
+  type ServerTriggeredRecord,
+  type VerifiedFirebaseUser,
+} from './server/firestoreRest.ts';
 import {
   ALERT_OUTLIER_DEVIATION_THRESHOLD,
   ALERT_SPOT_REJECTION_COOLDOWN_MS,
@@ -3183,64 +3200,8 @@ function sanitizeAnalyticsHoldingsBody(raw: unknown): PortfolioAnalyticsHoldingI
 // Background Price Alert Checker (Starter-Tier Zero-IAM) & Telegram Delivery
 // ============================================================================
 
-interface FirebaseAppletClientConfig {
-  projectId: string;
-  apiKey: string;
-  firestoreDatabaseId: string;
-}
-
-interface VerifiedFirebaseUser {
-  uid: string;
-  email: string | null;
-  idToken: string;
-}
-
-interface ServerAlertRecord {
-  id: string;
-  ownerId: string;
-  symbol: string;
-  source: CronAlertSource;
-  alertType: CronAlertType;
-  condition: CronAlertCondition;
-  targetPrice: number;
-  emaPeriod?: number;
-  emaTimeframe?: CronAlertTimeframe;
-  emaTriggerOn?: CronAlertTriggerOn;
-  withinPct?: number;
-  note?: string;
-  active: boolean;
-  triggeredAt: number | null;
-  createdAt?: number;
-  fromFirestoreRest?: boolean;
-  fromMirror?: boolean;
-  idToken?: string;
-}
-
-interface ServerTriggeredRecord {
-  id: string;
-  triggeredAt: number;
-  triggeredPrice: number;
-  triggeredEmaValue?: number;
-}
-
-interface MirrorAlertEntry {
-  id: string;
-  symbol: string;
-  source: CronAlertSource;
-  alertType: CronAlertType;
-  condition: CronAlertCondition;
-  targetPrice: number;
-  emaPeriod?: number;
-  emaTimeframe?: CronAlertTimeframe;
-  emaTriggerOn?: CronAlertTriggerOn;
-  withinPct?: number;
-  createdAt: number;
-}
-
-const ALERT_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const ALERT_SYMBOL_FALLBACK_REGEX = /^[a-zA-Z0-9._/\-^=!$]{1,32}$/;
 const MAX_SYNCED_USERS = 500;
-const MAX_ALERTS_PER_USER = 100;
 const MIRROR_OWNER_BUCKET = '__mirror__';
 const RECENT_TELEGRAM_DEDUP_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
@@ -3274,27 +3235,6 @@ function markAlertSpotRejectionCooldown(alertId: string, nowMs = Date.now()): vo
   }
   serverAlertSpotRejectionCooldown.set(alertId, nowMs + ALERT_SPOT_REJECTION_COOLDOWN_MS);
 }
-
-function loadFirebaseAppletClientConfig(): FirebaseAppletClientConfig | null {
-  try {
-    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
-    if (!fs.existsSync(configPath)) return null;
-    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
-    const projectId = typeof raw.projectId === 'string' ? raw.projectId.trim() : '';
-    const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
-    const firestoreDatabaseId =
-      typeof raw.firestoreDatabaseId === 'string' && raw.firestoreDatabaseId.trim()
-        ? raw.firestoreDatabaseId.trim()
-        : '(default)';
-    if (!projectId || !apiKey) return null;
-    return { projectId, apiKey, firestoreDatabaseId };
-  } catch (err) {
-    console.error('[alerts] Failed to read firebase-applet-config.json:', err);
-    return null;
-  }
-}
-
-const firebaseAppletConfig = loadFirebaseAppletClientConfig();
 
 function isValidServerAlertSymbol(symbol: string): boolean {
   const trimmed = symbol.trim();
@@ -3434,46 +3374,6 @@ async function requireAuthorizedUser(
   return authUser!;
 }
 
-function extractBearerToken(req: express.Request): string | null {
-  const authHeader = req.header('authorization') ?? '';
-  if (!authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
-  if (token.length < 20 || token.length > 4096) return null;
-  return token;
-}
-
-async function verifyFirebaseIdToken(req: express.Request): Promise<VerifiedFirebaseUser | null> {
-  const idToken = extractBearerToken(req);
-  if (!idToken || !firebaseAppletConfig) return null;
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const url = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
-      firebaseAppletConfig.apiKey
-    )}`;
-    const response = await fetch(url, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken }),
-    });
-    if (!response.ok) return null;
-    const json = (await response.json()) as {
-      users?: Array<{ localId?: string; email?: string }>;
-    };
-    const user = Array.isArray(json.users) ? json.users[0] : null;
-    const uid = typeof user?.localId === 'string' ? user.localId.trim() : '';
-    if (!uid || !ALERT_ID_REGEX.test(uid)) return null;
-    const email = typeof user?.email === 'string' ? user.email.trim() : null;
-    return { uid, email, idToken };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
 async function sendTelegramMessage(
   htmlText: string
 ): Promise<{ ok: boolean; configured: boolean; error?: string }> {
@@ -3544,272 +3444,6 @@ function claimTelegramDeliverySlot(dedupKey: string): boolean {
   return true;
 }
 
-function readFirestoreFieldString(fields: Record<string, unknown>, key: string): string | null {
-  const raw = fields[key] as { stringValue?: unknown } | undefined;
-  return typeof raw?.stringValue === 'string' ? raw.stringValue : null;
-}
-
-function readFirestoreFieldBool(fields: Record<string, unknown>, key: string): boolean | null {
-  const raw = fields[key] as { booleanValue?: unknown } | undefined;
-  return typeof raw?.booleanValue === 'boolean' ? raw.booleanValue : null;
-}
-
-function readFirestoreFieldNumber(fields: Record<string, unknown>, key: string): number | null {
-  const raw = fields[key] as { doubleValue?: unknown; integerValue?: unknown } | undefined;
-  if (typeof raw?.doubleValue === 'number' && Number.isFinite(raw.doubleValue)) {
-    return raw.doubleValue;
-  }
-  if (typeof raw?.integerValue === 'string' || typeof raw?.integerValue === 'number') {
-    const n = Number(raw.integerValue);
-    if (Number.isFinite(n)) return n;
-  }
-  return null;
-}
-
-function readFirestoreFieldTriggeredAt(fields: Record<string, unknown>): number | null {
-  const raw = fields.triggeredAt as
-    | { nullValue?: unknown; timestampValue?: unknown; integerValue?: unknown; doubleValue?: unknown }
-    | undefined;
-  if (!raw || raw.nullValue !== undefined) return null;
-  if (typeof raw.timestampValue === 'string') {
-    const parsed = Date.parse(raw.timestampValue);
-    return Number.isFinite(parsed) ? parsed : Date.now();
-  }
-  const numeric = readFirestoreFieldNumber(fields, 'triggeredAt');
-  return numeric !== null && numeric >= 0 ? Math.trunc(numeric) : null;
-}
-
-async function fetchUserFirestoreAlertsViaRest(
-  uid: string,
-  idToken: string
-): Promise<ServerAlertRecord[]> {
-  if (!firebaseAppletConfig) return [];
-  const { projectId, firestoreDatabaseId } = firebaseAppletConfig;
-  const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-    projectId
-  )}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents`;
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const response = await fetch(`${baseUrl}/users/${encodeURIComponent(uid)}:runQuery`, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        structuredQuery: {
-          from: [{ collectionId: 'alerts' }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath: 'ownerId' },
-              op: 'EQUAL',
-              value: { stringValue: uid },
-            },
-          },
-          limit: MAX_ALERTS_PER_USER,
-        },
-      }),
-    });
-
-    if (!response.ok) {
-      console.error('[cron] Firestore REST alerts query failed:', response.status);
-      return [];
-    }
-
-    const rows = (await response.json()) as Array<{
-      document?: { name?: string; fields?: Record<string, unknown> };
-    }>;
-    if (!Array.isArray(rows)) return [];
-
-    const alerts: ServerAlertRecord[] = [];
-    for (const row of rows) {
-      const docName = row?.document?.name;
-      const fields = row?.document?.fields;
-      if (!docName || !fields) continue;
-      const alertId = docName.split('/').pop() ?? '';
-      if (!ALERT_ID_REGEX.test(alertId)) continue;
-
-      const active = readFirestoreFieldBool(fields, 'active');
-      const triggered = readFirestoreFieldBool(fields, 'triggered');
-      const triggeredAt = readFirestoreFieldTriggeredAt(fields);
-      if (active !== true || triggered === true || triggeredAt !== null) continue;
-
-      const symbol = readFirestoreFieldString(fields, 'symbol')?.trim() ?? '';
-      const rawAlertType = readFirestoreFieldString(fields, 'alertType');
-      const rawCondition = readFirestoreFieldString(fields, 'condition') ?? '';
-      const targetPrice = readFirestoreFieldNumber(fields, 'targetPrice') ?? 0;
-      const note = readFirestoreFieldString(fields, 'note')?.trim() ?? undefined;
-      const createdAtField = fields.createdAt as
-        | { timestampValue?: unknown; integerValue?: unknown; doubleValue?: unknown }
-        | undefined;
-      let createdAt = Date.now();
-      if (typeof createdAtField?.timestampValue === 'string') {
-        const parsed = Date.parse(createdAtField.timestampValue);
-        if (Number.isFinite(parsed) && parsed > 0) createdAt = parsed;
-      } else {
-        const numCreated = readFirestoreFieldNumber(fields, 'createdAt');
-        if (numCreated !== null && numCreated > 0) createdAt = Math.trunc(numCreated);
-      }
-
-      if (!isValidServerAlertSymbol(symbol)) continue;
-
-      const isEma = rawAlertType === 'ema' || isCronEmaCondition(rawCondition);
-      if (isEma) {
-        if (!isCronEmaCondition(rawCondition)) continue;
-        const emaPeriodRaw = readFirestoreFieldNumber(fields, 'emaPeriod');
-        const emaPeriod = emaPeriodRaw !== null ? Math.trunc(emaPeriodRaw) : NaN;
-        if (!Number.isFinite(emaPeriod) || emaPeriod < 2 || emaPeriod > 500) continue;
-        const tfRaw = readFirestoreFieldString(fields, 'emaTimeframe') ?? '1d';
-        const emaTimeframe: CronAlertTimeframe = isCronAlertTimeframe(tfRaw) ? tfRaw : '1d';
-        const trigRaw = readFirestoreFieldString(fields, 'emaTriggerOn');
-        const emaTriggerOn: CronAlertTriggerOn = trigRaw === 'live_price' ? 'live_price' : 'candle_close';
-        const withinRaw = readFirestoreFieldNumber(fields, 'withinPct');
-        const withinPct =
-          rawCondition === 'within_pct'
-            ? withinRaw !== null && withinRaw >= 0.05 && withinRaw <= 25
-              ? Number(withinRaw.toFixed(2))
-              : 1
-            : undefined;
-
-        alerts.push({
-          id: alertId,
-          ownerId: uid,
-          symbol,
-          source: resolveServerAlertSource(symbol),
-          alertType: 'ema',
-          condition: rawCondition,
-          targetPrice: Number.isFinite(targetPrice) && targetPrice >= 0 ? targetPrice : 0,
-          emaPeriod,
-          emaTimeframe,
-          emaTriggerOn,
-          ...(withinPct !== undefined ? { withinPct } : {}),
-          ...(note ? { note: note.slice(0, 200) } : {}),
-          active: true,
-          triggeredAt: null,
-          createdAt,
-          fromFirestoreRest: true,
-          idToken,
-        });
-        continue;
-      }
-
-      if (!isCronStaticCondition(rawCondition)) continue;
-      if (!Number.isFinite(targetPrice) || targetPrice <= 0) continue;
-
-      alerts.push({
-        id: alertId,
-        ownerId: uid,
-        symbol,
-        source: resolveServerAlertSource(symbol),
-        alertType: 'price',
-        condition: rawCondition,
-        targetPrice,
-        ...(note ? { note: note.slice(0, 200) } : {}),
-        active: true,
-        triggeredAt: null,
-        createdAt,
-        fromFirestoreRest: true,
-        idToken,
-      });
-    }
-    return alerts;
-  } catch (err) {
-    console.error('[cron] Firestore REST alerts query error:', err);
-    return [];
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function markFirestoreAlertTriggeredViaRest(
-  uid: string,
-  alertId: string,
-  idToken: string,
-  computedEmaValue?: number
-): Promise<boolean> {
-  if (!firebaseAppletConfig) return false;
-  const { projectId, firestoreDatabaseId } = firebaseAppletConfig;
-  const docPath = `projects/${projectId}/databases/${firestoreDatabaseId}/documents/users/${uid}/alerts/${alertId}`;
-  const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-    projectId
-  )}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents:commit`;
-
-  const fields: Record<string, unknown> = {
-    active: { booleanValue: false },
-    triggered: { booleanValue: true },
-  };
-  const fieldPaths = ['active', 'triggered'];
-  if (typeof computedEmaValue === 'number' && Number.isFinite(computedEmaValue) && computedEmaValue > 0) {
-    fields.targetPrice = { doubleValue: computedEmaValue };
-    fields.lastEmaValue = { doubleValue: computedEmaValue };
-    fieldPaths.push('targetPrice', 'lastEmaValue');
-  }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const response = await fetch(commitUrl, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        writes: [
-          {
-            update: {
-              name: docPath,
-              fields,
-            },
-            updateMask: {
-              fieldPaths,
-            },
-            updateTransforms: [
-              { fieldPath: 'triggeredAt', setToServerValue: 'REQUEST_TIME' },
-              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-            ],
-          },
-        ],
-      }),
-    });
-    if (!response.ok) {
-      console.error('[cron] Firestore REST trigger commit failed:', response.status);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('[cron] Firestore REST trigger commit error:', err);
-    return false;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-function getAlertMirrorKey(): string | null {
-  const secret = process.env.CRON_SECRET?.trim() ?? '';
-  if (!secret) return null;
-  return crypto
-    .createHash('sha256')
-    .update(`vinnieview-alert-mirror-v1:${secret}`, 'utf8')
-    .digest('hex');
-}
-
-function getAlertMirrorDocumentUrl(): string | null {
-  if (!firebaseAppletConfig) return null;
-  const mirrorKey = getAlertMirrorKey();
-  if (!mirrorKey) return null;
-  const { projectId, firestoreDatabaseId } = firebaseAppletConfig;
-  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-    projectId
-  )}/databases/${encodeURIComponent(
-    firestoreDatabaseId
-  )}/documents/alertMirrors/${mirrorKey}`;
-}
-
 function buildMirrorAlertListFromMemory(): MirrorAlertEntry[] {
   const seen = new Set<string>();
   const list: MirrorAlertEntry[] = [];
@@ -3861,223 +3495,6 @@ function buildMirrorTriggeredListFromMemory(): ServerTriggeredRecord[] {
     .slice(0, MAX_ALERTS_PER_USER);
 }
 
-async function fetchAlertMirrorFromFirestore(): Promise<{
-  alerts: MirrorAlertEntry[];
-  triggered: ServerTriggeredRecord[];
-} | null> {
-  const mirrorUrl = getAlertMirrorDocumentUrl();
-  if (!mirrorUrl) return null;
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const response = await fetch(mirrorUrl, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (response.status === 404) {
-      return { alerts: [], triggered: [] };
-    }
-    if (!response.ok) {
-      console.error('[cron] Firestore mirror GET failed:', response.status);
-      return null;
-    }
-
-    const doc = (await response.json()) as {
-      fields?: {
-        alerts?: { arrayValue?: { values?: Array<{ mapValue?: { fields?: Record<string, unknown> } }> } };
-        triggered?: { arrayValue?: { values?: Array<{ mapValue?: { fields?: Record<string, unknown> } }> } };
-      };
-    };
-
-    const alerts: MirrorAlertEntry[] = [];
-    const rawAlerts = doc?.fields?.alerts?.arrayValue?.values ?? [];
-    for (const entry of rawAlerts) {
-      const f = entry?.mapValue?.fields;
-      if (!f) continue;
-      const id = readFirestoreFieldString(f, 'id')?.trim() ?? '';
-      const symbol = readFirestoreFieldString(f, 'symbol')?.trim() ?? '';
-      const rawAlertType = readFirestoreFieldString(f, 'alertType');
-      const rawCondition = readFirestoreFieldString(f, 'condition') ?? '';
-      const targetPrice = readFirestoreFieldNumber(f, 'targetPrice') ?? 0;
-      const createdAt = readFirestoreFieldNumber(f, 'createdAt') ?? Date.now();
-      if (!ALERT_ID_REGEX.test(id)) continue;
-      if (!isValidServerAlertSymbol(symbol)) continue;
-
-      const isEma = rawAlertType === 'ema' || isCronEmaCondition(rawCondition);
-      if (isEma) {
-        if (!isCronEmaCondition(rawCondition)) continue;
-        const emaPeriodRaw = readFirestoreFieldNumber(f, 'emaPeriod');
-        const emaPeriod = emaPeriodRaw !== null ? Math.trunc(emaPeriodRaw) : NaN;
-        if (!Number.isFinite(emaPeriod) || emaPeriod < 2 || emaPeriod > 500) continue;
-        const tfRaw = readFirestoreFieldString(f, 'emaTimeframe') ?? '1d';
-        const emaTimeframe: CronAlertTimeframe = isCronAlertTimeframe(tfRaw) ? tfRaw : '1d';
-        const trigRaw = readFirestoreFieldString(f, 'emaTriggerOn');
-        const emaTriggerOn: CronAlertTriggerOn =
-          trigRaw === 'live_price' ? 'live_price' : 'candle_close';
-        const withinRaw = readFirestoreFieldNumber(f, 'withinPct');
-        const withinPct =
-          rawCondition === 'within_pct'
-            ? withinRaw !== null && withinRaw >= 0.05 && withinRaw <= 25
-              ? Number(withinRaw.toFixed(2))
-              : 1
-            : undefined;
-
-        alerts.push({
-          id,
-          symbol,
-          source: resolveServerAlertSource(symbol),
-          alertType: 'ema',
-          condition: rawCondition,
-          targetPrice: Number.isFinite(targetPrice) && targetPrice >= 0 ? targetPrice : 0,
-          emaPeriod,
-          emaTimeframe,
-          emaTriggerOn,
-          ...(withinPct !== undefined ? { withinPct } : {}),
-          createdAt: Math.trunc(createdAt),
-        });
-        if (alerts.length >= MAX_ALERTS_PER_USER) break;
-        continue;
-      }
-
-      if (!isCronStaticCondition(rawCondition)) continue;
-      if (!Number.isFinite(targetPrice) || targetPrice <= 0) continue;
-      alerts.push({
-        id,
-        symbol,
-        source: resolveServerAlertSource(symbol),
-        alertType: 'price',
-        condition: rawCondition,
-        targetPrice,
-        createdAt: Math.trunc(createdAt),
-      });
-      if (alerts.length >= MAX_ALERTS_PER_USER) break;
-    }
-
-    const triggered: ServerTriggeredRecord[] = [];
-    const rawTriggered = doc?.fields?.triggered?.arrayValue?.values ?? [];
-    for (const entry of rawTriggered) {
-      const f = entry?.mapValue?.fields;
-      if (!f) continue;
-      const id = readFirestoreFieldString(f, 'id')?.trim() ?? '';
-      const triggeredAt = readFirestoreFieldNumber(f, 'triggeredAt');
-      const triggeredPrice = readFirestoreFieldNumber(f, 'triggeredPrice');
-      const triggeredEmaValue = readFirestoreFieldNumber(f, 'triggeredEmaValue');
-      if (!ALERT_ID_REGEX.test(id)) continue;
-      if (triggeredAt === null || triggeredAt < 0) continue;
-      if (triggeredPrice === null || triggeredPrice <= 0) continue;
-      triggered.push({
-        id,
-        triggeredAt: Math.trunc(triggeredAt),
-        triggeredPrice,
-        ...(triggeredEmaValue !== null && triggeredEmaValue > 0 ? { triggeredEmaValue } : {}),
-      });
-      if (triggered.length >= MAX_ALERTS_PER_USER) break;
-    }
-
-    return { alerts, triggered };
-  } catch (err) {
-    console.error('[cron] Firestore mirror GET error:', err);
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function patchAlertMirrorInFirestore(
-  alerts: MirrorAlertEntry[],
-  triggered: ServerTriggeredRecord[]
-): Promise<boolean> {
-  const mirrorUrl = getAlertMirrorDocumentUrl();
-  if (!mirrorUrl) return false;
-
-  const trimmedAlerts = alerts.slice(0, MAX_ALERTS_PER_USER);
-  const trimmedTriggered = triggered.slice(0, MAX_ALERTS_PER_USER);
-  const now = Date.now();
-
-  const patchUrl =
-    `${mirrorUrl}?updateMask.fieldPaths=alerts` +
-    `&updateMask.fieldPaths=triggered` +
-    `&updateMask.fieldPaths=updatedAt`;
-
-  const body = {
-    fields: {
-      alerts: {
-        arrayValue: {
-          values: trimmedAlerts.map((a) => {
-            const fields: Record<string, unknown> = {
-              id: { stringValue: a.id },
-              symbol: { stringValue: a.symbol },
-              source: { stringValue: a.source },
-              alertType: { stringValue: a.alertType },
-              condition: { stringValue: a.condition },
-              targetPrice: { doubleValue: a.targetPrice },
-              createdAt: { integerValue: String(Math.trunc(a.createdAt)) },
-            };
-            if (a.alertType === 'ema' && typeof a.emaPeriod === 'number') {
-              fields.emaPeriod = { integerValue: String(Math.trunc(a.emaPeriod)) };
-              fields.emaTimeframe = { stringValue: a.emaTimeframe ?? '1d' };
-              fields.emaTriggerOn = { stringValue: a.emaTriggerOn ?? 'candle_close' };
-              if (a.condition === 'within_pct' && typeof a.withinPct === 'number') {
-                fields.withinPct = { doubleValue: a.withinPct };
-              }
-            }
-            return { mapValue: { fields } };
-          }),
-        },
-      },
-      triggered: {
-        arrayValue: {
-          values: trimmedTriggered.map((t) => {
-            const fields: Record<string, unknown> = {
-              id: { stringValue: t.id },
-              triggeredAt: { integerValue: String(Math.trunc(t.triggeredAt)) },
-              triggeredPrice: { doubleValue: t.triggeredPrice },
-            };
-            if (typeof t.triggeredEmaValue === 'number' && Number.isFinite(t.triggeredEmaValue) && t.triggeredEmaValue > 0) {
-              fields.triggeredEmaValue = { doubleValue: t.triggeredEmaValue };
-            }
-            return { mapValue: { fields } };
-          }),
-        },
-      },
-      updatedAt: { integerValue: String(now) },
-    },
-  };
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const response = await fetch(patchUrl, {
-      method: 'PATCH',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) {
-      console.error('[cron] Firestore mirror PATCH failed:', response.status);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('[cron] Firestore mirror PATCH error:', err);
-    return false;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-interface ServerBriefSnapshot {
-  settings: MarketBriefSettings;
-  watchlist: string[];
-  portfolio: BriefPortfolioHoldingInput[];
-  updatedAt: number;
-}
-
-const MAX_BRIEF_WATCHLIST_ITEMS = 200;
-const MAX_BRIEF_PORTFOLIO_ITEMS = 200;
-
 const serverBriefSnapshotByUid = new Map<string, ServerBriefSnapshot>();
 let serverBriefMirrorCache: ServerBriefSnapshot | null = null;
 
@@ -4121,176 +3538,6 @@ function sanitizeBriefPortfolioServer(raw: unknown): BriefPortfolioHoldingInput[
     if (out.length >= MAX_BRIEF_PORTFOLIO_ITEMS) break;
   }
   return out;
-}
-
-function getBriefMirrorKey(): string | null {
-  const secret = process.env.CRON_SECRET?.trim() ?? '';
-  if (!secret) return null;
-  return crypto
-    .createHash('sha256')
-    .update(`vinnieview-brief-mirror-v1:${secret}`, 'utf8')
-    .digest('hex');
-}
-
-function getBriefMirrorDocumentUrl(): string | null {
-  if (!firebaseAppletConfig) return null;
-  const mirrorKey = getBriefMirrorKey();
-  if (!mirrorKey) return null;
-  const { projectId, firestoreDatabaseId } = firebaseAppletConfig;
-  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-    projectId
-  )}/databases/${encodeURIComponent(
-    firestoreDatabaseId
-  )}/documents/briefMirrors/${mirrorKey}`;
-}
-
-async function fetchBriefMirrorFromFirestore(): Promise<ServerBriefSnapshot | null> {
-  const mirrorUrl = getBriefMirrorDocumentUrl();
-  if (!mirrorUrl) return null;
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const response = await fetch(mirrorUrl, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (response.status === 404) {
-      return null;
-    }
-    if (!response.ok) {
-      console.error('[brief] Firestore brief mirror GET failed:', response.status);
-      return null;
-    }
-
-    const doc = (await response.json()) as {
-      fields?: {
-        settings?: { mapValue?: { fields?: Record<string, unknown> } };
-        watchlist?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
-        portfolio?: { arrayValue?: { values?: Array<{ mapValue?: { fields?: Record<string, unknown> } }> } };
-        updatedAt?: { integerValue?: string; doubleValue?: number };
-      };
-    };
-
-    const sf = doc?.fields?.settings?.mapValue?.fields ?? {};
-    const settings = sanitizeMarketBriefSettings({
-      cadence: readFirestoreFieldString(sf, 'cadence') ?? undefined,
-      dayOfWeek: readFirestoreFieldString(sf, 'dayOfWeek') ?? undefined,
-      depth: readFirestoreFieldString(sf, 'depth') ?? undefined,
-      includePortfolioPnl: readFirestoreFieldBool(sf, 'includePortfolioPnl') ?? undefined,
-      includeWatchlistMovers: readFirestoreFieldBool(sf, 'includeWatchlistMovers') ?? undefined,
-      includeApproachingAlerts: readFirestoreFieldBool(sf, 'includeApproachingAlerts') ?? undefined,
-      approachingThresholdPct: readFirestoreFieldNumber(sf, 'approachingThresholdPct') ?? undefined,
-      includeAiRecap: readFirestoreFieldBool(sf, 'includeAiRecap') ?? undefined,
-    });
-
-    const rawWatchlist = (doc?.fields?.watchlist?.arrayValue?.values ?? []).map(
-      (v) => v?.stringValue ?? ''
-    );
-    const watchlist = sanitizeBriefWatchlistServer(rawWatchlist);
-
-    const rawPortfolio = (doc?.fields?.portfolio?.arrayValue?.values ?? []).map((entry) => {
-      const f = entry?.mapValue?.fields;
-      if (!f) return null;
-      return {
-        symbol: readFirestoreFieldString(f, 'symbol') ?? '',
-        assetType: readFirestoreFieldString(f, 'assetType') ?? 'crypto',
-        quantity: readFirestoreFieldNumber(f, 'quantity') ?? 0,
-        avgBuyPrice: readFirestoreFieldNumber(f, 'avgBuyPrice') ?? 0,
-        currency: readFirestoreFieldString(f, 'currency') ?? 'USD',
-      };
-    });
-    const portfolio = sanitizeBriefPortfolioServer(rawPortfolio);
-    const updatedAt = readFirestoreFieldNumber(doc?.fields ?? {}, 'updatedAt') ?? Date.now();
-
-    return {
-      settings,
-      watchlist,
-      portfolio,
-      updatedAt: Math.trunc(updatedAt),
-    };
-  } catch (err) {
-    console.error('[brief] Firestore brief mirror GET error:', err);
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function patchBriefMirrorInFirestore(snapshot: ServerBriefSnapshot): Promise<boolean> {
-  const mirrorUrl = getBriefMirrorDocumentUrl();
-  if (!mirrorUrl) return false;
-
-  const patchUrl =
-    `${mirrorUrl}?updateMask.fieldPaths=settings` +
-    `&updateMask.fieldPaths=watchlist` +
-    `&updateMask.fieldPaths=portfolio` +
-    `&updateMask.fieldPaths=updatedAt`;
-
-  const s = sanitizeMarketBriefSettings(snapshot.settings);
-  const body = {
-    fields: {
-      settings: {
-        mapValue: {
-          fields: {
-            cadence: { stringValue: s.cadence },
-            dayOfWeek: { stringValue: s.dayOfWeek },
-            depth: { stringValue: s.depth },
-            includePortfolioPnl: { booleanValue: s.includePortfolioPnl },
-            includeWatchlistMovers: { booleanValue: s.includeWatchlistMovers },
-            includeApproachingAlerts: { booleanValue: s.includeApproachingAlerts },
-            approachingThresholdPct: { integerValue: String(s.approachingThresholdPct) },
-            includeAiRecap: { booleanValue: s.includeAiRecap },
-          },
-        },
-      },
-      watchlist: {
-        arrayValue: {
-          values: snapshot.watchlist.slice(0, MAX_BRIEF_WATCHLIST_ITEMS).map((sym) => ({
-            stringValue: sym,
-          })),
-        },
-      },
-      portfolio: {
-        arrayValue: {
-          values: snapshot.portfolio.slice(0, MAX_BRIEF_PORTFOLIO_ITEMS).map((h) => ({
-            mapValue: {
-              fields: {
-                symbol: { stringValue: h.symbol },
-                assetType: { stringValue: h.assetType },
-                quantity: { doubleValue: h.quantity },
-                avgBuyPrice: { doubleValue: h.avgBuyPrice },
-                currency: { stringValue: h.currency },
-              },
-            },
-          })),
-        },
-      },
-      updatedAt: { integerValue: String(Math.trunc(snapshot.updatedAt)) },
-    },
-  };
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const response = await fetch(patchUrl, {
-      method: 'PATCH',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) {
-      console.error('[brief] Firestore brief mirror PATCH failed:', response.status);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('[brief] Firestore brief mirror PATCH error:', err);
-    return false;
-  } finally {
-    clearTimeout(timeout);
-  }
 }
 
 interface BriefFeedQuote {
@@ -7550,7 +6797,9 @@ async function startServer() {
     // On first sync after a cold start, pull any pending cron-triggered IDs from the mirror
     if (!mirrorHydratedFromFirestore) {
       mirrorHydratedFromFirestore = true;
-      const mirrorSnapshot = await fetchAlertMirrorFromFirestore();
+      const mirrorSnapshot = await fetchAlertMirrorFromFirestore({
+        isValidSymbol: isValidServerAlertSymbol,
+      });
       if (mirrorSnapshot) {
         for (const t of mirrorSnapshot.triggered) {
           serverTriggeredMirrorById.set(t.id, t);
@@ -8159,7 +7408,8 @@ async function startServer() {
     if (optionalBearerUser) {
       const restAlerts = await fetchUserFirestoreAlertsViaRest(
         optionalBearerUser.uid,
-        optionalBearerUser.idToken
+        optionalBearerUser.idToken,
+        { isValidSymbol: isValidServerAlertSymbol }
       );
       for (const alert of restAlerts) {
         if (!dedupIds.has(alert.id)) {
@@ -8182,7 +7432,9 @@ async function startServer() {
 
     // 2. Cold-start fallback: if memory is empty, fetch the non-sensitive active-alerts mirror via Firestore REST (GET)
     if (activeAlertsToCheck.length === 0) {
-      const mirrorSnapshot = await fetchAlertMirrorFromFirestore();
+      const mirrorSnapshot = await fetchAlertMirrorFromFirestore({
+        isValidSymbol: isValidServerAlertSymbol,
+      });
       mirrorHydratedFromFirestore = true;
       if (mirrorSnapshot) {
         for (const t of mirrorSnapshot.triggered) {
@@ -8581,7 +7833,10 @@ async function startServer() {
         }
       }
       if (!snapshot) {
-        const mirrored = await fetchBriefMirrorFromFirestore();
+        const mirrored = await fetchBriefMirrorFromFirestore({
+          sanitizeWatchlist: sanitizeBriefWatchlistServer,
+          sanitizePortfolio: sanitizeBriefPortfolioServer,
+        });
         if (mirrored) {
           snapshot = mirrored;
           serverBriefMirrorCache = mirrored;
@@ -8680,7 +7935,9 @@ async function startServer() {
           }
         }
         if (activeAlerts.length === 0) {
-          const alertMirror = await fetchAlertMirrorFromFirestore();
+          const alertMirror = await fetchAlertMirrorFromFirestore({
+            isValidSymbol: isValidServerAlertSymbol,
+          });
           if (alertMirror && alertMirror.alerts.length > 0) {
             activeAlerts = alertMirror.alerts.map((a) => ({
               id: a.id,
