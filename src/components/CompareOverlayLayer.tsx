@@ -106,6 +106,8 @@ interface CompareOverlayLayerProps {
   overlays: CompareOverlayItem[];
   projectionTick: number;
   barCount: number;
+  topOffsetPx?: number;
+  onLegendHeightChange?: (height: number) => void;
   onToggleVisibility: (symbol: string) => void;
   onRemoveOverlay: (symbol: string) => void;
   onClearAll: () => void;
@@ -178,6 +180,8 @@ export function CompareOverlayLayer({
   overlays,
   projectionTick,
   barCount,
+  topOffsetPx = 48,
+  onLegendHeightChange,
   onToggleVisibility,
   onRemoveOverlay,
   onClearAll,
@@ -187,6 +191,28 @@ export function CompareOverlayLayer({
   const alignedCacheRef = useRef<
     Map<string, { sig: string; closes: Array<number | null> }>
   >(new Map());
+  const legendStripRef = useRef<HTMLDivElement | null>(null);
+  const onLegendHeightChangeRef = useRef(onLegendHeightChange);
+  onLegendHeightChangeRef.current = onLegendHeightChange;
+
+  useEffect(() => {
+    const el = legendStripRef.current;
+    if (!el || overlays.length === 0) {
+      onLegendHeightChangeRef.current?.(0);
+      return;
+    }
+    const reportHeight = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      onLegendHeightChangeRef.current?.(h);
+    };
+    reportHeight();
+    const ro = new ResizeObserver(reportHeight);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      onLegendHeightChangeRef.current?.(0);
+    };
+  }, [overlays.length]);
 
   const activeSymbolsToFetch = useMemo(() => {
     return overlays
@@ -546,12 +572,14 @@ export function CompareOverlayLayer({
 
       {/* Top-Left Compact Compare Legend Strip with 1-Click Clear */}
       <div
+        ref={legendStripRef}
         data-testid="compare-legend-strip"
-        className="pointer-events-none absolute top-[30px] left-2.5 right-[92px] z-10 flex flex-wrap items-center gap-1.5 select-none"
+        style={{ top: `${topOffsetPx}px` }}
+        className="pointer-events-none absolute left-2.5 right-[92px] z-10 flex flex-wrap items-center gap-1.5 select-none"
       >
         {/* Main Symbol Baseline % */}
         {projection?.mainVisiblePct !== null && projection?.mainVisiblePct !== undefined && (
-          <div className="pointer-events-auto flex items-center gap-1 rounded border border-[#2a2e39]/80 bg-[#131722]/85 px-1.5 py-0.5 font-mono text-[10px] text-[#d1d4dc] tabular-nums">
+          <div className="pointer-events-none flex items-center gap-1 rounded border border-[#2a2e39]/80 bg-[#131722]/85 px-1.5 py-0.5 font-mono text-[10px] text-[#d1d4dc] tabular-nums">
             <span className="font-semibold text-white">{formatSymbolDisplay(activeSymbol)}</span>
             <span
               className={
@@ -575,7 +603,7 @@ export function CompareOverlayLayer({
             <div
               key={item.symbol}
               data-testid={`compare-legend-${item.symbol}`}
-              className={`pointer-events-auto flex items-center gap-1 rounded border border-[#2a2e39]/90 bg-[#131722]/90 px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+              className={`pointer-events-none flex items-center gap-1 rounded border border-[#2a2e39]/90 bg-[#131722]/90 px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
                 item.visible && !isSameAsMain ? 'text-[#d1d4dc]' : 'text-[#5d606b]'
               }`}
             >
@@ -613,7 +641,7 @@ export function CompareOverlayLayer({
                   type="button"
                   title={`Open Ratio Chart (${formatSymbolDisplay(ratioTarget)})`}
                   onClick={() => onOpenRatio(ratioTarget)}
-                  className="ml-0.5 rounded p-0.5 text-[#787b86] hover:bg-[#1e222d] hover:text-[#5b8cff]"
+                  className="pointer-events-auto ml-0.5 rounded p-0.5 text-[#787b86] hover:bg-[#1e222d] hover:text-[#5b8cff]"
                 >
                   <ArrowLeftRight className="h-2.5 w-2.5" />
                 </button>
@@ -623,7 +651,7 @@ export function CompareOverlayLayer({
                 type="button"
                 title={item.visible ? 'Hide overlay' : 'Show overlay'}
                 onClick={() => onToggleVisibility(item.symbol)}
-                className="rounded p-0.5 text-[#787b86] hover:bg-[#1e222d] hover:text-white"
+                className="pointer-events-auto rounded p-0.5 text-[#787b86] hover:bg-[#1e222d] hover:text-white"
               >
                 {item.visible ? (
                   <Eye className="h-2.5 w-2.5" />
@@ -636,7 +664,7 @@ export function CompareOverlayLayer({
                 type="button"
                 title={`Remove ${formatSymbolDisplay(item.symbol)}`}
                 onClick={() => onRemoveOverlay(item.symbol)}
-                className="rounded p-0.5 text-[#787b86] hover:bg-[#1e222d] hover:text-[#f23645]"
+                className="pointer-events-auto rounded p-0.5 text-[#787b86] hover:bg-[#1e222d] hover:text-[#f23645]"
               >
                 <X className="h-2.5 w-2.5" />
               </button>

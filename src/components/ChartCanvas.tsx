@@ -5,6 +5,7 @@ import {
   init,
   type Chart,
   type DeepPartial,
+  type IndicatorCreateTooltipDataSourceCallback,
   type IndicatorStyle,
   type Overlay,
   type OverlayCreate,
@@ -60,6 +61,13 @@ import { getChartMarkerLabel } from '../utils/chartMarkerIcons';
 import { isRatioSymbol } from '../utils/ratio';
 import { ChartMarkerIcon } from './ChartMarkerIcon';
 import { CompareOverlayLayer } from './CompareOverlayLayer';
+import {
+  buildEmptyCanvasIndicatorTooltip,
+  computeOhlcvHeaderClearancePx,
+  createOverlayLegendStore,
+  extractOverlayLegendSnapshot,
+  type OverlayLegendStore,
+} from '../utils/chartOverlayLegend';
 import {
   arePointsEqual,
   cloneDrawing,
@@ -758,9 +766,22 @@ export const ChartCanvas = React.memo(
     const [priceAxisHover, setPriceAxisHover] = useState<PriceAxisHoverState | null>(null);
     const [gifDrawings, setGifDrawings] = useState<SerializedDrawing[]>([]);
     const [gifProjectionTick, setGifProjectionTick] = useState(0);
+    const [ohlcvClearancePx, setOhlcvClearancePx] = useState<number>(() =>
+      computeOhlcvHeaderClearancePx(800, pricePrecision)
+    );
+    const [compareLegendHeight, setCompareLegendHeight] = useState(0);
 
     const gifDrawingsRef = useRef<SerializedDrawing[]>([]);
     const gifProjectionRafRef = useRef<number | null>(null);
+    const overlayLegendStoreRef = useRef<OverlayLegendStore | null>(null);
+    if (!overlayLegendStoreRef.current) {
+      overlayLegendStoreRef.current = createOverlayLegendStore();
+    }
+    const overlayLegendRafRef = useRef<number | null>(null);
+    const overlayCrosshairIndexRef = useRef<number | null>(null);
+    const symbolLoadingOverlayResetRef = useRef(false);
+    const indicatorsRef = useRef(indicators);
+    indicatorsRef.current = indicators;
     const showAvgEntryLine = display.showAvgEntryLine !== false;
     const showTradeMarkers = display.showTradeMarkers !== false;
     const hasTradeMarkersRef = useRef(false);
@@ -785,6 +806,89 @@ export const ChartCanvas = React.memo(
     }, []);
     const scheduleGifProjectionRef = useRef(scheduleGifProjection);
     scheduleGifProjectionRef.current = scheduleGifProjection;
+
+    const publishOverlayLegendNow = useCallback(() => {
+      const store = overlayLegendStoreRef.current;
+      const chart = chartRef.current;
+      if (!store || !chart || symbolLoadingOverlayResetRef.current) return;
+      const dataList = chart.getDataList();
+      const emaResult = chart.getIndicators({ id: 'ind_ema', paneId: 'candle_pane' })[0]?.result as
+        | ReadonlyArray<Record<string, unknown>>
+        | undefined;
+      const smaResult = chart.getIndicators({ id: 'ind_sma', paneId: 'candle_pane' })[0]?.result as
+        | ReadonlyArray<Record<string, unknown>>
+        | undefined;
+      const bollResult = chart.getIndicators({ id: 'ind_boll', paneId: 'candle_pane' })[0]
+        ?.result as ReadonlyArray<Record<string, unknown>> | undefined;
+      const vwapResult = chart.getIndicators({ id: 'ind_vwap', paneId: 'candle_pane' })[0]
+        ?.result as ReadonlyArray<Record<string, unknown>> | undefined;
+      const snapshot = extractOverlayLegendSnapshot({
+        dataLength: dataList.length,
+        crosshairDataIndex: overlayCrosshairIndexRef.current,
+        indicators: indicatorsRef.current,
+        hiddenIndicators: hiddenIndicatorsRef.current,
+        emaResult,
+        smaResult,
+        bollResult,
+        vwapResult,
+      });
+      store.publish(snapshot);
+    }, []);
+
+    const scheduleOverlayLegendSync = useCallback(
+      (crosshairDataIndex?: number | null) => {
+        if (crosshairDataIndex !== undefined) {
+          overlayCrosshairIndexRef.current = crosshairDataIndex;
+        }
+        if (symbolLoadingOverlayResetRef.current) return;
+        if (overlayLegendRafRef.current !== null) return;
+        overlayLegendRafRef.current = window.requestAnimationFrame(() => {
+          overlayLegendRafRef.current = null;
+          publishOverlayLegendNow();
+        });
+      },
+      [publishOverlayLegendNow]
+    );
+    const scheduleOverlayLegendSyncRef = useRef(scheduleOverlayLegendSync);
+    scheduleOverlayLegendSyncRef.current = scheduleOverlayLegendSync;
+
+    const resetOverlayLegendStore = useCallback(() => {
+      if (overlayLegendRafRef.current !== null) {
+        window.cancelAnimationFrame(overlayLegendRafRef.current);
+        overlayLegendRafRef.current = null;
+      }
+      overlayCrosshairIndexRef.current = null;
+      overlayLegendStoreRef.current?.reset();
+    }, []);
+
+    const suppressMainPaneIndicatorTooltip = useCallback<
+      IndicatorCreateTooltipDataSourceCallback<unknown>
+    >(({ crosshair }) => {
+      const idx =
+        typeof crosshair?.paneId === 'string' && typeof crosshair?.dataIndex === 'number'
+          ? crosshair.dataIndex
+          : null;
+      scheduleOverlayLegendSyncRef.current(idx);
+      return buildEmptyCanvasIndicatorTooltip();
+    }, []);
+
+    const updateOhlcvClearance = useCallback(() => {
+      const chart = chartRef.current;
+      const el = containerRef.current;
+      const mainWidth =
+        chart?.getSize('candle_pane', 'main')?.width ??
+        (el && el.clientWidth > 0 ? Math.max(120, el.clientWidth - 76) : 800);
+      const next = computeOhlcvHeaderClearancePx(mainWidth, pricePrecisionRef.current);
+      setOhlcvClearancePx((prev) => (prev === next ? prev : next));
+    }, []);
+    const updateOhlcvClearanceRef = useRef(updateOhlcvClearance);
+    updateOhlcvClearanceRef.current = updateOhlcvClearance;
+
+    useEffect(() => {
+      if (compareOverlays.length === 0) {
+        setCompareLegendHeight(0);
+      }
+    }, [compareOverlays.length]);
 
     const onUpdateAlertRef = useRef(onUpdateAlert);
     onUpdateAlertRef.current = onUpdateAlert;
@@ -2130,11 +2234,36 @@ export const ChartCanvas = React.memo(
       const onChartViewportAction = () => {
         scheduleGifProjectionRef.current();
       };
+      const onChartCrosshairAction = (rawCrosshair?: unknown) => {
+        scheduleGifProjectionRef.current();
+        const cr =
+          rawCrosshair && typeof rawCrosshair === 'object'
+            ? (rawCrosshair as { dataIndex?: unknown; x?: unknown; paneId?: unknown })
+            : null;
+        if (cr && typeof cr.dataIndex === 'number' && Number.isInteger(cr.dataIndex)) {
+          scheduleOverlayLegendSyncRef.current(cr.dataIndex);
+          return;
+        }
+        if (cr && typeof cr.x === 'number' && Number.isFinite(cr.x)) {
+          const converted = chart.convertFromPixel([{ x: cr.x }], { paneId: 'candle_pane' });
+          const pt = Array.isArray(converted) ? converted[0] : converted;
+          if (pt && typeof pt.dataIndex === 'number' && Number.isInteger(pt.dataIndex)) {
+            scheduleOverlayLegendSyncRef.current(pt.dataIndex);
+            return;
+          }
+        }
+        scheduleOverlayLegendSyncRef.current(null);
+      };
+      const onContainerPointerLeave = () => {
+        scheduleOverlayLegendSyncRef.current(null);
+      };
       chart.subscribeAction('onZoom', onChartViewportAction);
       chart.subscribeAction('onScroll', onChartViewportAction);
       chart.subscribeAction('onVisibleRangeChange', onChartViewportAction);
       chart.subscribeAction('onPaneDrag', onChartViewportAction);
-      chart.subscribeAction('onCrosshairChange', onChartViewportAction);
+      chart.subscribeAction('onCrosshairChange', onChartCrosshairAction);
+      el.addEventListener('pointerleave', onContainerPointerLeave, { passive: true });
+      updateOhlcvClearanceRef.current();
 
       const stopDexPoll = () => {
         if (dexPollTimerRef.current !== null) {
@@ -2231,7 +2360,9 @@ export const ChartCanvas = React.memo(
                 forward: canPaginateLeft,
                 backward: false,
               });
+              symbolLoadingOverlayResetRef.current = false;
               setLoadingBars(false);
+              scheduleOverlayLegendSyncRef.current(null);
 
               // Auto-fit zoom/spacing (or pending quick-range zoom) & restore drawings
               window.requestAnimationFrame(() => {
@@ -2248,6 +2379,7 @@ export const ChartCanvas = React.memo(
                 }
                 renderOverlaysFromSnapshot(savedDrawingsRef.current);
                 scheduleGifProjectionRef.current();
+                scheduleOverlayLegendSyncRef.current();
               });
             } catch (err) {
               if (reqSeq !== barsRequestSeqRef.current || symbolRef.current !== requestedTicker) {
@@ -2256,6 +2388,8 @@ export const ChartCanvas = React.memo(
               const msg = err instanceof Error ? err.message : 'Unable to load candles.';
               setLoadError(msg);
               setLoadingBars(false);
+              symbolLoadingOverlayResetRef.current = false;
+              resetOverlayLegendStore();
               callback([], { forward: false, backward: false });
             }
             return;
@@ -2315,6 +2449,7 @@ export const ChartCanvas = React.memo(
                 backward: false,
               });
               scheduleGifProjectionRef.current();
+              scheduleOverlayLegendSyncRef.current();
             } catch (err) {
               if (reqSeq !== barsRequestSeqRef.current || symbolRef.current !== requestedTicker) {
                 return;
@@ -2369,6 +2504,7 @@ export const ChartCanvas = React.memo(
                 callback(updated);
                 onLatestBarRef.current?.(subTicker, updated);
                 scheduleGifProjectionRef.current();
+                scheduleOverlayLegendSyncRef.current();
               } catch {
                 // Ignore transient ratio quote polling errors
               }
@@ -2405,6 +2541,7 @@ export const ChartCanvas = React.memo(
                 };
                 callback(updated);
                 onLatestBarRef.current?.(subTicker, updated);
+                scheduleOverlayLegendSyncRef.current();
               } catch {
                 // Ignore transient stock quote polling errors
               }
@@ -2441,6 +2578,7 @@ export const ChartCanvas = React.memo(
                 };
                 callback(updated);
                 onLatestBarRef.current?.(subTicker, updated);
+                scheduleOverlayLegendSyncRef.current();
               } catch {
                 // Ignore transient polling errors
               }
@@ -2478,6 +2616,7 @@ export const ChartCanvas = React.memo(
                 };
                 callback(updated);
                 onLatestBarRef.current?.(subTicker, updated);
+                scheduleOverlayLegendSyncRef.current();
               } catch {
                 // Ignore transient spot polling errors
               }
@@ -2491,6 +2630,7 @@ export const ChartCanvas = React.memo(
               if (!isSubscriptionActive()) return;
               callback(bar);
               onLatestBarRef.current?.(subTicker, bar);
+              scheduleOverlayLegendSyncRef.current();
             });
             return;
           }
@@ -2499,6 +2639,7 @@ export const ChartCanvas = React.memo(
             if (!isSubscriptionActive()) return;
             callback(bar);
             onLatestBarRef.current?.(subTicker, bar);
+            scheduleOverlayLegendSyncRef.current();
           });
         },
         unsubscribeBar: ({ symbol: sym, period }) => {
@@ -2577,7 +2718,10 @@ export const ChartCanvas = React.memo(
           pendingResizeSnapshot = null;
           isResizingRef.current = false;
           scheduleGifProjectionRef.current();
+          updateOhlcvClearanceRef.current();
         };
+
+        updateOhlcvClearanceRef.current();
 
         if (!plan) {
           chart.resize();
@@ -2635,11 +2779,16 @@ export const ChartCanvas = React.memo(
           window.cancelAnimationFrame(gifProjectionRafRef.current);
           gifProjectionRafRef.current = null;
         }
+        if (overlayLegendRafRef.current !== null) {
+          window.cancelAnimationFrame(overlayLegendRafRef.current);
+          overlayLegendRafRef.current = null;
+        }
         chart.unsubscribeAction('onZoom', onChartViewportAction);
         chart.unsubscribeAction('onScroll', onChartViewportAction);
         chart.unsubscribeAction('onVisibleRangeChange', onChartViewportAction);
         chart.unsubscribeAction('onPaneDrag', onChartViewportAction);
-        chart.unsubscribeAction('onCrosshairChange', onChartViewportAction);
+        chart.unsubscribeAction('onCrosshairChange', onChartCrosshairAction);
+        el.removeEventListener('pointerleave', onContainerPointerLeave);
         observer.disconnect();
         stopDexPoll();
         stopStockPoll();
@@ -2667,6 +2816,10 @@ export const ChartCanvas = React.memo(
       prevIntervalRef.current = interval;
       prevPrecisionRef.current = pricePrecision;
 
+      if (symbolChanged || intervalChanged) {
+        symbolLoadingOverlayResetRef.current = true;
+        resetOverlayLegendStore();
+      }
       if (symbolChanged) {
         dismissTextNoteEditor(false);
         cancelPendingOverlay();
@@ -2689,6 +2842,9 @@ export const ChartCanvas = React.memo(
           volumePrecision,
         });
       }
+      if (precisionChanged) {
+        updateOhlcvClearanceRef.current();
+      }
       if (intervalChanged) {
         dismissTextNoteEditor(false);
         cancelPendingOverlay();
@@ -2708,6 +2864,7 @@ export const ChartCanvas = React.memo(
       cancelPendingOverlay,
       clearTemporaryMeasure,
       notifyHistoryState,
+      resetOverlayLegendStore,
     ]);
 
     // Restore drawings if externally updated (live onSnapshot remote update, merge, or JSON import)
@@ -2794,6 +2951,7 @@ export const ChartCanvas = React.memo(
             calcParams,
             visible: !hidden[key],
             styles,
+            createTooltipDataSource: suppressMainPaneIndicatorTooltip,
             ...(extendData !== undefined ? { extendData } : {}),
           });
         } else {
@@ -2806,6 +2964,7 @@ export const ChartCanvas = React.memo(
               calcParams,
               visible: !hidden[key],
               styles,
+              createTooltipDataSource: suppressMainPaneIndicatorTooltip,
               ...(extendData !== undefined ? { extendData } : {}),
             },
             true
@@ -2998,25 +3157,40 @@ export const ChartCanvas = React.memo(
           ],
         }
       );
-    }, [indicators, display.priceScale, percentageScale, interval]);
+      scheduleOverlayLegendSyncRef.current();
+    }, [
+      indicators,
+      display.priceScale,
+      percentageScale,
+      interval,
+      suppressMainPaneIndicatorTooltip,
+    ]);
 
     // Update indicator visibility instantaneously without recreating panes
     useEffect(() => {
       const chart = chartRef.current;
       if (!chart) return;
-      const map: Array<[IndicatorKey, string, string]> = [
-        ['ema', 'ind_ema', 'EMA'],
-        ['sma', 'ind_sma', 'SMA'],
-        ['boll', 'ind_boll', 'BOLL'],
-        ['vwap', 'ind_vwap', 'VWAP'],
-        ['vol', 'ind_vol', 'VOL'],
-        ['rsi', 'ind_rsi', 'RSI'],
-        ['macd', 'ind_macd', 'MACD'],
+      const map: Array<[IndicatorKey, string, string, boolean]> = [
+        ['ema', 'ind_ema', 'EMA', true],
+        ['sma', 'ind_sma', 'SMA', true],
+        ['boll', 'ind_boll', 'BOLL', true],
+        ['vwap', 'ind_vwap', 'VWAP', true],
+        ['vol', 'ind_vol', 'VOL', false],
+        ['rsi', 'ind_rsi', 'RSI', false],
+        ['macd', 'ind_macd', 'MACD', false],
       ];
-      for (const [key, id, name] of map) {
-        chart.overrideIndicator({ id, name, visible: !hiddenIndicators[key] });
+      for (const [key, id, name, isMainPaneOverlay] of map) {
+        chart.overrideIndicator({
+          id,
+          name,
+          visible: !hiddenIndicators[key],
+          ...(isMainPaneOverlay
+            ? { createTooltipDataSource: suppressMainPaneIndicatorTooltip }
+            : {}),
+        });
       }
-    }, [hiddenIndicators]);
+      scheduleOverlayLegendSyncRef.current();
+    }, [hiddenIndicators, suppressMainPaneIndicatorTooltip]);
 
     // Activate drawing overlay when user selects a drawing tool
     useEffect(() => {
@@ -3584,6 +3758,13 @@ export const ChartCanvas = React.memo(
             hiddenForCompareMode={percentageScale}
             onToggleAvgEntryLine={onToggleAvgEntryLine}
             onToggleTradeMarkers={onToggleTradeMarkers}
+            overlayValuesStore={overlayLegendStoreRef.current}
+            topOffsetPx={
+              ohlcvClearancePx +
+              (compareOverlays.length > 0 && compareLegendHeight > 0
+                ? compareLegendHeight + 6
+                : 0)
+            }
           />
 
           {/* Active Dynamic EMA Alerts Chart HUD Strip (with Timeframe Mismatch Indicator) */}
@@ -3850,6 +4031,8 @@ export const ChartCanvas = React.memo(
                 overlays={compareOverlays}
                 projectionTick={gifProjectionTick}
                 barCount={barCount}
+                topOffsetPx={ohlcvClearancePx}
+                onLegendHeightChange={setCompareLegendHeight}
                 onToggleVisibility={(sym) => onToggleCompareVisibility?.(sym)}
                 onRemoveOverlay={(sym) => onRemoveCompareOverlay?.(sym)}
                 onClearAll={() => onClearCompareOverlays?.()}

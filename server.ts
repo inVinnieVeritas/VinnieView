@@ -21,6 +21,20 @@ import {
   type VerifiedFirebaseUser,
 } from './server/firestoreRest.ts';
 import {
+  MAX_SYNCED_USERS,
+  MIRROR_OWNER_BUCKET,
+  buildClientAlertDedupKey,
+  buildMirrorAlertListFromMemory,
+  buildMirrorTriggeredListFromMemory,
+  collectCronFetchRequirements,
+  createTelegramDeliveryTracker,
+  extractVerifiedBulkBinanceFallbackPrice,
+  hydrateAlertsFromMirrorSnapshot,
+  reconcileClientSyncedAlerts,
+  runCronAlertsEvaluationCycle,
+  sendTelegramMessage,
+} from './server/alertsCron.ts';
+import {
   BINANCE_SYMBOL_REGEX,
   DEX_SYMBOL_REGEX,
   KRAKEN_SYMBOL_REGEX,
@@ -31,7 +45,6 @@ import {
   createSpotRejectionCooldownTracker,
   fetchFreshSingleSymbolSpotPrice,
   fetchJsonWithTimeout,
-  filterPlausibleCronEmaLivePrice,
   normalizeBinanceSymbolServer,
   resolvePlausibleEmaLivePrices,
   toYahooFinanceSymbol,
@@ -39,10 +52,7 @@ import {
   type FreshSingleSymbolSpotResult,
 } from './server/spotChecks.ts';
 import {
-  ALERT_OUTLIER_DEVIATION_THRESHOLD,
-  computeRelativePriceDeviation,
   evaluateEmaAlertOnBars,
-  evaluateServerAlertTrigger,
   formatTelegramAlertMessage,
   formatTelegramSymbolLabel,
   formatTelegramTestMessage,
@@ -51,7 +61,6 @@ import {
   isCronEmaCondition,
   isCronStaticCondition,
   resolveServerAlertSource,
-  verifyUpstreamSpotSymbolMatch,
   type CronAlertCondition,
   type CronAlertSource,
   type CronAlertTimeframe,
@@ -3155,15 +3164,12 @@ function sanitizeAnalyticsHoldingsBody(raw: unknown): PortfolioAnalyticsHoldingI
 // ============================================================================
 
 const ALERT_SYMBOL_FALLBACK_REGEX = /^[a-zA-Z0-9._/\-^=!$]{1,32}$/;
-const MAX_SYNCED_USERS = 500;
-const MIRROR_OWNER_BUCKET = '__mirror__';
-const RECENT_TELEGRAM_DEDUP_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
 const serverActiveAlertsByUid = new Map<string, Map<string, ServerAlertRecord>>();
 const serverTriggeredAlertsByUid = new Map<string, Map<string, ServerTriggeredRecord>>();
 const serverTriggeredMirrorById = new Map<string, ServerTriggeredRecord>();
 const serverLastObservedPriceBySymbol = new Map<string, number>();
-const recentTelegramDeliveries = new Map<string, number>();
+const serverTelegramDeliveryTracker = createTelegramDeliveryTracker();
 const serverAlertSpotRejectionCooldown = createSpotRejectionCooldownTracker();
 let mirrorHydratedFromFirestore = false;
 
@@ -3303,127 +3309,6 @@ async function requireAuthorizedUser(
   }
 
   return authUser!;
-}
-
-async function sendTelegramMessage(
-  htmlText: string
-): Promise<{ ok: boolean; configured: boolean; error?: string }> {
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() ?? '';
-  const chatId = process.env.TELEGRAM_CHAT_ID?.trim() ?? '';
-  if (!botToken || !chatId) {
-    return {
-      ok: false,
-      configured: false,
-      error:
-        'Telegram is not configured on the server. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in environment secrets.',
-    };
-  }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: htmlText,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
-    });
-
-    if (!response.ok) {
-      let description = `Telegram API responded with HTTP ${response.status}`;
-      try {
-        const errJson = (await response.json()) as { description?: string };
-        if (typeof errJson.description === 'string' && errJson.description.trim()) {
-          description = errJson.description.trim().slice(0, 200);
-        }
-      } catch {
-        // Ignore parse failure on error body
-      }
-      console.error('[telegram] sendMessage failed:', response.status, description);
-      return { ok: false, configured: true, error: description };
-    }
-
-    return { ok: true, configured: true };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Network error sending Telegram message';
-    console.error('[telegram] sendMessage error:', message);
-    return { ok: false, configured: true, error: 'Unable to reach Telegram API right now.' };
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-function claimTelegramDeliverySlot(dedupKey: string): boolean {
-  const now = Date.now();
-  if (recentTelegramDeliveries.size > 500) {
-    for (const [k, ts] of recentTelegramDeliveries.entries()) {
-      if (now - ts > RECENT_TELEGRAM_DEDUP_TTL_MS) {
-        recentTelegramDeliveries.delete(k);
-      }
-    }
-  }
-  const existing = recentTelegramDeliveries.get(dedupKey);
-  if (existing && now - existing < RECENT_TELEGRAM_DEDUP_TTL_MS) {
-    return false;
-  }
-  recentTelegramDeliveries.set(dedupKey, now);
-  return true;
-}
-
-function buildMirrorAlertListFromMemory(): MirrorAlertEntry[] {
-  const seen = new Set<string>();
-  const list: MirrorAlertEntry[] = [];
-  for (const userMap of serverActiveAlertsByUid.values()) {
-    for (const alert of userMap.values()) {
-      if (!alert.active || alert.triggeredAt !== null) continue;
-      if (seen.has(alert.id)) continue;
-      seen.add(alert.id);
-      list.push({
-        id: alert.id,
-        symbol: alert.symbol,
-        source: alert.source,
-        alertType: alert.alertType,
-        condition: alert.condition,
-        targetPrice: alert.targetPrice,
-        ...(alert.alertType === 'ema' && alert.emaPeriod !== undefined
-          ? {
-              emaPeriod: Math.trunc(alert.emaPeriod),
-              emaTimeframe: alert.emaTimeframe ?? '1d',
-              emaTriggerOn: alert.emaTriggerOn ?? 'candle_close',
-              ...(alert.condition === 'within_pct' && alert.withinPct !== undefined
-                ? { withinPct: alert.withinPct }
-                : {}),
-            }
-          : {}),
-        createdAt:
-          typeof alert.createdAt === 'number' && Number.isFinite(alert.createdAt)
-            ? Math.trunc(alert.createdAt)
-            : Date.now(),
-      });
-      if (list.length >= MAX_ALERTS_PER_USER) return list;
-    }
-  }
-  return list;
-}
-
-function buildMirrorTriggeredListFromMemory(): ServerTriggeredRecord[] {
-  const byId = new Map<string, ServerTriggeredRecord>();
-  for (const [id, rec] of serverTriggeredMirrorById.entries()) {
-    byId.set(id, rec);
-  }
-  for (const userTriggered of serverTriggeredAlertsByUid.values()) {
-    for (const [id, rec] of userTriggered.entries()) {
-      byId.set(id, rec);
-    }
-  }
-  return Array.from(byId.values())
-    .sort((a, b) => b.triggeredAt - a.triggeredAt)
-    .slice(0, MAX_ALERTS_PER_USER);
 }
 
 const serverBriefSnapshotByUid = new Map<string, ServerBriefSnapshot>();
@@ -3861,19 +3746,10 @@ async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<stri
                 `${BINANCE_BASE_URL}/ticker/price?symbol=${encodeURIComponent(normalized)}`,
                 6000
               );
-              if (status === 200 && data && typeof data === 'object') {
-                const rec = data as { symbol?: string; price?: string };
-                const p = Number(rec.price);
-                if (
-                  Number.isFinite(p) &&
-                  p > 0 &&
-                  verifyUpstreamSpotSymbolMatch({
-                    source: 'binance',
-                    requestedSymbol: original,
-                    upstreamSymbol: rec.symbol,
-                  })
-                ) {
-                  prices.set(original, p);
+              if (status === 200) {
+                const verifiedPrice = extractVerifiedBulkBinanceFallbackPrice(original, data);
+                if (verifiedPrice !== null) {
+                  prices.set(original, verifiedPrice);
                 }
               }
             })
@@ -6328,104 +6204,14 @@ async function startServer() {
     // Clear the generic mirror bucket once a real authenticated session syncs its authoritative list
     serverActiveAlertsByUid.delete(MIRROR_OWNER_BUCKET);
 
-    const nextActiveMap = new Map<string, ServerAlertRecord>();
     const pendingTriggeredMap = serverTriggeredAlertsByUid.get(uid);
-    const pendingTriggered: ServerTriggeredRecord[] = [];
-    const seenClientIds = new Set<string>();
-
-    for (const raw of body.alerts) {
-      if (!raw || typeof raw !== 'object') continue;
-      const item = raw as Record<string, unknown>;
-      const id = typeof item.id === 'string' ? item.id.trim() : '';
-      const symbol = typeof item.symbol === 'string' ? item.symbol.trim() : '';
-      const rawAlertType = item.alertType;
-      const condition = item.condition;
-      const targetPrice = Number(item.targetPrice ?? 0);
-      const active = item.active === true;
-      const triggeredAt =
-        typeof item.triggeredAt === 'number' && Number.isFinite(item.triggeredAt)
-          ? Math.trunc(item.triggeredAt)
-          : null;
-      const createdAt =
-        typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) && item.createdAt > 0
-          ? Math.trunc(item.createdAt)
-          : Date.now();
-      const updatedAt =
-        typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) && item.updatedAt > 0
-          ? Math.trunc(item.updatedAt)
-          : 0;
-      const note =
-        typeof item.note === 'string' && item.note.trim()
-          ? item.note.trim().slice(0, 200)
-          : undefined;
-
-      if (!ALERT_ID_REGEX.test(id)) continue;
-      if (!isValidServerAlertSymbol(symbol)) continue;
-
-      const isEma = rawAlertType === 'ema' || isCronEmaCondition(condition);
-      let emaPeriod: number | undefined;
-      let emaTimeframe: CronAlertTimeframe | undefined;
-      let emaTriggerOn: CronAlertTriggerOn | undefined;
-      let withinPct: number | undefined;
-
-      if (isEma) {
-        if (!isCronEmaCondition(condition)) continue;
-        const parsedPeriod = Math.trunc(Number(item.emaPeriod));
-        if (!Number.isFinite(parsedPeriod) || parsedPeriod < 2 || parsedPeriod > 500) continue;
-        emaPeriod = parsedPeriod;
-        emaTimeframe = isCronAlertTimeframe(item.emaTimeframe) ? item.emaTimeframe : '1d';
-        emaTriggerOn = item.emaTriggerOn === 'live_price' ? 'live_price' : 'candle_close';
-        if (condition === 'within_pct') {
-          const parsedPct = Number(item.withinPct);
-          withinPct =
-            Number.isFinite(parsedPct) && parsedPct >= 0.05 && parsedPct <= 25
-              ? Number(parsedPct.toFixed(2))
-              : 1;
-        }
-      } else {
-        if (!isCronStaticCondition(condition)) continue;
-        if (!Number.isFinite(targetPrice) || targetPrice <= 0 || targetPrice > 1e12) continue;
-      }
-
-      seenClientIds.add(id);
-
-      // If the background cron triggered this alert while client still shows it active, return it for reconciliation
-      const bgTriggered = pendingTriggeredMap?.get(id) ?? serverTriggeredMirrorById.get(id);
-      if (bgTriggered) {
-        const rearmedAfterTrigger = updatedAt > bgTriggered.triggeredAt + 1000;
-        if (active && triggeredAt === null && !rearmedAfterTrigger) {
-          pendingTriggered.push(bgTriggered);
-          continue;
-        }
-        // Client already persisted the triggered state or explicitly re-armed the alert — clear pending entry
-        pendingTriggeredMap?.delete(id);
-        serverTriggeredMirrorById.delete(id);
-      }
-
-      if (!active || triggeredAt !== null) continue;
-
-      nextActiveMap.set(id, {
-        id,
-        ownerId: uid,
-        symbol,
-        source: resolveServerAlertSource(symbol),
-        alertType: isEma ? 'ema' : 'price',
-        condition,
-        targetPrice: Number.isFinite(targetPrice) && targetPrice >= 0 ? targetPrice : 0,
-        ...(isEma
-          ? {
-              emaPeriod,
-              emaTimeframe,
-              emaTriggerOn,
-              ...(withinPct !== undefined ? { withinPct } : {}),
-            }
-          : {}),
-        createdAt,
-        ...(note ? { note } : {}),
-        active: true,
-        triggeredAt: null,
-      });
-    }
+    const { nextActiveMap, pendingTriggered, seenClientIds } = reconcileClientSyncedAlerts({
+      uid,
+      rawAlerts: body.alerts,
+      isValidSymbol: isValidServerAlertSymbol,
+      pendingTriggeredMap,
+      triggeredMirrorById: serverTriggeredMirrorById,
+    });
 
     // Prune pendingTriggered entries for alerts deleted by the user
     if (pendingTriggeredMap) {
@@ -6452,8 +6238,8 @@ async function startServer() {
 
     // Mirror active thresholds to Firestore REST for Starter-Tier cold-start cron fallback (best-effort)
     void patchAlertMirrorInFirestore(
-      buildMirrorAlertListFromMemory(),
-      buildMirrorTriggeredListFromMemory()
+      buildMirrorAlertListFromMemory(serverActiveAlertsByUid),
+      buildMirrorTriggeredListFromMemory(serverTriggeredMirrorById, serverTriggeredAlertsByUid)
     );
 
     res.setHeader('Cache-Control', 'no-store');
@@ -6797,15 +6583,19 @@ async function startServer() {
     serverActiveAlertsByUid.get(authUser.uid)?.delete(alertId);
     serverActiveAlertsByUid.get(MIRROR_OWNER_BUCKET)?.delete(alertId);
     void patchAlertMirrorInFirestore(
-      buildMirrorAlertListFromMemory(),
-      buildMirrorTriggeredListFromMemory()
+      buildMirrorAlertListFromMemory(serverActiveAlertsByUid),
+      buildMirrorTriggeredListFromMemory(serverTriggeredMirrorById, serverTriggeredAlertsByUid)
     );
 
-    const dedupKey =
-      alertType === 'ema'
-        ? `${authUser.uid}:${alertId}:ema:${emaTimeframe}:${emaPeriod}`
-        : `${authUser.uid}:${alertId}:${targetPrice}`;
-    if (!claimTelegramDeliverySlot(dedupKey)) {
+    const dedupKey = buildClientAlertDedupKey(
+      authUser.uid,
+      alertId,
+      alertType,
+      targetPrice,
+      emaTimeframe,
+      emaPeriod
+    );
+    if (!serverTelegramDeliveryTracker.claimSlot(dedupKey)) {
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true, delivered: false, configured: true });
       return;
@@ -6912,44 +6702,13 @@ async function startServer() {
       });
       mirrorHydratedFromFirestore = true;
       if (mirrorSnapshot) {
-        for (const t of mirrorSnapshot.triggered) {
-          serverTriggeredMirrorById.set(t.id, t);
-        }
-        if (mirrorSnapshot.alerts.length > 0) {
-          const mirrorMap = new Map<string, ServerAlertRecord>();
-          for (const item of mirrorSnapshot.alerts) {
-            if (serverTriggeredMirrorById.has(item.id)) continue;
-            const rec: ServerAlertRecord = {
-              id: item.id,
-              ownerId: MIRROR_OWNER_BUCKET,
-              symbol: item.symbol,
-              source: item.source,
-              alertType: item.alertType,
-              condition: item.condition,
-              targetPrice: item.targetPrice,
-              ...(item.alertType === 'ema'
-                ? {
-                    emaPeriod: item.emaPeriod,
-                    emaTimeframe: item.emaTimeframe,
-                    emaTriggerOn: item.emaTriggerOn,
-                    withinPct: item.withinPct,
-                  }
-                : {}),
-              createdAt: item.createdAt,
-              active: true,
-              triggeredAt: null,
-              fromMirror: true,
-            };
-            mirrorMap.set(item.id, rec);
-            if (!dedupIds.has(item.id)) {
-              dedupIds.add(item.id);
-              activeAlertsToCheck.push(rec);
-            }
-          }
-          if (mirrorMap.size > 0) {
-            serverActiveAlertsByUid.set(MIRROR_OWNER_BUCKET, mirrorMap);
-          }
-        }
+        hydrateAlertsFromMirrorSnapshot(
+          mirrorSnapshot,
+          serverTriggeredMirrorById,
+          serverActiveAlertsByUid,
+          dedupIds,
+          activeAlertsToCheck
+        );
       }
     }
 
@@ -6960,26 +6719,9 @@ async function startServer() {
     }
 
     // Fetch live spot prices once per unique symbol (for static price alerts + live_price EMA alerts)
-    const priceNeededSymbols = Array.from(
-      new Set(
-        activeAlertsToCheck
-          .filter((a) => a.alertType !== 'ema' || a.emaTriggerOn === 'live_price')
-          .map((a) => a.symbol)
-      )
-    );
+    // and historical candles once per unique (symbol, timeframe) for active dynamic EMA alerts
+    const { priceNeededSymbols, emaCandlePairs } = collectCronFetchRequirements(activeAlertsToCheck);
     const latestPrices = await fetchLatestAlertPrices(priceNeededSymbols);
-
-    // Fetch historical candles once per unique (symbol, timeframe) for active dynamic EMA alerts
-    const emaCandlePairs = new Map<string, { symbol: string; timeframe: CronAlertTimeframe }>();
-    for (const alert of activeAlertsToCheck) {
-      if (alert.alertType === 'ema') {
-        const tf = alert.emaTimeframe ?? '1d';
-        const key = `${alert.symbol}::${tf}`;
-        if (!emaCandlePairs.has(key)) {
-          emaCandlePairs.set(key, { symbol: alert.symbol, timeframe: tf });
-        }
-      }
-    }
 
     const barsByPair = new Map<string, OhlcBarRecord[]>();
     if (emaCandlePairs.size > 0) {
@@ -6996,188 +6738,28 @@ async function startServer() {
       }
     }
 
-    let triggeredCount = 0;
-    const rejectedSymbols = new Set<string>();
-    const confirmedSpotSymbols = new Set<string>();
-    const getCronSpotPrice = createMemoizedSpotFetcher(fetchServerFreshSingleSymbolSpotPrice);
-
-    for (const alert of activeAlertsToCheck) {
-      if (serverAlertSpotRejectionCooldown.isInCooldown(alert.id, timestamp)) {
-        continue;
-      }
-
-      let triggered = false;
-      let triggeredPrice: number | null = null;
-      let resolvedTargetPrice = alert.targetPrice;
-      const prevPrice = serverLastObservedPriceBySymbol.get(alert.symbol) ?? null;
-
-      if (alert.alertType === 'ema') {
-        if (!isCronEmaCondition(alert.condition) || !alert.emaPeriod) continue;
-        const tf = alert.emaTimeframe ?? '1d';
-        const bars = barsByPair.get(`${alert.symbol}::${tf}`) ?? [];
-        const rawLivePrice = latestPrices.get(alert.symbol) ?? null;
-        const livePrice = filterPlausibleCronEmaLivePrice(rawLivePrice, bars);
-
-        const evalRes = evaluateEmaAlertOnBars(
-          {
-            active: alert.active,
-            triggeredAt: alert.triggeredAt,
-            condition: alert.condition,
-            emaPeriod: alert.emaPeriod,
-            emaTimeframe: tf,
-            emaTriggerOn: alert.emaTriggerOn ?? 'candle_close',
-            withinPct: alert.withinPct,
-            createdAt: alert.createdAt,
-          },
-          bars,
-          {
-            nowMs: timestamp,
-            livePrice,
-            previousObservedPrice: prevPrice,
-          }
-        );
-
-        if (evalRes.triggered && evalRes.emaValue !== null && evalRes.evaluatedPrice !== null) {
-          triggered = true;
-          triggeredPrice = evalRes.evaluatedPrice;
-          resolvedTargetPrice = evalRes.emaValue;
-        }
-      } else {
-        const currentPrice = latestPrices.get(alert.symbol);
-        if (currentPrice === undefined || !Number.isFinite(currentPrice) || currentPrice <= 0) {
-          continue;
-        }
-        if (evaluateServerAlertTrigger(alert, prevPrice, currentPrice)) {
-          triggered = true;
-          triggeredPrice = currentPrice;
-        }
-      }
-
-      if (!triggered || triggeredPrice === null) continue;
-
-      const spotCheck = await verifyAlertTriggerSpotConfirmation({
-        symbol: alert.symbol,
-        alertType: alert.alertType,
-        condition: alert.condition,
-        targetPrice: resolvedTargetPrice,
-        candidatePrice: triggeredPrice,
-        lastValidPrice: prevPrice,
-        requireWhenHistoryMissing: false,
-        withinPct: alert.withinPct,
-        emaTriggerOn: alert.emaTriggerOn,
-        fetchSpotPrice: getCronSpotPrice,
-      });
-
-      if (spotCheck.required) {
-        if (!spotCheck.confirmed) {
-          serverAlertSpotRejectionCooldown.markRejected(alert.id, timestamp);
-          rejectedSymbols.add(alert.symbol);
-          console.warn('[cron/check-alerts] Rejected anomalous trigger:', {
-            alertId: alert.id,
-            symbol: alert.symbol,
-            alertType: alert.alertType,
-            condition: alert.condition,
-            rawPrice: triggeredPrice,
-            confirmedSpotPrice: spotCheck.freshSpot?.price ?? null,
-            confirmedUpstreamSymbol: spotCheck.freshSpot?.upstreamSymbol ?? null,
-            venueFallback: spotCheck.freshSpot?.venueFallback ?? null,
-            targetPrice: resolvedTargetPrice,
-            lastValidPrice: prevPrice,
-            checkReason: spotCheck.spotDecision.reason,
-            rejectionReason: spotCheck.validation?.reason ?? 'spot_check_failed',
-            disagreementPct: spotCheck.validation?.disagreementPct ?? null,
-          });
-          continue;
-        }
-
-        triggeredPrice = spotCheck.effectivePrice;
-        if (spotCheck.freshSpot && Number.isFinite(spotCheck.freshSpot.price) && spotCheck.freshSpot.price > 0) {
-          latestPrices.set(alert.symbol, spotCheck.freshSpot.price);
-          confirmedSpotSymbols.add(alert.symbol);
-        }
-      }
-
-      triggeredCount += 1;
-
-      // Mark inactive immediately in memory so subsequent warm cron runs never fire duplicates
-      serverActiveAlertsByUid.get(alert.ownerId)?.delete(alert.id);
-      serverActiveAlertsByUid.get(MIRROR_OWNER_BUCKET)?.delete(alert.id);
-
-      const triggeredRecord: ServerTriggeredRecord = {
-        id: alert.id,
-        triggeredAt: timestamp,
-        triggeredPrice,
-        ...(alert.alertType === 'ema' && resolvedTargetPrice > 0
-          ? { triggeredEmaValue: resolvedTargetPrice }
-          : {}),
-      };
-      serverTriggeredMirrorById.set(alert.id, triggeredRecord);
-
-      if (alert.ownerId !== MIRROR_OWNER_BUCKET) {
-        let userTriggeredMap = serverTriggeredAlertsByUid.get(alert.ownerId);
-        if (!userTriggeredMap) {
-          userTriggeredMap = new Map<string, ServerTriggeredRecord>();
-          serverTriggeredAlertsByUid.set(alert.ownerId, userTriggeredMap);
-        }
-        userTriggeredMap.set(alert.id, triggeredRecord);
-      }
-
-      if (alert.fromFirestoreRest && alert.idToken) {
-        await markFirestoreAlertTriggeredViaRest(
-          alert.ownerId,
-          alert.id,
-          alert.idToken,
-          alert.alertType === 'ema' ? resolvedTargetPrice : undefined
-        );
-      }
-
-      const dedupKey =
-        alert.alertType === 'ema'
-          ? `${alert.id}:ema:${alert.emaTimeframe ?? '1d'}:${alert.emaPeriod ?? 0}`
-          : `${alert.id}:${alert.targetPrice}`;
-      if (claimTelegramDeliverySlot(dedupKey)) {
-        const message = formatTelegramAlertMessage({
-          symbol: alert.symbol,
-          alertType: alert.alertType,
-          condition: alert.condition,
-          targetPrice: resolvedTargetPrice,
-          triggeredPrice,
-          emaPeriod: alert.emaPeriod,
-          emaTimeframe: alert.emaTimeframe,
-          emaTriggerOn: alert.emaTriggerOn,
-          withinPct: alert.withinPct,
-          note: alert.note,
-        });
-        await sendTelegramMessage(message);
-      }
-    }
-
-    // Update Firestore mirror (PATCH) whenever any alert triggered so it never re-fires after another cold start
-    if (triggeredCount > 0) {
-      await patchAlertMirrorInFirestore(
-        buildMirrorAlertListFromMemory(),
-        buildMirrorTriggeredListFromMemory()
-      );
-    }
-
-    for (const [sym, price] of latestPrices.entries()) {
-      if (!Number.isFinite(price) || price <= 0) continue;
-      if (rejectedSymbols.has(sym)) continue;
-      const existingLast = serverLastObservedPriceBySymbol.get(sym);
-      if (
-        existingLast !== undefined &&
-        !confirmedSpotSymbols.has(sym) &&
-        (computeRelativePriceDeviation(price, existingLast) ?? 0) > ALERT_OUTLIER_DEVIATION_THRESHOLD
-      ) {
-        continue;
-      }
-      serverLastObservedPriceBySymbol.set(sym, price);
-    }
+    const cronResult = await runCronAlertsEvaluationCycle({
+      activeAlertsToCheck,
+      latestPrices,
+      barsByPair,
+      stores: {
+        activeAlertsByUid: serverActiveAlertsByUid,
+        triggeredAlertsByUid: serverTriggeredAlertsByUid,
+        triggeredMirrorById: serverTriggeredMirrorById,
+        lastObservedPriceBySymbol: serverLastObservedPriceBySymbol,
+        spotRejectionCooldown: serverAlertSpotRejectionCooldown,
+        telegramDeliveryTracker: serverTelegramDeliveryTracker,
+      },
+      fetchSpotPrice: fetchServerFreshSingleSymbolSpotPrice,
+      markFirestoreAlertTriggered: markFirestoreAlertTriggeredViaRest,
+      patchAlertMirror: patchAlertMirrorInFirestore,
+      nowMs: timestamp,
+    });
 
     res.json({
-      checked: activeAlertsToCheck.length,
-      triggered: triggeredCount,
-      timestamp,
+      checked: cronResult.checked,
+      triggered: cronResult.triggered,
+      timestamp: cronResult.timestamp,
     });
   };
 

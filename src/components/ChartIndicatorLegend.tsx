@@ -1,6 +1,11 @@
-import React from 'react';
+import React, { useSyncExternalStore } from 'react';
 import { BellPlus, Eye, EyeOff, Settings, X } from 'lucide-react';
 import type { IndicatorKey, IndicatorSettings, TimeframeInterval } from '../types/trading';
+import {
+  EMPTY_OVERLAY_LEGEND_SNAPSHOT,
+  formatOverlayLegendValue,
+  type OverlayLegendStore,
+} from '../utils/chartOverlayLegend';
 import { formatTimeframeBadge } from '../utils/cronAlerts';
 import { formatPrice, getCurrencySymbol } from '../utils/market';
 import type { ChartPositionMatch } from '../utils/portfolio';
@@ -17,6 +22,9 @@ import {
   resolveVwapStyle,
 } from '../utils/storage';
 
+const NOOP_SUBSCRIBE = () => () => {};
+const GET_EMPTY_OVERLAY_SNAPSHOT = () => EMPTY_OVERLAY_LEGEND_SNAPSHOT;
+
 interface ChartIndicatorLegendProps {
   indicators: IndicatorSettings;
   hiddenIndicators: Partial<Record<IndicatorKey, boolean>>;
@@ -32,6 +40,8 @@ interface ChartIndicatorLegendProps {
   hiddenForCompareMode?: boolean;
   onToggleAvgEntryLine?: () => void;
   onToggleTradeMarkers?: () => void;
+  overlayValuesStore?: OverlayLegendStore | null;
+  topOffsetPx?: number;
 }
 
 interface LegendRow {
@@ -40,6 +50,7 @@ interface LegendRow {
   params: string;
   color: string;
   periodBadges?: Array<{ period: number; color: string; enabled: boolean }>;
+  bollColors?: { upper: string; basis: string; lower: string };
 }
 
 export function ChartIndicatorLegend({
@@ -57,7 +68,15 @@ export function ChartIndicatorLegend({
   hiddenForCompareMode = false,
   onToggleAvgEntryLine,
   onToggleTradeMarkers,
+  overlayValuesStore = null,
+  topOffsetPx = 48,
 }: ChartIndicatorLegendProps) {
+  const overlayValues = useSyncExternalStore(
+    overlayValuesStore ? overlayValuesStore.subscribe : NOOP_SUBSCRIBE,
+    overlayValuesStore ? overlayValuesStore.getSnapshot : GET_EMPTY_OVERLAY_SNAPSHOT,
+    GET_EMPTY_OVERLAY_SNAPSHOT
+  );
+
   const rows: LegendRow[] = [];
 
   if (indicators.ema.enabled) {
@@ -95,6 +114,11 @@ export function ChartIndicatorLegend({
       label: 'BOLL',
       params: `${indicators.boll.period}, ${indicators.boll.stdDev}`,
       color: bollStyle.upper.color,
+      bollColors: {
+        upper: bollStyle.upper.color,
+        basis: bollStyle.basis.color,
+        lower: bollStyle.lower.color,
+      },
     });
   }
   if (indicators.vwap.enabled) {
@@ -158,11 +182,12 @@ export function ChartIndicatorLegend({
       data-testid="chart-indicator-legend"
       aria-label="Active chart indicators"
       style={{
+        top: `${topOffsetPx}px`,
         fontFamily: fontFamilyCss,
         fontSize: `${typography.fontSize}px`,
         fontWeight: fontWeightVal,
       }}
-      className="pointer-events-none absolute top-[58px] left-2.5 right-20 z-10 flex flex-col items-start gap-1.5 select-none"
+      className="pointer-events-none absolute left-2.5 right-[92px] z-10 flex flex-col items-start gap-1 select-none"
     >
       {rows.map((row) => {
         const isHidden = Boolean(hiddenIndicators[row.key]);
@@ -173,12 +198,18 @@ export function ChartIndicatorLegend({
               row.periodBadges?.[0]?.period ??
               200
             : null;
+        const maSeriesValues =
+          row.key === 'ema'
+            ? overlayValues.ema
+            : row.key === 'sma'
+              ? overlayValues.sma
+              : null;
 
         return (
           <div
             key={row.key}
             data-testid={`indicator-legend-${row.key}`}
-            className={`group pointer-events-auto flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-1 rounded bg-[#131722]/65 px-1.5 py-0.5 leading-normal transition-colors hover:bg-[#1e222d]/90 ${
+            className={`pointer-events-none flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded bg-[#131722]/65 px-1.5 py-0.5 leading-normal ${
               isHidden ? 'text-[#5d606b]' : 'text-[#d1d4dc]'
             }`}
           >
@@ -187,55 +218,77 @@ export function ChartIndicatorLegend({
                 <span className={isHidden ? 'line-through opacity-75' : ''}>{row.label}</span>
                 <span
                   style={{ fontSize: `${badgeFontSize}px` }}
-                  className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums"
+                  className="flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums"
                 >
-                  {row.periodBadges.map((badge) => {
+                  {row.periodBadges.map((badge, badgeIdx) => {
                     const dimmed = isHidden || !badge.enabled;
-                    const canAlertBadge = row.key === 'ema' && Boolean(onCreateEmaAlert) && badge.enabled;
-                    if (canAlertBadge) {
-                      return (
-                        <button
-                          key={badge.period}
-                          type="button"
-                          data-testid={`indicator-legend-${row.key}-${badge.period}`}
-                          title={`Create ${tfLabel} EMA ${badge.period} alert`}
-                          aria-label={`Create ${tfLabel} EMA ${badge.period} alert`}
-                          onClick={() => onCreateEmaAlert?.(badge.period)}
-                          className="inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[#38bdf8]/18 hover:text-[#bae6fd]"
-                        >
-                          <span
-                            aria-hidden="true"
-                            style={{ backgroundColor: dimmed ? '#5d606b' : badge.color }}
-                            className="h-2 w-2 shrink-0 rounded-full"
-                          />
-                          <span
-                            className={
-                              dimmed ? 'text-[#5d606b] line-through opacity-70' : 'text-[#9598a1]'
-                            }
-                          >
-                            {badge.period}
-                          </span>
-                        </button>
-                      );
-                    }
+                    const canAlertBadge =
+                      row.key === 'ema' && Boolean(onCreateEmaAlert) && badge.enabled;
+                    const hasInlineValue =
+                      !dimmed && maSeriesValues !== null && maSeriesValues.length > badgeIdx;
+                    const inlineValueText = hasInlineValue
+                      ? formatOverlayLegendValue(maSeriesValues[badgeIdx], pricePrecision)
+                      : null;
+
                     return (
                       <span
-                        key={badge.period}
-                        data-testid={`indicator-legend-${row.key}-${badge.period}`}
-                        className="inline-flex items-center gap-1"
+                        key={`${badge.period}-${badgeIdx}`}
+                        className="inline-flex items-center gap-1 whitespace-nowrap"
                       >
-                        <span
-                          aria-hidden="true"
-                          style={{ backgroundColor: dimmed ? '#5d606b' : badge.color }}
-                          className="h-2 w-2 shrink-0 rounded-full"
-                        />
-                        <span
-                          className={
-                            dimmed ? 'text-[#5d606b] line-through opacity-70' : 'text-[#9598a1]'
-                          }
-                        >
-                          {badge.period}
-                        </span>
+                        {canAlertBadge ? (
+                          <button
+                            type="button"
+                            data-testid={`indicator-legend-${row.key}-${badge.period}`}
+                            title={`Create ${tfLabel} EMA ${badge.period} alert`}
+                            aria-label={`Create ${tfLabel} EMA ${badge.period} alert`}
+                            onClick={() => onCreateEmaAlert?.(badge.period)}
+                            className="pointer-events-auto inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[#38bdf8]/18 hover:text-[#bae6fd]"
+                          >
+                            <span
+                              aria-hidden="true"
+                              style={{ backgroundColor: dimmed ? '#5d606b' : badge.color }}
+                              className="h-2 w-2 shrink-0 rounded-full"
+                            />
+                            <span
+                              className={
+                                dimmed
+                                  ? 'text-[#5d606b] line-through opacity-70'
+                                  : 'text-[#9598a1]'
+                              }
+                            >
+                              {badge.period}
+                            </span>
+                          </button>
+                        ) : (
+                          <span
+                            data-testid={`indicator-legend-${row.key}-${badge.period}`}
+                            className="inline-flex items-center gap-1"
+                          >
+                            <span
+                              aria-hidden="true"
+                              style={{ backgroundColor: dimmed ? '#5d606b' : badge.color }}
+                              className="h-2 w-2 shrink-0 rounded-full"
+                            />
+                            <span
+                              className={
+                                dimmed
+                                  ? 'text-[#5d606b] line-through opacity-70'
+                                  : 'text-[#9598a1]'
+                              }
+                            >
+                              {badge.period}
+                            </span>
+                          </span>
+                        )}
+                        {inlineValueText !== null && (
+                          <span
+                            data-testid={`indicator-value-${row.key}-${badge.period}`}
+                            style={{ color: badge.color }}
+                            className="pointer-events-none tabular-nums"
+                          >
+                            {inlineValueText}
+                          </span>
+                        )}
                       </span>
                     );
                   })}
@@ -257,16 +310,45 @@ export function ChartIndicatorLegend({
                     ({row.params})
                   </span>
                 )}
+                {row.key === 'boll' && !isHidden && overlayValues.boll && row.bollColors && (
+                  <span
+                    data-testid="indicator-value-boll"
+                    style={{ fontSize: `${badgeFontSize}px` }}
+                    className="pointer-events-none inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums"
+                  >
+                    <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
+                      <span className="text-[#787b86]">UP</span>
+                      <span style={{ color: row.bollColors.upper }}>
+                        {formatOverlayLegendValue(overlayValues.boll.up, pricePrecision)}
+                      </span>
+                    </span>
+                    <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
+                      <span className="text-[#787b86]">MID</span>
+                      <span style={{ color: row.bollColors.basis }}>
+                        {formatOverlayLegendValue(overlayValues.boll.mid, pricePrecision)}
+                      </span>
+                    </span>
+                    <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
+                      <span className="text-[#787b86]">DN</span>
+                      <span style={{ color: row.bollColors.lower }}>
+                        {formatOverlayLegendValue(overlayValues.boll.dn, pricePrecision)}
+                      </span>
+                    </span>
+                  </span>
+                )}
+                {row.key === 'vwap' && !isHidden && overlayValues.vwap !== null && (
+                  <span
+                    data-testid="indicator-value-vwap"
+                    style={{ color: row.color, fontSize: `${badgeFontSize}px` }}
+                    className="pointer-events-none whitespace-nowrap tabular-nums"
+                  >
+                    {formatOverlayLegendValue(overlayValues.vwap, pricePrecision)}
+                  </span>
+                )}
               </>
             )}
 
-            <div
-              className={`ml-0.5 flex items-center gap-0.5 transition-opacity ${
-                isHidden || canConfigure
-                  ? 'opacity-75 group-hover:opacity-100 focus-within:opacity-100'
-                  : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
-              }`}
-            >
+            <div className="pointer-events-auto ml-0.5 flex items-center gap-0.5 opacity-75 transition-opacity hover:opacity-100 focus-within:opacity-100">
               {row.key === 'ema' && onCreateEmaAlert && firstEnabledEmaPeriod !== null && (
                 <button
                   type="button"
@@ -324,7 +406,7 @@ export function ChartIndicatorLegend({
       {showPositionRow && chartPosition && (
         <div
           data-testid="indicator-legend-position"
-          className="pointer-events-auto flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded bg-[#131722]/75 px-1.5 py-0.5 leading-normal text-[#d1d4dc] transition-colors hover:bg-[#1e222d]/95"
+          className="pointer-events-none flex max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded bg-[#131722]/75 px-1.5 py-0.5 leading-normal text-[#d1d4dc]"
         >
           {hasAvgEntry && chartPosition.avgBuyPrice !== null && (
             <button
@@ -337,7 +419,7 @@ export function ChartIndicatorLegend({
                   : 'Show Average Entry price line'
               }
               onClick={onToggleAvgEntryLine}
-              className={`inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[#2a2e39]/80 ${
+              className={`pointer-events-auto inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[#2a2e39]/80 ${
                 showAvgEntryLine ? 'text-[#bae6fd]' : 'text-[#5d606b]'
               }`}
             >
@@ -373,7 +455,7 @@ export function ChartIndicatorLegend({
                   : 'Show Buy/Sell trade execution markers'
               }
               onClick={onToggleTradeMarkers}
-              className={`inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[#2a2e39]/80 ${
+              className={`pointer-events-auto inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[#2a2e39]/80 ${
                 showTradeMarkers ? 'text-[#d1d4dc]' : 'text-[#5d606b]'
               }`}
             >
