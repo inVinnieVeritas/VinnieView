@@ -21,8 +21,25 @@ import {
   type VerifiedFirebaseUser,
 } from './server/firestoreRest.ts';
 import {
+  BINANCE_SYMBOL_REGEX,
+  DEX_SYMBOL_REGEX,
+  KRAKEN_SYMBOL_REGEX,
+  KUCOIN_SYMBOL_REGEX,
+  OKX_SYMBOL_REGEX,
+  TRADINGVIEW_FUTURES_REGEX,
+  createMemoizedSpotFetcher,
+  createSpotRejectionCooldownTracker,
+  fetchFreshSingleSymbolSpotPrice,
+  fetchJsonWithTimeout,
+  filterPlausibleCronEmaLivePrice,
+  normalizeBinanceSymbolServer,
+  resolvePlausibleEmaLivePrices,
+  toYahooFinanceSymbol,
+  verifyAlertTriggerSpotConfirmation,
+  type FreshSingleSymbolSpotResult,
+} from './server/spotChecks.ts';
+import {
   ALERT_OUTLIER_DEVIATION_THRESHOLD,
-  ALERT_SPOT_REJECTION_COOLDOWN_MS,
   computeRelativePriceDeviation,
   evaluateEmaAlertOnBars,
   evaluateServerAlertTrigger,
@@ -33,10 +50,7 @@ import {
   isCronAlertTimeframe,
   isCronEmaCondition,
   isCronStaticCondition,
-  isLivePricePlausibleForBars,
-  needsFreshSpotConfirmation,
   resolveServerAlertSource,
-  validateConfirmedSpotTrigger,
   verifyUpstreamSpotSymbolMatch,
   type CronAlertCondition,
   type CronAlertSource,
@@ -176,7 +190,6 @@ const KUCOIN_INTERVAL_MAP: Record<string, string> = {
 };
 const ALLOWED_STOCK_QUOTE_TYPES = new Set(['EQUITY', 'ETF', 'INDEX', 'MUTUALFUND', 'FUTURE']);
 const STOCK_SYMBOL_REGEX = /^[A-Z0-9^][A-Z0-9.\-^]{0,19}$/;
-const TRADINGVIEW_FUTURES_REGEX = /^([A-Z0-9]{1,10})1!$/;
 const YAHOO_FUTURES_REGEX = /^([A-Z0-9]{1,10})=F$/;
 
 const KNOWN_FUTURES_METADATA: Record<string, { name: string; exchange: string }> = {
@@ -234,15 +247,6 @@ function getFuturesRootServer(symbol: string): string | null {
   return null;
 }
 
-function toYahooFinanceSymbol(symbol: string): string {
-  const upper = symbol.trim().toUpperCase();
-  const tvMatch = TRADINGVIEW_FUTURES_REGEX.exec(upper);
-  if (tvMatch) {
-    return `${tvMatch[1]}=F`;
-  }
-  return upper;
-}
-
 const DEFAULT_PRIORITY = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'BTCEUR'];
 const DEFAULT_KRAKEN_PRIORITY = [
   'KRAKEN:XMR-USD',
@@ -294,9 +298,6 @@ const DEX_NETWORK_CONFIG: Record<
 const DS_CHAIN_TO_NETWORK = new Map<string, DexNetwork>(
   Object.entries(DEX_NETWORK_CONFIG).map(([net, cfg]) => [cfg.dsChain, net as DexNetwork])
 );
-
-const DEX_SYMBOL_REGEX =
-  /^DEX:(solana|eth|base|arbitrum|bsc|polygon|avax|optimism|sui|ton):([A-Z0-9]{1,16}):([a-zA-Z0-9]{20,66})$/;
 
 interface MarketPairRecord {
   symbol: string;
@@ -1960,25 +1961,6 @@ function normalizeDexScreenerPairs(rawPairs: DexScreenerPairRaw[], query: string
   return results;
 }
 
-async function fetchJsonWithTimeout(
-  url: string,
-  timeoutMs = 10000,
-  acceptHeader = 'application/json'
-): Promise<{ status: number; data: unknown }> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: { Accept: acceptHeader, 'User-Agent': 'VinnieView/2.0' },
-    });
-    const data = await response.json().catch(() => null);
-    return { status: response.status, data };
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
 async function fetchGeckoTerminalTokenPoolsForNetwork(
   network: DexNetwork,
   tokenAddress: string
@@ -2765,35 +2747,7 @@ const ALLOWED_ANALYTICS_RANGES = new Set<PortfolioAnalyticsRange>([
 const PORTFOLIO_24H_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
 const PORTFOLIO_LONG_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const FX_RATE_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
-const BINANCE_SYMBOL_REGEX = /^[A-Z0-9]{1,16}(USDT|USDC|EUR)$/;
-const KRAKEN_SYMBOL_REGEX = /^KRAKEN:([A-Z0-9]{1,20}-(USD|USDT|USDC|EUR))$/;
-const KUCOIN_SYMBOL_REGEX = /^KUCOIN:([A-Z0-9]{1,20}-(USDT|USDC|EUR))$/;
-const OKX_SYMBOL_REGEX = /^OKX:([A-Z0-9]{1,20}-(USDT|USDC|EUR))$/;
 const CURRENCY_CODE_REGEX = /^[A-Z]{3,6}$/;
-
-function normalizeBinanceSymbolServer(raw: string): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (
-    !trimmed ||
-    trimmed.startsWith('DEX:') ||
-    trimmed.startsWith('KRAKEN:') ||
-    trimmed.startsWith('KUCOIN:') ||
-    trimmed.startsWith('OKX:')
-  ) {
-    return null;
-  }
-  const upper = trimmed.toUpperCase();
-  if (upper.includes('/')) {
-    const parts = upper.split('/');
-    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
-    const base = parts[0] === 'XBT' ? 'BTC' : parts[0];
-    const quote = parts[1] === 'USD' ? 'USDT' : parts[1];
-    const compact = `${base}${quote}`;
-    return BINANCE_SYMBOL_REGEX.test(compact) ? compact : null;
-  }
-  return BINANCE_SYMBOL_REGEX.test(upper) ? upper : null;
-}
 
 const FALLBACK_FX_RATES_TO_USD: Record<string, number> = {
   USD: 1,
@@ -3210,31 +3164,8 @@ const serverTriggeredAlertsByUid = new Map<string, Map<string, ServerTriggeredRe
 const serverTriggeredMirrorById = new Map<string, ServerTriggeredRecord>();
 const serverLastObservedPriceBySymbol = new Map<string, number>();
 const recentTelegramDeliveries = new Map<string, number>();
-const MAX_SPOT_COOLDOWN_ENTRIES = 500;
-const serverAlertSpotRejectionCooldown = new Map<string, number>();
+const serverAlertSpotRejectionCooldown = createSpotRejectionCooldownTracker();
 let mirrorHydratedFromFirestore = false;
-
-function isAlertInSpotRejectionCooldown(alertId: string, nowMs = Date.now()): boolean {
-  const expiresAt = serverAlertSpotRejectionCooldown.get(alertId);
-  if (expiresAt === undefined) return false;
-  if (expiresAt <= nowMs) {
-    serverAlertSpotRejectionCooldown.delete(alertId);
-    return false;
-  }
-  return true;
-}
-
-function markAlertSpotRejectionCooldown(alertId: string, nowMs = Date.now()): void {
-  if (serverAlertSpotRejectionCooldown.size >= MAX_SPOT_COOLDOWN_ENTRIES) {
-    for (const [key, exp] of serverAlertSpotRejectionCooldown.entries()) {
-      if (exp <= nowMs || serverAlertSpotRejectionCooldown.size >= MAX_SPOT_COOLDOWN_ENTRIES) {
-        serverAlertSpotRejectionCooldown.delete(key);
-      }
-      if (serverAlertSpotRejectionCooldown.size < MAX_SPOT_COOLDOWN_ENTRIES) break;
-    }
-  }
-  serverAlertSpotRejectionCooldown.set(alertId, nowMs + ALERT_SPOT_REJECTION_COOLDOWN_MS);
-}
 
 function isValidServerAlertSymbol(symbol: string): boolean {
   const trimmed = symbol.trim();
@@ -4131,438 +4062,16 @@ async function fetchLatestAlertPrices(uniqueSymbols: string[]): Promise<Map<stri
   return prices;
 }
 
-interface FreshSingleSymbolSpotResult {
-  price: number;
-  upstreamSymbol: string;
-  source: CronAlertSource;
-  venueFallback?: string;
-}
-
-const BINANCE_US_BASE_URL = 'https://api.binance.us/api/v3';
-
-function splitBinanceCompactPair(compact: string): { base: string; quote: string } | null {
-  for (const quote of ['USDT', 'USDC', 'FDUSD', 'BUSD', 'EUR', 'USD'] as const) {
-    if (compact.endsWith(quote) && compact.length > quote.length) {
-      return { base: compact.slice(0, -quote.length), quote };
-    }
-  }
-  return null;
-}
-
-/**
- * Fetches an uncached, single-symbol live spot price directly from the alert's authoritative venue
- * (bypassing bulk snapshot caches) and verifies the returned upstream ticker matches the requested symbol.
- * Returns null on any network/upstream error or symbol mismatch so callers fail closed.
- */
-async function fetchFreshSingleSymbolSpotPrice(
-  symbol: string,
-  depth = 0
+async function fetchServerFreshSingleSymbolSpotPrice(
+  symbol: string
 ): Promise<FreshSingleSymbolSpotResult | null> {
-  if (!symbol || depth > 2) return null;
-  const source = resolveServerAlertSource(symbol);
-
-  try {
-    if (source === 'ratio') {
-      const parsed = parseRatioSymbol(symbol);
-      if (!parsed) return null;
-      const [numSpot, denSpot] = await Promise.all([
-        fetchFreshSingleSymbolSpotPrice(parsed.numerator, depth + 1),
-        fetchFreshSingleSymbolSpotPrice(parsed.denominator, depth + 1),
-      ]);
-      if (!numSpot || !denSpot || denSpot.price <= 0) return null;
-      const ratioPrice = numSpot.price / denSpot.price;
-      if (!Number.isFinite(ratioPrice) || ratioPrice <= 0) return null;
-      return {
-        price: ratioPrice,
-        upstreamSymbol: `${numSpot.upstreamSymbol}/${denSpot.upstreamSymbol}`,
-        source: 'ratio',
-      };
-    }
-
-    if (source === 'binance') {
-      const normalized = normalizeBinanceSymbolServer(symbol);
-      if (!normalized) return null;
-
-      let sawGeoBlock = false;
-
-      // 1. Primary Binance public market-data host (data-api.binance.vision)
-      try {
-        const { status, data } = await fetchJsonWithTimeout(
-          `${BINANCE_BASE_URL}/ticker/price?symbol=${encodeURIComponent(normalized)}`,
-          5000
-        );
-        if (status === 451 || status === 403) {
-          sawGeoBlock = true;
-        } else if (status === 200 && data && typeof data === 'object') {
-          const rec = data as { symbol?: string; price?: string };
-          const price = Number(rec.price);
-          if (
-            Number.isFinite(price) &&
-            price > 0 &&
-            verifyUpstreamSpotSymbolMatch({
-              source: 'binance',
-              requestedSymbol: symbol,
-              upstreamSymbol: rec.symbol,
-            })
-          ) {
-            return { price, upstreamSymbol: rec.symbol ?? normalized, source: 'binance' };
-          }
-        }
-      } catch {
-        // Fall through to secondary Binance spot check
-      }
-
-      // 2. Fallback: Binance 1m latest candle close on data-api.binance.vision
-      try {
-        const { status, data } = await fetchJsonWithTimeout(
-          `${BINANCE_BASE_URL}/klines?symbol=${encodeURIComponent(normalized)}&interval=1m&limit=1`,
-          5000
-        );
-        if (status === 451 || status === 403) {
-          sawGeoBlock = true;
-        } else if (status === 200 && Array.isArray(data) && Array.isArray(data[0])) {
-          const closePrice = Number((data[0] as unknown[])[4]);
-          if (Number.isFinite(closePrice) && closePrice > 0) {
-            return {
-              price: closePrice,
-              upstreamSymbol: normalized,
-              source: 'binance',
-              venueFallback: 'binance_klines_1m',
-            };
-          }
-        }
-      } catch {
-        // Fall through to Binance US / geo-block fallback
-      }
-
-      // 3. Fallback: Binance US ticker/price (helps when global Binance returns HTTP 451)
-      try {
-        const { status, data } = await fetchJsonWithTimeout(
-          `${BINANCE_US_BASE_URL}/ticker/price?symbol=${encodeURIComponent(normalized)}`,
-          5000
-        );
-        if (status === 451 || status === 403) {
-          sawGeoBlock = true;
-        } else if (status === 200 && data && typeof data === 'object') {
-          const rec = data as { symbol?: string; price?: string };
-          const price = Number(rec.price);
-          if (
-            Number.isFinite(price) &&
-            price > 0 &&
-            verifyUpstreamSpotSymbolMatch({
-              source: 'binance',
-              requestedSymbol: symbol,
-              upstreamSymbol: rec.symbol,
-            })
-          ) {
-            return {
-              price,
-              upstreamSymbol: rec.symbol ?? normalized,
-              source: 'binance',
-              venueFallback: 'binance_us',
-            };
-          }
-        }
-      } catch {
-        // Fall through to OKX cross-venue fallback if geo-blocked
-      }
-
-      // 4. Geo-block (HTTP 451/403) cross-venue fallback via OKX spot for the exact same BASE-QUOTE pair
-      if (sawGeoBlock) {
-        const split = splitBinanceCompactPair(normalized);
-        if (split && (split.quote === 'USDT' || split.quote === 'USDC' || split.quote === 'EUR')) {
-          const okxInstId = `${split.base}-${split.quote}`;
-          const { status, data } = await fetchJsonWithTimeout(
-            `${OKX_BASE_URL}/market/ticker?instId=${encodeURIComponent(okxInstId)}`,
-            5000
-          );
-          if (status === 200 && data && typeof data === 'object') {
-            const payload = data as {
-              code?: string;
-              data?: Array<{ instId?: string; last?: string }>;
-            };
-            const row = payload.code === '0' && Array.isArray(payload.data) ? payload.data[0] : null;
-            const price = row ? Number(row.last) : NaN;
-            if (
-              row &&
-              Number.isFinite(price) &&
-              price > 0 &&
-              verifyUpstreamSpotSymbolMatch({
-                source: 'okx',
-                requestedSymbol: `OKX:${okxInstId}`,
-                upstreamSymbol: row.instId,
-              })
-            ) {
-              return {
-                price,
-                upstreamSymbol: row.instId ?? okxInstId,
-                source: 'binance',
-                venueFallback: 'okx_451_fallback',
-              };
-            }
-          }
-        }
-      }
-
-      return null;
-    }
-
-    if (source === 'okx') {
-      const match = OKX_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
-      if (!match) return null;
-      const instId = match[1];
-      const { status, data } = await fetchJsonWithTimeout(
-        `${OKX_BASE_URL}/market/ticker?instId=${encodeURIComponent(instId)}`,
-        5000
-      );
-      if (status !== 200 || !data || typeof data !== 'object') return null;
-      const payload = data as {
-        code?: string;
-        data?: Array<{ instId?: string; last?: string }>;
-      };
-      const row = payload.code === '0' && Array.isArray(payload.data) ? payload.data[0] : null;
-      const price = row ? Number(row.last) : NaN;
-      if (
-        !row ||
-        !Number.isFinite(price) ||
-        price <= 0 ||
-        !verifyUpstreamSpotSymbolMatch({
-          source: 'okx',
-          requestedSymbol: symbol,
-          upstreamSymbol: row.instId,
-        })
-      ) {
-        return null;
-      }
-      return { price, upstreamSymbol: row.instId ?? instId, source: 'okx' };
-    }
-
-    if (source === 'kraken') {
-      const match = KRAKEN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
-      if (!match) return null;
-      const pairId = match[1];
-      let expectedUpstreamKeys: string[] | undefined;
-      let queryPair = pairId.replace('-', '');
-      try {
-        const krakenCatalog = await getKrakenPairs();
-        const meta = krakenCatalog.byPairId.get(pairId);
-        if (meta) {
-          queryPair = meta.upstreamKey;
-          expectedUpstreamKeys = [meta.upstreamKey, meta.pair.symbol];
-        }
-      } catch {
-        // Proceed with compact pairId query; verifyUpstreamSpotSymbolMatch handles legacy aliases
-      }
-      const { status, data } = await fetchJsonWithTimeout(
-        `${KRAKEN_BASE_URL}/Ticker?pair=${encodeURIComponent(queryPair)}`,
-        5000
-      );
-      if (status !== 200 || !data || typeof data !== 'object') return null;
-      const payload = data as {
-        error?: string[];
-        result?: Record<string, { c?: [string, string] }>;
-      };
-      if (Array.isArray(payload.error) && payload.error.length > 0) return null;
-      const entries = Object.entries(payload.result ?? {});
-      for (const [returnedKey, row] of entries) {
-        const price = Number(row?.c?.[0]);
-        if (
-          Number.isFinite(price) &&
-          price > 0 &&
-          verifyUpstreamSpotSymbolMatch({
-            source: 'kraken',
-            requestedSymbol: symbol,
-            upstreamSymbol: returnedKey,
-            expectedUpstreamKeys,
-          })
-        ) {
-          return { price, upstreamSymbol: returnedKey, source: 'kraken' };
-        }
-      }
-      return null;
-    }
-
-    if (source === 'kucoin') {
-      const match = KUCOIN_SYMBOL_REGEX.exec(symbol.trim().toUpperCase());
-      if (!match) return null;
-      const instId = match[1];
-
-      // Prefer /market/stats because it echoes data.symbol in the response payload
-      try {
-        const { status, data } = await fetchJsonWithTimeout(
-          `${KUCOIN_BASE_URL}/market/stats?symbol=${encodeURIComponent(instId)}`,
-          5000
-        );
-        if (status === 200 && data && typeof data === 'object') {
-          const payload = data as {
-            code?: string;
-            data?: { symbol?: string; last?: string };
-          };
-          const price = payload.code === '200000' ? Number(payload.data?.last) : NaN;
-          if (
-            Number.isFinite(price) &&
-            price > 0 &&
-            verifyUpstreamSpotSymbolMatch({
-              source: 'kucoin',
-              requestedSymbol: symbol,
-              upstreamSymbol: payload.data?.symbol,
-            })
-          ) {
-            return {
-              price,
-              upstreamSymbol: payload.data?.symbol ?? instId,
-              source: 'kucoin',
-            };
-          }
-        }
-      } catch {
-        // Fall through to level1 endpoint
-      }
-
-      const { status, data } = await fetchJsonWithTimeout(
-        `${KUCOIN_BASE_URL}/market/orderbook/level1?symbol=${encodeURIComponent(instId)}`,
-        5000
-      );
-      if (status !== 200 || !data || typeof data !== 'object') return null;
-      const payload = data as { code?: string; data?: { price?: string } };
-      const price = payload.code === '200000' ? Number(payload.data?.price) : NaN;
-      if (!Number.isFinite(price) || price <= 0) return null;
-      return {
-        price,
-        upstreamSymbol: instId,
-        source: 'kucoin',
-        venueFallback: 'kucoin_level1',
-      };
-    }
-
-    if (source === 'dex') {
-      const match = DEX_SYMBOL_REGEX.exec(symbol.trim());
-      if (!match) return null;
-      const network = match[1] as DexNetwork;
-      const poolAddress = match[3];
-      const netCfg = DEX_NETWORK_CONFIG[network];
-      if (!netCfg) return null;
-
-      try {
-        const { status, data } = await fetchJsonWithTimeout(
-          `${DEXSCREENER_BASE_URL}/pairs/${netCfg.dsChain}/${encodeURIComponent(poolAddress)}`,
-          6000
-        );
-        if (status === 200 && data && typeof data === 'object') {
-          const payload = data as {
-            pair?: { pairAddress?: string; priceUsd?: string };
-            pairs?: Array<{ pairAddress?: string; priceUsd?: string }>;
-          };
-          const candidates = [
-            ...(payload.pair ? [payload.pair] : []),
-            ...(Array.isArray(payload.pairs) ? payload.pairs : []),
-          ];
-          for (const pair of candidates) {
-            const price = Number(pair.priceUsd);
-            if (
-              Number.isFinite(price) &&
-              price > 0 &&
-              verifyUpstreamSpotSymbolMatch({
-                source: 'dex',
-                requestedSymbol: symbol,
-                upstreamSymbol: pair.pairAddress,
-              })
-            ) {
-              return { price, upstreamSymbol: pair.pairAddress ?? poolAddress, source: 'dex' };
-            }
-          }
-        }
-      } catch {
-        // Fall through to GeckoTerminal pool check
-      }
-
-      const { status, data } = await fetchJsonWithTimeout(
-        `${GECKOTERMINAL_BASE_URL}/networks/${netCfg.gtSlug}/pools/${encodeURIComponent(poolAddress)}`,
-        6000,
-        'application/json;version=20230302'
-      );
-      if (status === 200 && data && typeof data === 'object') {
-        const attrs = (
-          data as {
-            data?: { attributes?: { address?: string; base_token_price_usd?: string } };
-          }
-        ).data?.attributes;
-        const price = Number(attrs?.base_token_price_usd);
-        if (
-          Number.isFinite(price) &&
-          price > 0 &&
-          verifyUpstreamSpotSymbolMatch({
-            source: 'dex',
-            requestedSymbol: symbol,
-            upstreamSymbol: attrs?.address,
-          })
-        ) {
-          return {
-            price,
-            upstreamSymbol: attrs?.address ?? poolAddress,
-            source: 'dex',
-            venueFallback: 'geckoterminal',
-          };
-        }
-      }
-      return null;
-    }
-
-    // Yahoo Finance (stocks, ETFs, continuous futures 1! -> =F)
-    const yahooSym = toYahooFinanceSymbol(symbol);
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6000);
-    try {
-      const response = await fetch(
-        `${YAHOO_CHART_BASE_URL}/${encodeURIComponent(yahooSym)}?interval=1m&range=1d`,
-        {
-          signal: controller.signal,
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': YAHOO_USER_AGENT,
-          },
-        }
-      );
-      if (!response.ok) return null;
-      const payload = (await response.json().catch(() => null)) as {
-        chart?: {
-          result?: Array<{
-            meta?: { symbol?: string; regularMarketPrice?: number };
-            indicators?: { quote?: Array<{ close?: Array<number | null> }> };
-          }>;
-        };
-      } | null;
-      const first = payload?.chart?.result?.[0];
-      if (!first) return null;
-      const returnedSymbol = first.meta?.symbol;
-      if (
-        !verifyUpstreamSpotSymbolMatch({
-          source: 'yahoo',
-          requestedSymbol: symbol,
-          upstreamSymbol: returnedSymbol,
-        })
-      ) {
-        return null;
-      }
-      let price = Number(first.meta?.regularMarketPrice);
-      if (!Number.isFinite(price) || price <= 0) {
-        const closes = first.indicators?.quote?.[0]?.close ?? [];
-        for (let i = closes.length - 1; i >= 0; i--) {
-          const c = closes[i];
-          if (typeof c === 'number' && Number.isFinite(c) && c > 0) {
-            price = c;
-            break;
-          }
-        }
-      }
-      if (!Number.isFinite(price) || price <= 0) return null;
-      return { price, upstreamSymbol: returnedSymbol ?? yahooSym, source: 'yahoo' };
-    } finally {
-      clearTimeout(timeout);
-    }
-  } catch {
-    return null;
-  }
+  return fetchFreshSingleSymbolSpotPrice(symbol, 0, {
+    resolveKrakenPairMeta: async (pairId) => {
+      const krakenCatalog = await getKrakenPairs();
+      const meta = krakenCatalog.byPairId.get(pairId);
+      return meta ? { upstreamKey: meta.upstreamKey, symbol: meta.pair.symbol } : null;
+    },
+  });
 }
 
 const alertCandleCache = new Map<
@@ -7061,53 +6570,28 @@ async function startServer() {
       }
     > = {};
 
-    const emaSpotCheckMemo = new Map<string, FreshSingleSymbolSpotResult | null>();
-    const getMemoizedSpotPrice = async (
-      sym: string
-    ): Promise<FreshSingleSymbolSpotResult | null> => {
-      if (emaSpotCheckMemo.has(sym)) {
-        return emaSpotCheckMemo.get(sym) ?? null;
-      }
-      const spot = await fetchFreshSingleSymbolSpotPrice(sym);
-      emaSpotCheckMemo.set(sym, spot);
-      return spot;
-    };
+    const getMemoizedSpotPrice = createMemoizedSpotFetcher(fetchServerFreshSingleSymbolSpotPrice);
 
     for (const item of parsedItems) {
       const bars = barsByPair.get(`${item.symbol}::${item.emaTimeframe}`) ?? [];
-      let effectiveLivePrice = item.livePrice;
-      let effectivePrevPrice = item.previousObservedPrice;
+      const plausibility = await resolvePlausibleEmaLivePrices({
+        symbol: item.symbol,
+        bars,
+        livePrice: item.livePrice,
+        previousObservedPrice: item.previousObservedPrice,
+        getSpotPrice: getMemoizedSpotPrice,
+      });
+      const effectiveLivePrice = plausibility.effectiveLivePrice;
+      const effectivePrevPrice = plausibility.effectivePrevPrice;
 
-      if (
-        effectiveLivePrice !== undefined &&
-        bars.length > 0 &&
-        !isLivePricePlausibleForBars(effectiveLivePrice, bars, ALERT_OUTLIER_DEVIATION_THRESHOLD)
-      ) {
-        const freshSpot = await getMemoizedSpotPrice(item.symbol);
-        const disagreement =
-          freshSpot && freshSpot.price > 0
-            ? computeRelativePriceDeviation(effectiveLivePrice, freshSpot.price)
-            : null;
-        if (freshSpot && freshSpot.price > 0 && disagreement !== null && disagreement <= 0.05) {
-          effectiveLivePrice = freshSpot.price;
-        } else {
-          console.warn('[alerts/ema-evaluate] Dropped implausible client livePrice:', {
-            symbol: item.symbol,
-            timeframe: item.emaTimeframe,
-            rawLivePrice: effectiveLivePrice,
-            lastBarClose: bars[bars.length - 1]?.close ?? null,
-            confirmedSpotPrice: freshSpot?.price ?? null,
-          });
-          effectiveLivePrice = freshSpot && freshSpot.price > 0 ? freshSpot.price : undefined;
-        }
-      }
-
-      if (
-        effectivePrevPrice !== undefined &&
-        bars.length > 0 &&
-        !isLivePricePlausibleForBars(effectivePrevPrice, bars, ALERT_OUTLIER_DEVIATION_THRESHOLD)
-      ) {
-        effectivePrevPrice = undefined;
+      if (plausibility.droppedLivePrice) {
+        console.warn('[alerts/ema-evaluate] Dropped implausible client livePrice:', {
+          symbol: item.symbol,
+          timeframe: item.emaTimeframe,
+          rawLivePrice: plausibility.rawLivePrice,
+          lastBarClose: plausibility.lastBarClose,
+          confirmedSpotPrice: plausibility.confirmedSpotPrice,
+        });
       }
 
       if (item.condition && isCronEmaCondition(item.condition)) {
@@ -7218,7 +6702,7 @@ async function startServer() {
       return;
     }
 
-    if (isAlertInSpotRejectionCooldown(alertId)) {
+    if (serverAlertSpotRejectionCooldown.isInCooldown(alertId)) {
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: false,
@@ -7237,7 +6721,7 @@ async function startServer() {
       ((condition === 'above' && triggeredPrice < targetPrice) ||
         (condition === 'below' && triggeredPrice > targetPrice))
     ) {
-      markAlertSpotRejectionCooldown(alertId);
+      serverAlertSpotRejectionCooldown.markRejected(alertId);
       console.warn('[alerts/notify-telegram] Rejected trigger failing static condition:', {
         alertId,
         symbol,
@@ -7258,61 +6742,52 @@ async function startServer() {
     }
 
     const lastValidPrice = serverLastObservedPriceBySymbol.get(symbol) ?? null;
-    const spotDecision = needsFreshSpotConfirmation({
-      candidatePrice: triggeredPrice,
+    const spotCheck = await verifyAlertTriggerSpotConfirmation({
+      symbol,
+      alertType,
+      condition,
       targetPrice,
+      candidatePrice: triggeredPrice,
       lastValidPrice,
-      threshold: ALERT_OUTLIER_DEVIATION_THRESHOLD,
       requireWhenHistoryMissing: true,
+      withinPct,
+      emaTriggerOn,
+      fetchSpotPrice: fetchServerFreshSingleSymbolSpotPrice,
     });
 
-    let effectiveTriggeredPrice = triggeredPrice;
-
-    if (spotDecision.required) {
-      const freshSpot = await fetchFreshSingleSymbolSpotPrice(symbol);
-      const validation = validateConfirmedSpotTrigger({
+    if (spotCheck.required && !spotCheck.confirmed) {
+      serverAlertSpotRejectionCooldown.markRejected(alertId);
+      console.warn('[alerts/notify-telegram] Rejected anomalous trigger:', {
+        alertId,
+        symbol,
         alertType,
         condition,
+        rawPrice: triggeredPrice,
+        confirmedSpotPrice: spotCheck.freshSpot?.price ?? null,
+        confirmedUpstreamSymbol: spotCheck.freshSpot?.upstreamSymbol ?? null,
+        venueFallback: spotCheck.freshSpot?.venueFallback ?? null,
         targetPrice,
-        candidatePrice: triggeredPrice,
-        confirmedSpotPrice: freshSpot?.price ?? null,
-        previousPrice: lastValidPrice,
-        withinPct,
-        emaTriggerOn,
+        lastValidPrice,
+        checkReason: spotCheck.spotDecision.reason,
+        rejectionReason: spotCheck.validation?.reason ?? 'spot_check_failed',
+        disagreementPct: spotCheck.validation?.disagreementPct ?? null,
       });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: false,
+        delivered: false,
+        rejected: true,
+        reason: spotCheck.validation?.reason ?? 'spot_check_failed',
+        confirmedSpotPrice: spotCheck.freshSpot?.price ?? null,
+        configured: true,
+      });
+      return;
+    }
 
-      if (!validation.confirmed) {
-        markAlertSpotRejectionCooldown(alertId);
-        console.warn('[alerts/notify-telegram] Rejected anomalous trigger:', {
-          alertId,
-          symbol,
-          alertType,
-          condition,
-          rawPrice: triggeredPrice,
-          confirmedSpotPrice: freshSpot?.price ?? null,
-          confirmedUpstreamSymbol: freshSpot?.upstreamSymbol ?? null,
-          venueFallback: freshSpot?.venueFallback ?? null,
-          targetPrice,
-          lastValidPrice,
-          checkReason: spotDecision.reason,
-          rejectionReason: validation.reason,
-          disagreementPct: validation.disagreementPct,
-        });
-        res.setHeader('Cache-Control', 'no-store');
-        res.json({
-          ok: false,
-          delivered: false,
-          rejected: true,
-          reason: validation.reason,
-          confirmedSpotPrice: freshSpot?.price ?? null,
-          configured: true,
-        });
-        return;
-      }
-
-      effectiveTriggeredPrice = validation.effectivePrice ?? triggeredPrice;
-      if (freshSpot && Number.isFinite(freshSpot.price) && freshSpot.price > 0) {
-        serverLastObservedPriceBySymbol.set(symbol, freshSpot.price);
+    const effectiveTriggeredPrice = spotCheck.effectivePrice;
+    if (spotCheck.required) {
+      if (spotCheck.freshSpot && Number.isFinite(spotCheck.freshSpot.price) && spotCheck.freshSpot.price > 0) {
+        serverLastObservedPriceBySymbol.set(symbol, spotCheck.freshSpot.price);
       }
     } else {
       serverLastObservedPriceBySymbol.set(symbol, triggeredPrice);
@@ -7522,23 +6997,12 @@ async function startServer() {
     }
 
     let triggeredCount = 0;
-    const cronSpotMemo = new Map<string, FreshSingleSymbolSpotResult | null>();
     const rejectedSymbols = new Set<string>();
     const confirmedSpotSymbols = new Set<string>();
-
-    const getCronSpotPrice = async (
-      sym: string
-    ): Promise<FreshSingleSymbolSpotResult | null> => {
-      if (cronSpotMemo.has(sym)) {
-        return cronSpotMemo.get(sym) ?? null;
-      }
-      const spot = await fetchFreshSingleSymbolSpotPrice(sym);
-      cronSpotMemo.set(sym, spot);
-      return spot;
-    };
+    const getCronSpotPrice = createMemoizedSpotFetcher(fetchServerFreshSingleSymbolSpotPrice);
 
     for (const alert of activeAlertsToCheck) {
-      if (isAlertInSpotRejectionCooldown(alert.id, timestamp)) {
+      if (serverAlertSpotRejectionCooldown.isInCooldown(alert.id, timestamp)) {
         continue;
       }
 
@@ -7552,12 +7016,7 @@ async function startServer() {
         const tf = alert.emaTimeframe ?? '1d';
         const bars = barsByPair.get(`${alert.symbol}::${tf}`) ?? [];
         const rawLivePrice = latestPrices.get(alert.symbol) ?? null;
-        const livePrice =
-          rawLivePrice !== null &&
-          (bars.length === 0 ||
-            isLivePricePlausibleForBars(rawLivePrice, bars, ALERT_OUTLIER_DEVIATION_THRESHOLD))
-            ? rawLivePrice
-            : null;
+        const livePrice = filterPlausibleCronEmaLivePrice(rawLivePrice, bars);
 
         const evalRes = evaluateEmaAlertOnBars(
           {
@@ -7596,29 +7055,22 @@ async function startServer() {
 
       if (!triggered || triggeredPrice === null) continue;
 
-      const spotDecision = needsFreshSpotConfirmation({
-        candidatePrice: triggeredPrice,
+      const spotCheck = await verifyAlertTriggerSpotConfirmation({
+        symbol: alert.symbol,
+        alertType: alert.alertType,
+        condition: alert.condition,
         targetPrice: resolvedTargetPrice,
+        candidatePrice: triggeredPrice,
         lastValidPrice: prevPrice,
-        threshold: ALERT_OUTLIER_DEVIATION_THRESHOLD,
         requireWhenHistoryMissing: false,
+        withinPct: alert.withinPct,
+        emaTriggerOn: alert.emaTriggerOn,
+        fetchSpotPrice: getCronSpotPrice,
       });
 
-      if (spotDecision.required) {
-        const freshSpot = await getCronSpotPrice(alert.symbol);
-        const validation = validateConfirmedSpotTrigger({
-          alertType: alert.alertType,
-          condition: alert.condition,
-          targetPrice: resolvedTargetPrice,
-          candidatePrice: triggeredPrice,
-          confirmedSpotPrice: freshSpot?.price ?? null,
-          previousPrice: prevPrice,
-          withinPct: alert.withinPct,
-          emaTriggerOn: alert.emaTriggerOn,
-        });
-
-        if (!validation.confirmed) {
-          markAlertSpotRejectionCooldown(alert.id, timestamp);
+      if (spotCheck.required) {
+        if (!spotCheck.confirmed) {
+          serverAlertSpotRejectionCooldown.markRejected(alert.id, timestamp);
           rejectedSymbols.add(alert.symbol);
           console.warn('[cron/check-alerts] Rejected anomalous trigger:', {
             alertId: alert.id,
@@ -7626,21 +7078,21 @@ async function startServer() {
             alertType: alert.alertType,
             condition: alert.condition,
             rawPrice: triggeredPrice,
-            confirmedSpotPrice: freshSpot?.price ?? null,
-            confirmedUpstreamSymbol: freshSpot?.upstreamSymbol ?? null,
-            venueFallback: freshSpot?.venueFallback ?? null,
+            confirmedSpotPrice: spotCheck.freshSpot?.price ?? null,
+            confirmedUpstreamSymbol: spotCheck.freshSpot?.upstreamSymbol ?? null,
+            venueFallback: spotCheck.freshSpot?.venueFallback ?? null,
             targetPrice: resolvedTargetPrice,
             lastValidPrice: prevPrice,
-            checkReason: spotDecision.reason,
-            rejectionReason: validation.reason,
-            disagreementPct: validation.disagreementPct,
+            checkReason: spotCheck.spotDecision.reason,
+            rejectionReason: spotCheck.validation?.reason ?? 'spot_check_failed',
+            disagreementPct: spotCheck.validation?.disagreementPct ?? null,
           });
           continue;
         }
 
-        triggeredPrice = validation.effectivePrice ?? triggeredPrice;
-        if (freshSpot && Number.isFinite(freshSpot.price) && freshSpot.price > 0) {
-          latestPrices.set(alert.symbol, freshSpot.price);
+        triggeredPrice = spotCheck.effectivePrice;
+        if (spotCheck.freshSpot && Number.isFinite(spotCheck.freshSpot.price) && spotCheck.freshSpot.price > 0) {
+          latestPrices.set(alert.symbol, spotCheck.freshSpot.price);
           confirmedSpotSymbols.add(alert.symbol);
         }
       }
