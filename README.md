@@ -86,43 +86,46 @@ Append `?demo=1` to the application URL to explore VinnieView immediately with r
 
 ---
 
-## 5. Tech Stack & Self-Hosting Setup
+## 5. Tech Stack
 
-### Tech Stack
 - **Frontend:** React 19, TypeScript, Vite, Tailwind CSS, KLineCharts (financial charting), Recharts (portfolio analytics), Lucide Icons
 - **Backend & Hosting:** Node.js 22, Express (`server.ts`), Google Cloud Run
 - **Data & Auth:** Firebase Authentication (Google Sign-In) & Cloud Firestore
 - **Integrations:** Google AI Studio / Gemini API (`@google/genai`), GIPHY API, Telegram Bot API, Web Push (VAPID)
 
-### Local Development
+---
+
+## 6. Self-Hosting & Quick Start
+
+### Local Preview (No Firebase Required)
 
 ```bash
-# 1. Install dependencies
 npm install
-
-# 2. Configure environment variables
-cp .env.example .env
-
-# 3. Start the full-stack development server (Express + Vite on port 3000)
 npm run dev
-
-# 4. Type-check and build for production
-npm run lint
-npm run build
-npm start
 ```
+
+Open `http://localhost:3000/?demo=1` to preview the full interface with in-memory mock portfolio holdings, transaction history, alerts, and annotated charts without configuring Firebase or backend secrets.
 
 ### Environment Variables
 
-Configure the following environment variables in `.env` for local development or in your Google Cloud Run / AI Studio secret manager for production:
+Copy `.env.example` to `.env` for local development (or set these in your hosting secret manager):
 
-| Variable | Required | Description |
+| Variable | Required | Purpose |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | Yes (for AI features) | Server-side Gemini API key used for ticker Key Facts and Scheduled Market Brief AI recaps. |
-| `VINNIEVIEW_OWNER_EMAIL` | Yes (or UID) | Case-insensitive Google account email permitted to access single-tenant owner routes (Telegram, sync, AI, and analytics). |
+| `GEMINI_API_KEY` | For AI features | Server-side Gemini API key for ticker Key Facts and Scheduled Market Brief AI recaps. |
+| `VINNIEVIEW_OWNER_EMAIL` | Yes (or UID) | Case-insensitive Google account email allowed on single-tenant owner routes. |
 | `VINNIEVIEW_OWNER_UID` | Alternative to email | Firebase Auth UID allowlist alternative or complement to `VINNIEVIEW_OWNER_EMAIL`. |
-| `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot API token from `@BotFather` for delivering instant alerts and scheduled market briefs. |
-| `TELEGRAM_CHAT_ID` | Optional | Target Telegram chat or channel ID receiving VinnieView notifications and digests. |
-| `CRON_SECRET` | Optional (for scheduler) | High-entropy shared secret (32+ random bytes recommended) sent via `x-cron-secret` or `Authorization: Bearer` header by your scheduler. |
+| `TELEGRAM_BOT_TOKEN` | Optional | Telegram Bot token from `@BotFather` for alert forwarding and market briefs. |
+| `TELEGRAM_CHAT_ID` | Optional | Target Telegram chat or channel ID for notifications and scheduled digests. |
+| `CRON_SECRET` | Optional (scheduler) | High-entropy shared secret (32+ random bytes recommended) for scheduled alert and brief runs. |
 | `VINNIEVIEW_GIPHY_API_KEY` | Optional | Server-side GIPHY Developer API key powering the chart GIF & Sticker search tab. |
-| `VITE_VAPID_PUBLIC_KEY` | Optional | Base64URL Web Push VAPID public key enabling background browser push alert subscriptions. |
+| `VITE_VAPID_PUBLIC_KEY` | Optional | Base64URL Web Push VAPID public key for background browser push notifications. |
+
+> **Fail-Closed Security:** If neither `VINNIEVIEW_OWNER_EMAIL` nor `VINNIEVIEW_OWNER_UID` is configured, all single-tenant owner routes (Telegram notifications, alert/brief sync, and manual brief triggers) fail closed with **`403 Forbidden`** until an owner variable is set.
+
+### Firebase & Deployment
+
+1. **Connect Firebase:** Create a Firebase project with **Google Sign-In** and **Cloud Firestore** enabled, update `firebase-applet-config.json` with your project's public Web SDK config, and deploy the included `firestore.rules` to lock all user collections to the authenticated owner.
+2. **Build & Deploy:** Run `npm run build` and `npm start` (listening on port `3000`), or deploy the container/repo to a platform such as **Google Cloud Run** with the environment variables above configured as secrets.
+3. **External Scheduler (Optional):** Point your external cron scheduler at your deployed instance and pass `CRON_SECRET` via the `x-cron-secret` request header (header-first auth is preferred over query parameters).
+
