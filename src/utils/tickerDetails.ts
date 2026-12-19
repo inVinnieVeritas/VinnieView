@@ -795,7 +795,9 @@ export function saveCachedKeyFacts(
           delete store[oldKey];
         }
       }
-      window.localStorage.setItem(KEY_FACTS_STORAGE_KEY, JSON.stringify(store));
+      if (new URLSearchParams(window.location.search).get('demo') !== '1') {
+        window.localStorage.setItem(KEY_FACTS_STORAGE_KEY, JSON.stringify(store));
+      }
     } catch {
       // Ignore storage quota errors
     }

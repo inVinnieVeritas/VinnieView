@@ -8,6 +8,7 @@ import type {
 } from '../utils/emojiCatalog';
 import { getChartMarkerLabel, normalizeChartMarkerSymbol } from '../utils/chartMarkerIcons';
 import { isValidGiphyMediaUrl } from '../utils/storage';
+import { isDemoMode } from '../utils/demoMode';
 import { ChartMarkerIcon } from './ChartMarkerIcon';
 
 type EmojiCatalogModule = typeof import('../utils/emojiCatalog');
@@ -88,7 +89,7 @@ function saveRecentGif(item: GiphySearchItem): GiphySearchItem[] {
     0,
     MAX_RECENT_GIFS
   );
-  if (typeof window !== 'undefined') {
+  if (typeof window !== 'undefined' && !isDemoMode()) {
     try {
       window.localStorage.setItem(RECENT_GIFS_STORAGE_KEY, JSON.stringify(next));
     } catch {

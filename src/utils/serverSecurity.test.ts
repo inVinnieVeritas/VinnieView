@@ -12,15 +12,15 @@ import {
 
 test('parseOwnerAllowlistConfig supports case-insensitive email, UID, and CSV values', () => {
   const cfg = parseOwnerAllowlistConfig({
-    VINNIEVIEW_OWNER_EMAIL: ' Vinc3nt101@Gmail.com , backup@Example.org ',
+    VINNIEVIEW_OWNER_EMAIL: ' Owner@Example.com , backup@Example.org ',
     VINNIEVIEW_OWNER_UID: ' uid_primary_123 , uid_secondary_456 ',
   });
 
   assert.equal(cfg.configured, true);
-  assert.equal(isOwnerUser({ uid: 'other', email: 'vinc3nt101@gmail.com' }, cfg), true);
-  assert.equal(isOwnerUser({ uid: 'other', email: 'VINC3NT101@GMAIL.COM' }, cfg), true);
+  assert.equal(isOwnerUser({ uid: 'other', email: 'owner@example.com' }, cfg), true);
+  assert.equal(isOwnerUser({ uid: 'other', email: 'OWNER@EXAMPLE.COM' }, cfg), true);
   assert.equal(isOwnerUser({ uid: 'uid_primary_123', email: 'different@example.com' }, cfg), true);
-  assert.equal(isOwnerUser({ uid: 'intruder', email: 'intruder@gmail.com' }, cfg), false);
+  assert.equal(isOwnerUser({ uid: 'intruder', email: 'intruder@example.com' }, cfg), false);
   assert.equal(getOwnerStartupWarning(cfg), null);
 });
 
@@ -38,7 +38,7 @@ test('checkOwnerAccess fails closed with 403 on strict owner routes when owner e
 
   // Signed-in user on strict single-tenant route when env var missing -> 403 fail closed
   const locked = checkOwnerAccess(
-    { uid: 'user_1', email: 'vinc3nt101@gmail.com' },
+    { uid: 'user_1', email: 'owner@example.com' },
     emptyCfg,
     { requireConfigured: true }
   );
@@ -50,7 +50,7 @@ test('checkOwnerAccess fails closed with 403 on strict owner routes when owner e
 
   // Signed-in user on paid/fanout route when env var is NOT set -> allowed (auth token required)
   const paidWhenUnset = checkOwnerAccess(
-    { uid: 'user_1', email: 'vinc3nt101@gmail.com' },
+    { uid: 'user_1', email: 'owner@example.com' },
     emptyCfg,
     { requireConfigured: false }
   );
@@ -59,18 +59,18 @@ test('checkOwnerAccess fails closed with 403 on strict owner routes when owner e
 
 test('checkOwnerAccess enforces owner-only on both strict and paid routes once owner env var is set', () => {
   const cfg = parseOwnerAllowlistConfig({
-    VINNIEVIEW_OWNER_EMAIL: 'vinc3nt101@gmail.com',
+    VINNIEVIEW_OWNER_EMAIL: 'owner@example.com',
   });
 
   const ownerStrict = checkOwnerAccess(
-    { uid: 'u1', email: 'Vinc3nt101@gmail.com' },
+    { uid: 'u1', email: 'Owner@example.com' },
     cfg,
     { requireConfigured: true }
   );
   assert.equal(ownerStrict.allowed, true);
 
   const nonOwnerStrict = checkOwnerAccess(
-    { uid: 'u2', email: 'other@gmail.com' },
+    { uid: 'u2', email: 'other@example.com' },
     cfg,
     { requireConfigured: true }
   );
@@ -81,7 +81,7 @@ test('checkOwnerAccess enforces owner-only on both strict and paid routes once o
   }
 
   const nonOwnerPaid = checkOwnerAccess(
-    { uid: 'u2', email: 'other@gmail.com' },
+    { uid: 'u2', email: 'other@example.com' },
     cfg,
     { requireConfigured: false }
   );

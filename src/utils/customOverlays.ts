@@ -13,6 +13,7 @@ import {
   preloadChartMarkerImages,
 } from './chartMarkerIcons';
 import { formatTimeframeBadge } from './cronAlerts';
+import { isDemoMode } from './demoMode';
 import { formatPrice } from './market';
 import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
 
@@ -157,7 +158,7 @@ export function saveRecentEmoji(symbol: string): string[] {
     0,
     MAX_RECENT_EMOJIS
   );
-  if (typeof window !== 'undefined') {
+  if (typeof window !== 'undefined' && !isDemoMode()) {
     try {
       window.localStorage.setItem(RECENT_EMOJIS_STORAGE_KEY, JSON.stringify(next));
     } catch {

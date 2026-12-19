@@ -22,6 +22,7 @@ import type {
   WatchlistFlagValue,
   WatchlistSectionKey,
 } from '../types/trading';
+import { isDemoMode } from '../utils/demoMode';
 import {
   formatCurrencyAmount,
   formatPercent,
@@ -100,7 +101,7 @@ function loadSavedSidebarWidth(): number {
 }
 
 function saveSidebarWidth(width: number): void {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || isDemoMode()) return;
   try {
     window.localStorage.setItem(RIGHT_SIDEBAR_WIDTH_STORAGE_KEY, String(clampSidebarWidth(width)));
   } catch {

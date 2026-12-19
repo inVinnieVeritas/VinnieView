@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import type { DrawingToolId, GiphySearchItem, MagnetMode } from '../types/trading';
 import { loadRecentEmojis, saveRecentEmoji } from '../utils/customOverlays';
+import { isDemoMode } from '../utils/demoMode';
 import { formatSymbolDisplay } from '../utils/market';
 import { EmojiPickerPopover } from './EmojiPickerPopover';
 
@@ -166,7 +167,7 @@ function loadRememberedGroupTools(): Record<GroupId, DrawingToolId> {
 }
 
 function saveRememberedGroupTools(map: Record<GroupId, DrawingToolId>): void {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || isDemoMode()) return;
   try {
     window.localStorage.setItem(TOOLBAR_GROUPS_STORAGE_KEY, JSON.stringify(map));
   } catch {
