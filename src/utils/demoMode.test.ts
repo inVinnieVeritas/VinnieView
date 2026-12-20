@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDemoCandles,
+  buildDemoDailyHistory,
   buildDemoMarketBriefPreview,
   buildDemoPortfolioAnalytics,
+  buildDemoTickerStats,
   buildExitDemoUrl,
   computeDemoEmaPreview,
   createDemoAlerts,
@@ -10,11 +13,15 @@ import {
   createDemoChartDrawingsFromBars,
   createDemoCompareOverlays,
   createDemoEmaSnapshots,
+  createDemoPairs,
   createDemoPortfolioHoldings,
   createDemoQuotes,
   createDemoStockMeta,
   createDemoWorkspace,
+  isDefaultDemoModeEnv,
   isDemoMode,
+  resolveDemoMode,
+  searchDemoStocks,
 } from './demoMode.ts';
 import { computePortfolioDashboardSummary } from './portfolio.ts';
 import { sanitizeMarketBriefSettings } from './marketBrief.ts';
@@ -208,3 +215,65 @@ test('demo chart annotations seed trendline, S/R lines, Fluent 3D stickers, comp
     }
   }
 });
+
+test('isDefaultDemoModeEnv and resolveDemoMode handle VITE_DEFAULT_DEMO_MODE flag cleanly', () => {
+  assert.equal(isDefaultDemoModeEnv({ VITE_DEFAULT_DEMO_MODE: '1' }), true);
+  assert.equal(isDefaultDemoModeEnv({ VITE_DEFAULT_DEMO_MODE: 'true' }), true);
+  assert.equal(isDefaultDemoModeEnv({ VITE_DEFAULT_DEMO_MODE: ' TRUE ' }), true);
+  assert.equal(isDefaultDemoModeEnv({ VITE_DEFAULT_DEMO_MODE: '0' }), false);
+  assert.equal(isDefaultDemoModeEnv({ VITE_DEFAULT_DEMO_MODE: '' }), false);
+  assert.equal(isDefaultDemoModeEnv({}), false);
+
+  // Static Pages build defaults to Demo Mode even with empty query string
+  assert.equal(resolveDemoMode('', { VITE_DEFAULT_DEMO_MODE: '1' }), true);
+  assert.equal(resolveDemoMode('?symbol=NVDA', { VITE_DEFAULT_DEMO_MODE: 'true' }), true);
+
+  // Standard build (flag unset) only activates Demo Mode when ?demo=1 is present
+  assert.equal(resolveDemoMode('', {}), false);
+  assert.equal(resolveDemoMode('?demo=0', {}), false);
+  assert.equal(resolveDemoMode('?demo=1', {}), true);
+  assert.equal(isDemoMode('', { VITE_DEFAULT_DEMO_MODE: '1' }), true);
+  assert.equal(isDemoMode('', {}), false);
+});
+
+test('offline static demo generators produce deterministic pairs, candles, daily history, stats, and stock search results', () => {
+  const fixedNow = Date.UTC(2026, 11, 18, 18, 0, 0);
+
+  const pairs = createDemoPairs();
+  assert.ok(pairs.some((p) => p.symbol === 'BTCUSDT' && p.base === 'BTC' && p.quote === 'USDT'));
+  assert.ok(pairs.some((p) => p.symbol === 'ETHUSDT'));
+
+  for (const symbol of ['BTCUSDT', 'NVDA', 'SPY', 'RATIO:BTCUSDT/NVDA']) {
+    const res = buildDemoCandles(symbol, '1d', 120, fixedNow);
+    assert.equal(res.bars.length, 120);
+    assert.ok(res.pricePrecision >= 2);
+    for (let i = 0; i < res.bars.length; i++) {
+      const b = res.bars[i];
+      assert.ok(b.high >= b.open && b.high >= b.close, `Expected valid high on ${symbol}[${i}]`);
+      assert.ok(b.low <= b.open && b.low <= b.close, `Expected valid low on ${symbol}[${i}]`);
+      assert.ok(b.low > 0 && (symbol.startsWith('RATIO:') ? b.volume >= 0 : b.volume > 0));
+      if (i > 0) {
+        assert.ok(b.timestamp > res.bars[i - 1].timestamp);
+      }
+    }
+  }
+
+  const daily = buildDemoDailyHistory('BTCUSDT', fixedNow);
+  assert.ok(daily.length >= 365);
+
+  const btcStats = buildDemoTickerStats('BTCUSDT', fixedNow);
+  assert.equal(btcStats.symbol, 'BTCUSDT');
+  assert.equal(btcStats.volumeIsShares, false);
+  assert.ok(typeof btcStats.marketCap === 'number' && btcStats.marketCap > 0);
+
+  const nvdaStats = buildDemoTickerStats('NVDA', fixedNow);
+  assert.equal(nvdaStats.symbol, 'NVDA');
+  assert.equal(nvdaStats.volumeIsShares, true);
+  assert.ok(typeof nvdaStats.marketCap === 'number' && nvdaStats.marketCap > 0);
+
+  const stockHits = searchDemoStocks('nvd');
+  assert.ok(stockHits.some((s) => s.symbol === 'NVDA'));
+  const etfHits = searchDemoStocks('s&p');
+  assert.ok(etfHits.some((s) => s.symbol === 'SPY'));
+});
+

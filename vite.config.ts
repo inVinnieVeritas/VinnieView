@@ -7,8 +7,19 @@ import {defineConfig} from 'vite';
 const VIRTUAL_FIREBASE_CONFIG_ID = 'virtual:firebase-config';
 const RESOLVED_VIRTUAL_FIREBASE_CONFIG_ID = `\0${VIRTUAL_FIREBASE_CONFIG_ID}`;
 
+function resolveViteBasePath(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === './') return './';
+  const withLeading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
+}
+
 export default defineConfig(() => {
+  const base = resolveViteBasePath(process.env.VITE_BASE_PATH);
   return {
+    ...(base ? {base} : {}),
     plugins: [
       react(),
       tailwindcss(),

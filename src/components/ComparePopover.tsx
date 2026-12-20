@@ -26,6 +26,7 @@ import {
   isRatioSymbol,
   MAX_COMPARE_OVERLAYS,
 } from '../utils/ratio';
+import { isDemoMode, searchDemoStocks } from '../utils/demoMode';
 import { AssetIcon } from './AssetIcon';
 
 const COMPARE_QUICK_PICKS: Array<{ symbol: string; label: string; group: string }> = [
@@ -90,6 +91,12 @@ export function ComparePopover({
     const trimmed = query.trim();
     if (trimmed.length < 1) {
       setStockResults([]);
+      setStockLoading(false);
+      return;
+    }
+
+    if (isDemoMode()) {
+      setStockResults(searchDemoStocks(trimmed));
       setStockLoading(false);
       return;
     }

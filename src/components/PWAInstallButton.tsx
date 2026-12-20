@@ -103,7 +103,7 @@ const IOSInstallGuideModal: React.FC<{ onClose: () => void }> = ({ onClose }) =>
       <div className="flex items-center justify-between border-b border-[#2a2e39] pb-2.5">
         <div className="flex items-center gap-2">
           <img
-            src="/vinnieview-icon.png"
+            src={`${import.meta.env.BASE_URL}vinnieview-icon.png`}
             alt="VinnieView"
             className="h-6 w-6 rounded-[6px] object-cover"
           />

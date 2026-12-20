@@ -22,7 +22,7 @@ import type {
   WatchlistSectionKey,
 } from '../types/trading';
 import { useQuotesSnapshot, useSymbolQuote } from '../services/quoteStore';
-import { isDemoMode } from '../utils/demoMode';
+import { isDemoMode, searchDemoStocks } from '../utils/demoMode';
 import {
   formatCurrencyAmount,
   formatPercent,
@@ -848,6 +848,20 @@ export function WatchlistSidebar({
     const trimmed = searchQuery.trim();
     if (!isOpen || sidebarTab !== 'watchlist' || trimmed.length < 1 || inlineRatioCandidate) {
       setStockSearchResults([]);
+      setDexSearchResults([]);
+      setRemoteSearching(false);
+      return;
+    }
+
+    if (isDemoMode()) {
+      const explicitDex = isExplicitDexOrAddressQuery(trimmed);
+      setStockSearchResults(
+        explicitDex
+          ? []
+          : searchDemoStocks(trimmed)
+              .filter((s) => !watchlistSet.has(s.symbol))
+              .slice(0, 5)
+      );
       setDexSearchResults([]);
       setRemoteSearching(false);
       return;

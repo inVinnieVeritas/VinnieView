@@ -28,6 +28,7 @@ import {
   formatQuantity,
   MAX_HOLDING_NOTES_LENGTH,
 } from '../utils/portfolio';
+import { isDemoMode, searchDemoStocks } from '../utils/demoMode';
 import { AssetIcon } from './AssetIcon';
 
 export type PortfolioModalState =
@@ -278,6 +279,16 @@ export function PortfolioTransactionModal({
     }
     if (assetTab === 'dex' && trimmed.length < 2) {
       setDexResults([]);
+      setSearchingRemote(false);
+      return;
+    }
+
+    if (isDemoMode()) {
+      if (assetTab === 'stock') {
+        setStockResults(searchDemoStocks(trimmed));
+      } else {
+        setDexResults([]);
+      }
       setSearchingRemote(false);
       return;
     }

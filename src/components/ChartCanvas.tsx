@@ -58,6 +58,7 @@ import {
 } from '../utils/customOverlays';
 import type { ChartPositionMatch } from '../utils/portfolio';
 import { getChartMarkerLabel } from '../utils/chartMarkerIcons';
+import { buildDemoCandles, isDemoMode } from '../utils/demoMode';
 import { isRatioSymbol } from '../utils/ratio';
 import { ChartMarkerIcon } from './ChartMarkerIcon';
 import { CompareOverlayLayer } from './CompareOverlayLayer';
@@ -2304,6 +2305,45 @@ export const ChartCanvas = React.memo(
             setLoadingBars(true);
             setLoadError(null);
 
+            if (isDemoMode()) {
+              const demoPayload = buildDemoCandles(requestedTicker, reqInterval);
+              onResolvedPrecisionRef.current?.(
+                requestedTicker,
+                demoPayload.pricePrecision,
+                demoPayload.volumePrecision
+              );
+              const bars = demoPayload.bars;
+              setBarCount(bars.length);
+              const last = bars.length > 0 ? bars[bars.length - 1] : null;
+              if (last) onLatestBarRef.current?.(requestedTicker, last);
+              onActiveBarsSummaryRef.current?.(computeRecentBarsSummary(bars));
+              if (bars.length > 0) {
+                onInitialBarsLoadedRef.current?.(requestedTicker, bars);
+              }
+              callback(bars, { forward: false, backward: false });
+              symbolLoadingOverlayResetRef.current = false;
+              setLoadingBars(false);
+              scheduleOverlayLegendSyncRef.current(null);
+
+              window.requestAnimationFrame(() => {
+                if (reqSeq !== barsRequestSeqRef.current || symbolRef.current !== requestedTicker) {
+                  return;
+                }
+                applyCandleYAxis(chart);
+                const pendingRange = pendingRangeZoomRef.current;
+                if (pendingRange && pendingRange.interval === reqInterval) {
+                  pendingRangeZoomRef.current = null;
+                  applyRangeWindowZoom(bars, pendingRange, 0);
+                } else {
+                  applyAutoFit(bars.length, 0);
+                }
+                renderOverlaysFromSnapshot(savedDrawingsRef.current);
+                scheduleGifProjectionRef.current();
+                scheduleOverlayLegendSyncRef.current();
+              });
+              return;
+            }
+
             try {
               const requestUrl =
                 isRatio
@@ -2396,7 +2436,7 @@ export const ChartCanvas = React.memo(
           }
 
           if (type === 'forward') {
-            if (isKraken) {
+            if (isDemoMode() || isKraken) {
               callback([], { forward: false, backward: false });
               return;
             }
@@ -2469,6 +2509,9 @@ export const ChartCanvas = React.memo(
         subscribeBar: ({ symbol: sym, period, callback }) => {
           stopDexPoll();
           stopStockPoll();
+          if (isDemoMode()) {
+            return;
+          }
           const subTicker = sym.ticker;
           const subSeq = ++subscribeSeqRef.current;
           const isSubscriptionActive = () =>

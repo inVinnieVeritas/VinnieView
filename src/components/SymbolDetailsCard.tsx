@@ -22,6 +22,11 @@ import {
 } from '../utils/market';
 import { isRatioSymbol } from '../utils/ratio';
 import {
+  buildDemoDailyHistory,
+  buildDemoTickerStats,
+  isDemoMode,
+} from '../utils/demoMode';
+import {
   computePerformanceGrid,
   computeSeasonalsSeries,
   computeSupportResistanceLevels,
@@ -174,6 +179,14 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
       return;
     }
 
+    if (isDemoMode()) {
+      const demoBars = buildDemoDailyHistory(symbol);
+      dailyHistoryClientCache.set(cacheKey, { bars: demoBars, fetchedAt: now });
+      setDailyBars(demoBars);
+      setHistoryLoading(false);
+      return;
+    }
+
     let cancelled = false;
     setDailyBars([]);
     setHistoryLoading(true);
@@ -213,6 +226,14 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
     const now = Date.now();
     if (cached && now - cached.fetchedAt < CLIENT_CACHE_TTL_MS) {
       setStats(cached.stats);
+      setStatsLoading(false);
+      return;
+    }
+
+    if (isDemoMode()) {
+      const demoStats = buildDemoTickerStats(symbol);
+      tickerStatsClientCache.set(cacheKey, { stats: demoStats, fetchedAt: now });
+      setStats(demoStats);
       setStatsLoading(false);
       return;
     }
@@ -409,6 +430,10 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
 
   // Strictly opt-in Gemini Key Facts trigger (button click ONLY)
   const handleGenerateKeyFacts = useCallback(async () => {
+    if (isDemoMode()) {
+      setKeyFactsError('AI Key Facts require a live backend sign-in (disabled in Demo Mode).');
+      return;
+    }
     if (!authUser) {
       setKeyFactsError('Sign in required to generate Key Facts.');
       return;

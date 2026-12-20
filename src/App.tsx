@@ -156,10 +156,12 @@ import {
   createDemoChartDrawingsFromBars,
   createDemoCompareOverlays,
   createDemoEmaSnapshots,
+  createDemoPairs,
   createDemoPortfolioHoldings,
   createDemoQuotes,
   createDemoStockMeta,
   createDemoWorkspace,
+  isDefaultDemoModeEnv,
   isDemoMode,
 } from './utils/demoMode';
 import {
@@ -205,6 +207,7 @@ interface PendingMergePayload {
 }
 
 function VinnieViewApp() {
+  const isStaticDemo = useMemo(() => isDefaultDemoModeEnv(), []);
   const demoMode = useMemo(() => isDemoMode(), []);
   const demoQuotesSeededRef = useRef(false);
   if (demoMode && !demoQuotesSeededRef.current) {
@@ -212,10 +215,11 @@ function VinnieViewApp() {
     replaceQuotes(createDemoQuotes());
   }
   const handleExitDemo = useCallback(() => {
+    if (isStaticDemo) return;
     if (typeof window !== 'undefined') {
       window.location.assign(buildExitDemoUrl(window.location.href));
     }
-  }, []);
+  }, [isStaticDemo]);
 
   const [workspace, setWorkspace] = useState<WorkspaceState>(() =>
     demoMode ? createDemoWorkspace() : loadLocalWorkspace()
@@ -436,8 +440,16 @@ function VinnieViewApp() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Fetch tradable Binance + Kraken + KuCoin + OKX spot pairs from backend
+  // Fetch tradable Binance + Kraken + KuCoin + OKX spot pairs from backend (strictly skipped in Demo Mode)
   useEffect(() => {
+    if (demoMode) {
+      setPairs(createDemoPairs());
+      setKrakenPairs([]);
+      setKucoinPairs([]);
+      setOkxPairs([]);
+      setLoadingPairs(false);
+      return;
+    }
     let active = true;
     setLoadingPairs(true);
     const seedPairOpens = (list: MarketPair[]) => {
@@ -518,7 +530,7 @@ function VinnieViewApp() {
     return () => {
       active = false;
     };
-  }, [utcDayKeyState]);
+  }, [demoMode, utcDayKeyState]);
 
   // Aggregate all symbols needing live quotes: active chart + watchlist + portfolio holdings + active alerts
   const allTrackedSymbols = useMemo(() => {
@@ -3443,6 +3455,9 @@ function VinnieViewApp() {
   }, []);
 
   const handleSignIn = useCallback(async () => {
+    if (isStaticDemo) {
+      return;
+    }
     if (demoMode) {
       handleExitDemo();
       return;
@@ -3458,7 +3473,7 @@ function VinnieViewApp() {
       setAuthError(msg);
       setSettingsOpen(true);
     }
-  }, [demoMode, handleExitDemo]);
+  }, [isStaticDemo, demoMode, handleExitDemo]);
 
   const handleSignOut = useCallback(async () => {
     setAuthError(null);
@@ -3956,8 +3971,8 @@ function VinnieViewApp() {
           setSettingsOpen(true);
         }}
         onToggleWatchlist={() => setWatchlistOpen((o) => !o)}
-        firebaseConfigured={isFirebaseConfigured}
-        onLaunchDemo={handleLaunchDemo}
+        firebaseConfigured={isFirebaseConfigured && !isStaticDemo}
+        onLaunchDemo={isStaticDemo ? undefined : handleLaunchDemo}
         onSignIn={handleSignIn}
         compareOverlays={compareOverlays}
         compareOpen={compareOpen}
@@ -4205,7 +4220,7 @@ function VinnieViewApp() {
               onDeleteHolding={handleDeleteHolding}
               onOpenChart={(sym) => handleSelectSymbol(sym)}
               demoMode={demoMode}
-              onExitDemo={handleExitDemo}
+              onExitDemo={isStaticDemo ? undefined : handleExitDemo}
               onClose={() => {
                 setPortfolioOpen(false);
                 setMobileTab('chart');
@@ -4340,7 +4355,7 @@ function VinnieViewApp() {
             pushSubscription={pushSubscription}
             onUpdatePushSubscription={handleUpdatePushSubscription}
             onSendTestTelegram={handleSendTestTelegram}
-            onOpenSignIn={isFirebaseConfigured ? handleSignIn : undefined}
+            onOpenSignIn={isFirebaseConfigured && !isStaticDemo ? handleSignIn : undefined}
             demoMode={demoMode}
           />
         </Suspense>
@@ -4407,8 +4422,8 @@ function VinnieViewApp() {
             onClose={() => setSettingsOpen(false)}
             demoMode={demoMode}
             demoBriefPreview={demoBriefPreview}
-            firebaseConfigured={isFirebaseConfigured}
-            onLaunchDemo={handleLaunchDemo}
+            firebaseConfigured={isFirebaseConfigured && !isStaticDemo}
+            onLaunchDemo={isStaticDemo ? undefined : handleLaunchDemo}
           />
         </Suspense>
       )}

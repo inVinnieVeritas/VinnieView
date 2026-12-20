@@ -4,6 +4,7 @@ import type {
   EmaAlertSnapshot,
   MacroStripResponse,
   MarketBriefSettings,
+  MarketPair,
   OhlcBar,
   PortfolioAnalyticsPoint,
   PortfolioAnalyticsRange,
@@ -19,6 +20,7 @@ import type {
   TimeframeInterval,
   WorkspaceState,
 } from '../types/trading';
+import { parseRatioSymbol } from './ratio';
 import {
   computePortfolioDashboardSummary,
   FALLBACK_FX_RATES_TO_USD,
@@ -57,7 +59,33 @@ export interface DemoMarketBriefPreview {
   aiRecap: string | null;
 }
 
-export function isDemoMode(search?: string): boolean {
+export interface DemoModeEnvLike {
+  VITE_DEFAULT_DEMO_MODE?: unknown;
+}
+
+/**
+ * Resolves whether the build-time `VITE_DEFAULT_DEMO_MODE` flag is active.
+ * Safe in both Vite browser bundles (where Vite inlines `import.meta.env.VITE_DEFAULT_DEMO_MODE`)
+ * and Node/tsx unit tests (where `import.meta.env` is undefined or an explicit `env` is injected).
+ */
+export function isDefaultDemoModeEnv(env?: DemoModeEnvLike | null): boolean {
+  const raw =
+    env !== undefined
+      ? env?.VITE_DEFAULT_DEMO_MODE
+      : typeof import.meta !== 'undefined' && import.meta.env
+        ? import.meta.env.VITE_DEFAULT_DEMO_MODE
+        : undefined;
+  if (raw === true || raw === 1) return true;
+  if (typeof raw !== 'string') return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true';
+}
+
+export function resolveDemoMode(
+  search?: string,
+  env?: DemoModeEnvLike | null
+): boolean {
+  if (isDefaultDemoModeEnv(env)) return true;
   const query =
     typeof search === 'string'
       ? search
@@ -70,6 +98,13 @@ export function isDemoMode(search?: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isDemoMode(
+  search?: string,
+  env?: DemoModeEnvLike | null
+): boolean {
+  return resolveDemoMode(search, env);
 }
 
 export function buildExitDemoUrl(href?: string): string {
@@ -1385,3 +1420,343 @@ export function buildDemoPortfolioAnalytics(
     generatedAt: nowMs,
   };
 }
+
+const DEMO_EXTRA_REFERENCE_PRICES: Record<
+  string,
+  { price: number; name: string; exchange: string; assetType: 'crypto' | 'stock'; marketCap: number; volume24h: number }
+> = {
+  SPY: {
+    price: 598.42,
+    name: 'SPDR S&P 500 ETF Trust',
+    exchange: 'NYSEARCA',
+    assetType: 'stock',
+    marketCap: 615_000_000_000,
+    volume24h: 48_200_000,
+  },
+  QQQ: {
+    price: 518.65,
+    name: 'Invesco QQQ Trust',
+    exchange: 'NASDAQ',
+    assetType: 'stock',
+    marketCap: 312_000_000_000,
+    volume24h: 34_600_000,
+  },
+  GLD: {
+    price: 246.18,
+    name: 'SPDR Gold Shares',
+    exchange: 'NYSEARCA',
+    assetType: 'stock',
+    marketCap: 74_500_000_000,
+    volume24h: 6_850_000,
+  },
+};
+
+const DEMO_INTERVAL_MS: Record<TimeframeInterval, number> = {
+  '1m': 60 * 1000,
+  '5m': 5 * 60 * 1000,
+  '15m': 15 * 60 * 1000,
+  '1h': HOUR_MS,
+  '4h': 4 * HOUR_MS,
+  '1d': DAY_MS,
+  '1w': 7 * DAY_MS,
+  '1M': 30 * DAY_MS,
+};
+
+function hashDemoSeed(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function getDemoSpotPrice(symbol: string): {
+  price: number;
+  precision: number;
+  baseVolume: number;
+  assetType: 'crypto' | 'stock';
+  name: string;
+  exchange: string;
+  marketCap: number;
+} {
+  const upper = symbol.trim().toUpperCase();
+  const seed = DEMO_SEED_ASSETS.find((a) => a.symbol === upper);
+  if (seed) {
+    const isCrypto = seed.assetType === 'crypto';
+    const precision = seed.price >= 100 ? 2 : seed.price >= 1 ? 2 : 4;
+    const marketCapMap: Record<string, number> = {
+      BTCUSDT: 1_910_000_000_000,
+      ETHUSDT: 419_000_000_000,
+      SOLUSDT: 103_000_000_000,
+      LINKUSDT: 12_600_000_000,
+      NVDA: 3_470_000_000_000,
+      MSFT: 3_310_000_000_000,
+      AAPL: 3_540_000_000_000,
+    };
+    const volMap: Record<string, number> = {
+      BTCUSDT: 38_400,
+      ETHUSDT: 412_000,
+      SOLUSDT: 3_850_000,
+      LINKUSDT: 14_200_000,
+      NVDA: 42_500_000,
+      MSFT: 19_800_000,
+      AAPL: 47_300_000,
+    };
+    return {
+      price: seed.price,
+      precision,
+      baseVolume: volMap[upper] ?? (isCrypto ? 250_000 : 12_000_000),
+      assetType: seed.assetType,
+      name: createDemoStockMeta()[upper]?.name ?? upper.replace(/USDT$/, ''),
+      exchange: createDemoStockMeta()[upper]?.exchange ?? (isCrypto ? 'Binance' : 'NASDAQ'),
+      marketCap: marketCapMap[upper] ?? seed.price * 100_000_000,
+    };
+  }
+  const extra = DEMO_EXTRA_REFERENCE_PRICES[upper];
+  if (extra) {
+    return {
+      price: extra.price,
+      precision: 2,
+      baseVolume: extra.volume24h,
+      assetType: extra.assetType,
+      name: extra.name,
+      exchange: extra.exchange,
+      marketCap: extra.marketCap,
+    };
+  }
+  const h = hashDemoSeed(upper);
+  const price = Number((25 + (h % 450) + ((h >>> 8) % 99) / 100).toFixed(2));
+  return {
+    price,
+    precision: 2,
+    baseVolume: 500_000 + (h % 2_000_000),
+    assetType: upper.endsWith('USDT') ? 'crypto' : 'stock',
+    name: upper,
+    exchange: upper.endsWith('USDT') ? 'Binance' : 'NASDAQ',
+    marketCap: price * 250_000_000,
+  };
+}
+
+const DEMO_CRYPTO_NAMES: Record<string, string> = {
+  BTCUSDT: 'Bitcoin',
+  ETHUSDT: 'Ethereum',
+  SOLUSDT: 'Solana',
+  LINKUSDT: 'Chainlink',
+};
+
+export function createDemoPairs(): MarketPair[] {
+  return DEMO_SEED_ASSETS.filter((a) => a.assetType === 'crypto').map((a) => ({
+    symbol: a.symbol,
+    base: a.symbol.replace(/USDT$/, ''),
+    quote: 'USDT',
+    pricePrecision: a.price >= 100 ? 2 : 3,
+    volumePrecision: a.price >= 1000 ? 3 : 2,
+    assetType: 'crypto',
+    source: 'binance',
+    name: DEMO_CRYPTO_NAMES[a.symbol] ?? a.symbol.replace(/USDT$/, ''),
+    exchange: 'Binance',
+    currency: 'USD',
+  }));
+}
+
+export function searchDemoStocks(query: string): StockSearchResult[] {
+  const q = query.trim().toUpperCase();
+  const baseMap: Record<string, StockSearchResult> = {
+    ...createDemoStockMeta(),
+    SPY: {
+      symbol: 'SPY',
+      name: 'SPDR S&P 500 ETF Trust',
+      exchange: 'NYSE ARCA',
+      quoteType: 'ETF',
+      assetType: 'stock',
+    },
+    QQQ: {
+      symbol: 'QQQ',
+      name: 'Invesco QQQ Trust',
+      exchange: 'NASDAQ',
+      quoteType: 'ETF',
+      assetType: 'stock',
+    },
+    GLD: {
+      symbol: 'GLD',
+      name: 'SPDR Gold Shares',
+      exchange: 'NYSE ARCA',
+      quoteType: 'ETF',
+      assetType: 'stock',
+    },
+  };
+  const all = Object.values(baseMap);
+  if (!q) return all;
+  return all.filter(
+    (item) =>
+      item.symbol.toUpperCase().includes(q) || item.name.toUpperCase().includes(q)
+  );
+}
+
+/**
+ * Generates deterministic, realistic OHLCV candles for static/offline Demo Mode
+ * ending right at the symbol's demo spot price so charts, drawings, trade markers,
+ * alerts, and compare overlays stay visually consistent with zero `/api/*` calls.
+ */
+export function buildDemoCandles(
+  symbol: string,
+  interval: TimeframeInterval,
+  count = 220,
+  nowMs = Date.now()
+): { bars: OhlcBar[]; pricePrecision: number; volumePrecision: number } {
+  const parsedRatio = parseRatioSymbol(symbol);
+  if (parsedRatio) {
+    const legA = buildDemoCandles(parsedRatio.numerator, interval, count, nowMs);
+    const legB = buildDemoCandles(parsedRatio.denominator, interval, count, nowMs);
+    const len = Math.min(legA.bars.length, legB.bars.length);
+    const bars: OhlcBar[] = [];
+    for (let i = 0; i < len; i++) {
+      const a = legA.bars[i];
+      const b = legB.bars[i];
+      const denomClose = Math.max(1e-9, b.close);
+      const denomOpen = Math.max(1e-9, b.open);
+      const o = a.open / denomOpen;
+      const c = a.close / denomClose;
+      const hi = Math.max(o, c, a.high / Math.max(1e-9, b.low));
+      const lo = Math.min(o, c, a.low / Math.max(1e-9, b.high));
+      bars.push({
+        timestamp: a.timestamp,
+        open: Number(o.toFixed(4)),
+        high: Number(hi.toFixed(4)),
+        low: Number(lo.toFixed(4)),
+        close: Number(c.toFixed(4)),
+        volume: 0,
+      });
+    }
+    const lastClose = bars[bars.length - 1]?.close ?? 1;
+    const pricePrecision = lastClose >= 100 ? 2 : lastClose >= 1 ? 4 : 6;
+    return { bars, pricePrecision, volumePrecision: 2 };
+  }
+
+  const meta = getDemoSpotPrice(symbol);
+  const stepMs = DEMO_INTERVAL_MS[interval] ?? DAY_MS;
+  const alignedEnd = Math.floor(nowMs / stepMs) * stepMs;
+  const safeCount = Math.max(30, Math.min(1200, Math.trunc(count)));
+  const seed = hashDemoSeed(`${symbol.trim().toUpperCase()}::${interval}`);
+
+  // Scale per-bar volatility realistically by timeframe & asset class
+  const baseVolPct =
+    meta.assetType === 'crypto'
+      ? interval === '1m'
+        ? 0.0025
+        : interval === '5m'
+          ? 0.0045
+          : interval === '15m'
+            ? 0.007
+            : interval === '1h'
+              ? 0.011
+              : interval === '4h'
+                ? 0.018
+                : interval === '1d'
+                  ? 0.028
+                  : interval === '1w'
+                    ? 0.052
+                    : 0.085
+      : interval === '1m'
+        ? 0.0012
+        : interval === '5m'
+          ? 0.0022
+          : interval === '15m'
+            ? 0.0035
+            : interval === '1h'
+              ? 0.0055
+              : interval === '4h'
+                ? 0.009
+                : interval === '1d'
+                  ? 0.015
+                  : interval === '1w'
+                    ? 0.028
+                    : 0.048;
+
+  // Deterministic pseudo-random walk ending cleanly at meta.price
+  let state = seed || 1337;
+  const nextRand = () => {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    return state / 0xffffffff;
+  };
+
+  const rawCloses: number[] = new Array(safeCount);
+  let level = 1;
+  const phase = (seed % 360) * (Math.PI / 180);
+  for (let i = 0; i < safeCount; i++) {
+    const progress = i / Math.max(1, safeCount - 1);
+    const wave =
+      Math.sin(progress * Math.PI * 3.5 + phase) * 0.35 +
+      Math.cos(progress * Math.PI * 8.2 + phase * 0.5) * 0.15;
+    const noise = (nextRand() - 0.485) * 2;
+    const stepReturn = (noise * 0.68 + wave * 0.12 + 0.045) * baseVolPct;
+    level = Math.max(0.25, level * (1 + stepReturn));
+    rawCloses[i] = level;
+  }
+
+  const finalScale = meta.price / Math.max(1e-9, rawCloses[safeCount - 1]);
+  const factor = Math.pow(10, meta.precision);
+  const roundPrice = (v: number) => Math.round(v * factor) / factor;
+
+  const bars: OhlcBar[] = [];
+  let prevClose = roundPrice(rawCloses[0] * finalScale * (1 - baseVolPct * 0.3));
+  for (let i = 0; i < safeCount; i++) {
+    const timestamp = alignedEnd - (safeCount - 1 - i) * stepMs;
+    const close = i === safeCount - 1 ? meta.price : roundPrice(rawCloses[i] * finalScale);
+    const open = i === 0 ? prevClose : prevClose;
+    const wickUp = Math.abs(nextRand()) * baseVolPct * 0.65 * Math.max(open, close);
+    const wickDown = Math.abs(nextRand()) * baseVolPct * 0.65 * Math.min(open, close);
+    const high = roundPrice(Math.max(open, close) + wickUp);
+    const low = roundPrice(Math.max(1e-6, Math.min(open, close) - wickDown));
+    const volScale = 0.55 + nextRand() * 1.15 + (Math.abs(close - open) / Math.max(1e-9, open)) * 12;
+    const volume = Number((meta.baseVolume * (stepMs / DAY_MS) * volScale).toFixed(2));
+    bars.push({ timestamp, open, high, low, close, volume: Math.max(1, volume) });
+    prevClose = close;
+  }
+
+  return {
+    bars,
+    pricePrecision: meta.precision,
+    volumePrecision: meta.assetType === 'stock' ? 0 : 3,
+  };
+}
+
+export function buildDemoDailyHistory(
+  symbol: string,
+  nowMs = Date.now()
+): OhlcBar[] {
+  return buildDemoCandles(symbol, '1d', 900, nowMs).bars;
+}
+
+export function buildDemoTickerStats(symbol: string, nowMs = Date.now()): {
+  symbol: string;
+  name: string;
+  exchange: string;
+  currency: string;
+  volume24h: number;
+  dollarVolume24h: number;
+  volumeIsShares: boolean;
+  marketCap: number;
+  fdv: number | null;
+  volumeToMarketCap: number;
+  updatedAt: number;
+} {
+  const upper = symbol.trim().toUpperCase();
+  const meta = getDemoSpotPrice(upper);
+  const dollarVolume24h = meta.baseVolume * meta.price;
+  return {
+    symbol: upper,
+    name: meta.name,
+    exchange: meta.exchange,
+    currency: 'USD',
+    volume24h: meta.baseVolume,
+    dollarVolume24h,
+    volumeIsShares: meta.assetType === 'stock',
+    marketCap: meta.marketCap,
+    fdv: meta.assetType === 'crypto' ? Math.round(meta.marketCap * 1.08) : null,
+    volumeToMarketCap: meta.marketCap > 0 ? Number((dollarVolume24h / meta.marketCap).toFixed(4)) : 0,
+    updatedAt: nowMs,
+  };
+}
+

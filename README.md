@@ -6,6 +6,14 @@ Built with React, TypeScript, Express, Firebase (Auth & Firestore), Google AI St
 
 ---
 
+## Live Demo
+
+Try the interactive static demo on GitHub Pages: **[https://&lt;your-github-username&gt;.github.io/&lt;repo-name&gt;/](https://<your-github-username>.github.io/<repo-name>/)**
+
+> The hosted demo launches straight into **Demo Mode** (`VITE_DEFAULT_DEMO_MODE=1`) using simulated client-side market, chart, macro, and portfolio data — no backend server, API keys, or sign-in required.
+
+---
+
 ## 1. Overview & Concept
 
 Most active investors juggle separate tabs for technical charting, macro tape context, cross-asset watchlists, portfolio P&L ledgers, benchmark risk metrics, and price alerts. **VinnieView** unifies those workflows into one fast, dark-themed personal workspace:

@@ -16,7 +16,7 @@ export function VinnieViewLogo({ size = 28, className = '' }: VinnieViewLogoProp
       className={`inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[7px] select-none ${className}`}
     >
       <img
-        src="/vinnieview-icon.png"
+        src={`${import.meta.env.BASE_URL}vinnieview-icon.png`}
         alt="VinnieView"
         width={size}
         height={size}

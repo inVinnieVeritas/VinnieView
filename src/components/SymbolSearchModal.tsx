@@ -20,6 +20,7 @@ import {
   POPULAR_RATIO_PRESETS,
 } from '../utils/ratio';
 import { useQuotesSnapshot } from '../services/quoteStore';
+import { isDemoMode, searchDemoStocks } from '../utils/demoMode';
 import { AssetIcon } from './AssetIcon';
 
 type SearchTab = 'ALL' | 'BINANCE' | 'KRAKEN' | 'KUCOIN' | 'OKX' | 'DEX' | 'STOCK' | 'RATIO';
@@ -192,6 +193,13 @@ export function SymbolSearchModal({
       return;
     }
 
+    if (isDemoMode()) {
+      setStockResults(searchDemoStocks(trimmed));
+      setStockLoading(false);
+      setStockError(null);
+      return;
+    }
+
     const controller = new AbortController();
     setStockLoading(true);
     setStockError(null);
@@ -335,7 +343,7 @@ export function SymbolSearchModal({
 
   // Debounced live on-chain DEX token / contract-address search (GeckoTerminal + DexScreener)
   useEffect(() => {
-    if (!isOpen || !shouldFetchDex) {
+    if (!isOpen || !shouldFetchDex || isDemoMode()) {
       setDexResults([]);
       setDexLoading(false);
       setDexError(null);

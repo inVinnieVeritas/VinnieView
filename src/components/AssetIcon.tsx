@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { AssetType } from '../types/trading';
+import { isDemoMode } from '../utils/demoMode';
 import { extractBaseTicker, isFuturesSymbol, isStockSymbol } from '../utils/market';
 import { parseRatioSymbol } from '../utils/ratio';
 
@@ -43,6 +44,9 @@ const resolvedBackendIcons = new Map<string, string | null>();
 const inflightIconRequests = new Map<string, Promise<string | null>>();
 
 function fetchFallbackIcon(baseSymbol: string): Promise<string | null> {
+  if (isDemoMode()) {
+    return Promise.resolve(null);
+  }
   const key = baseSymbol.trim().toUpperCase();
   if (!key || !/^[A-Z0-9.\-^]{1,20}$/.test(key)) {
     return Promise.resolve(null);

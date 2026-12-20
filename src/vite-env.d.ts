@@ -8,6 +8,8 @@ interface ImportMetaEnv {
   readonly VITE_FIREBASE_STORAGE_BUCKET?: string;
   readonly VITE_FIREBASE_MESSAGING_SENDER_ID?: string;
   readonly VITE_FIREBASE_FIRESTORE_DATABASE_ID?: string;
+  readonly VITE_DEFAULT_DEMO_MODE?: string;
+  readonly VITE_BASE_PATH?: string;
 }
 
 declare module 'virtual:firebase-config' {

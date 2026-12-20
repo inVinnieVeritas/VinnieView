@@ -23,6 +23,7 @@ import {
   buildRatioSymbol,
   isRatioSymbol,
 } from '../utils/ratio';
+import { buildDemoCandles, isDemoMode } from '../utils/demoMode';
 import { getCandlePaneRect } from './GifOverlayLayer';
 
 interface OverlaySeriesCacheEntry {
@@ -71,6 +72,12 @@ async function fetchOverlayBarsCached(
   const cached = overlayBarsCache.get(key);
   if (cached && now - cached.fetchedAt < OVERLAY_CACHE_TTL_MS) {
     return cached.bars;
+  }
+
+  if (isDemoMode()) {
+    const demoBars = buildDemoCandles(symbol, interval).bars;
+    overlayBarsCache.set(key, { bars: demoBars, fetchedAt: now });
+    return demoBars;
   }
 
   const inFlight = overlayBarsInFlight.get(key);

@@ -1,5 +1,14 @@
 import { useEffect, useState } from 'react';
 import type { PushSubscriptionRecord } from '../types/trading';
+import { isDefaultDemoModeEnv } from './demoMode';
+
+function getBaseUrl(): string {
+  const raw =
+    typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL
+      ? import.meta.env.BASE_URL
+      : '/';
+  return raw.endsWith('/') ? raw : `${raw}/`;
+}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -10,6 +19,9 @@ export function registerServiceWorker(): Promise<ServiceWorkerRegistration | nul
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
     return Promise.resolve(null);
   }
+  if (isDefaultDemoModeEnv()) {
+    return Promise.resolve(null);
+  }
   const isSecureContext =
     window.location.protocol === 'https:' ||
     window.location.hostname === 'localhost' ||
@@ -18,8 +30,9 @@ export function registerServiceWorker(): Promise<ServiceWorkerRegistration | nul
     return Promise.resolve(null);
   }
 
+  const baseUrl = getBaseUrl();
   return navigator.serviceWorker
-    .register('/sw.js', { scope: '/' })
+    .register(`${baseUrl}sw.js`, { scope: baseUrl })
     .then((reg) => {
       // Promptly check for updated service worker builds on page load
       void reg.update().catch(() => {});
@@ -180,7 +193,9 @@ export async function requestAndSubscribeWebPush(): Promise<PushSubscribeResult>
   }
 
   try {
-    const registration = (await navigator.serviceWorker.getRegistration('/')) ?? (await registerServiceWorker());
+    const baseUrl = getBaseUrl();
+    const registration =
+      (await navigator.serviceWorker.getRegistration(baseUrl)) ?? (await registerServiceWorker());
     if (!registration) {
       return {
         permission,
@@ -229,7 +244,7 @@ export async function requestAndSubscribeWebPush(): Promise<PushSubscribeResult>
 export async function unsubscribeWebPush(): Promise<void> {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
   try {
-    const registration = await navigator.serviceWorker.getRegistration('/');
+    const registration = await navigator.serviceWorker.getRegistration(getBaseUrl());
     const existing = await registration?.pushManager?.getSubscription();
     if (existing) {
       await existing.unsubscribe();
@@ -248,22 +263,23 @@ export async function showLocalPriceAlertNotification(
   if (Notification.permission !== 'granted') return;
 
   try {
+    const baseUrl = getBaseUrl();
     if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.getRegistration('/');
+      const reg = await navigator.serviceWorker.getRegistration(baseUrl);
       if (reg && 'showNotification' in reg) {
         await reg.showNotification(title, {
           body,
-          icon: '/icon-192.png',
-          badge: '/favicon-64.png',
+          icon: `${baseUrl}icon-192.png`,
+          badge: `${baseUrl}favicon-64.png`,
           tag: `vinnieview-alert-${symbol}`,
-          data: { url: '/', symbol },
+          data: { url: baseUrl, symbol },
         });
         return;
       }
     }
     new Notification(title, {
       body,
-      icon: '/icon-192.png',
+      icon: `${baseUrl}icon-192.png`,
     });
   } catch {
     // Ignore blocked notification errors cleanly
