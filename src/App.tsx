@@ -247,9 +247,7 @@ function VinnieViewApp() {
   const [isMobileViewport, setIsMobileViewport] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 1024 : false
   );
-  const [mobileTab, setMobileTab] = useState<MobileTabId>(() =>
-    demoMode ? 'portfolio' : 'chart'
-  );
+  const [mobileTab, setMobileTab] = useState<MobileTabId>('chart');
 
   const [pairs, setPairs] = useState<MarketPair[]>([]);
   const [krakenPairs, setKrakenPairs] = useState<MarketPair[]>([]);
@@ -288,16 +286,17 @@ function VinnieViewApp() {
     null
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [portfolioOpen, setPortfolioOpen] = useState(() => demoMode);
+  const [portfolioOpen, setPortfolioOpen] = useState(false);
   const [watchlistOpen, setWatchlistOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
   const [macroStripOpen, setMacroStripOpen] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
+    if (typeof window === 'undefined') return true;
     try {
-      return window.localStorage.getItem('vv_macro_strip_open') === 'true';
+      const saved = window.localStorage.getItem('vv_macro_strip_open');
+      return saved === null ? true : saved === 'true';
     } catch {
-      return false;
+      return true;
     }
   });
 

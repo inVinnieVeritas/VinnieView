@@ -8,9 +8,9 @@ Built with React, TypeScript, Express, Firebase (Auth & Firestore), Google AI St
 
 ## Live Demo
 
-Try the interactive static demo on GitHub Pages: **[https://&lt;your-github-username&gt;.github.io/&lt;repo-name&gt;/](https://<your-github-username>.github.io/<repo-name>/)**
+Try the interactive static demo on GitHub Pages: **[https://invinnieveritas.github.io/VinnieView/](https://invinnieveritas.github.io/VinnieView/)**
 
-> The hosted demo launches straight into **Demo Mode** (`VITE_DEFAULT_DEMO_MODE=1`) using simulated client-side market, chart, macro, and portfolio data — no backend server, API keys, or sign-in required.
+> The hosted demo launches straight into **Demo Mode** (`VITE_DEFAULT_DEMO_MODE=1`) on the **Chart view** by default (desktop and mobile) with the **Macro Market-Context Strip** enabled, using simulated client-side market, chart, macro, and portfolio data — no backend server, API keys, or sign-in required.
 
 ---
 
@@ -54,16 +54,17 @@ The **Portfolio Page** provides a full CoinMarketCap-style holdings, benchmark, 
 ## 3. Key Features
 
 ### Macro Market-Context Strip
-- **Compact Collapsible Strip:** Collapsed by default to preserve vertical chart space and toggled on demand from the Top Bar **Macro** button (with preference persisted locally).
+- **Compact Collapsible Strip:** Enabled by default on initial load and collapsible on demand from the Top Bar **Macro** button (persisting the toggle in `localStorage` under `vv_macro_strip_open` and respecting a saved `'false'` preference).
 - **6 Cross-Asset Context Indicators:** Streams cached quotes and compact sparklines for **`BTC/USD`**, **`SPY`**, **`QQQ`**, **`GLD`**, **`DXY`** (`DX-Y.NYB`), and **`10Y Yield`** (`^TNX`) via `GET /api/macro/strip`, refreshing every 60 seconds with graceful partial fallbacks.
 - **Accurate Macro Formatting & Click-to-Chart:** Displays 1-session `%` changes for risk assets/DXY and **`bps`** for 10Y Yield, and opens the corresponding chart directly when clicking chartable tickers (`BTC/USD`, `SPY`, `QQQ`, `GLD`).
 
 ### Charting & Technical Analysis (TradingView-Style)
-- **Multi-Asset Coverage:** Stream and chart spot crypto pairs, equities, ETFs, futures, DEX pairs, and synthetic **Ratio Charts** (e.g., `BTCUSDT / NVDA`, `ETHUSDT / BTCUSDT`) across intraday (`1m`–`4h`) and higher timeframes (`1D`, `1W`, `1M`).
+- **Multi-Asset Coverage:** Stream and chart spot crypto pairs across **Binance**, **OKX**, **Kraken**, and **KuCoin**, on-chain **DEX** pools (**DexScreener** & **GeckoTerminal**), **Yahoo Finance** equities/ETFs, continuous futures (TradingView-style `ES1!`/`GC1!` mapped to `=F` contracts), and synthetic **Ratio Charts** (e.g., `BTCUSDT / NVDA`, `ETHUSDT / BTCUSDT`) across intraday (`1m`–`4h`) and higher timeframes (`1D`, `1W`, `1M`).
 - **Compare Mode (% Performance Overlay):** Overlay one or more assets onto the active chart to compare relative percentage moves over the visible window, with one-click switching into a dedicated Ratio Chart.
 - **Indicators & Study Controls:** Configurable EMA, SMA, Bollinger Bands, VWAP, Volume, RSI, and MACD overlays with customizable periods, colors, widths, and line styles.
 - **Persistent Drawing Tools & Stickers:** Trendlines, rays, horizontal support/resistance levels, price channels, Fibonacci retracements, boxes, text notes, and **Microsoft Fluent 3D / GIPHY chart stickers** with TradingView-style corner resize handles, free/snapped rotation, flip/opacity controls, collision-free right Y-axis price pills, and undo/redo history synced per symbol.
 - **Trade Execution Markers & Average Entry Line:** Automatically overlays a read-only dashed **Avg Entry** price line and directional `B`/`S` execution markers (with hover fill details for side, quantity, price, fee, and timestamp) from your existing portfolio holdings without writing to saved chart drawings. Toggles live in both **Settings** and the **Chart Legend**; USD-equivalent quote currencies (`USD`/`USDT`/`USDC`/`FDUSD`/`BUSD`/`DAI`) match together, while overlays stay hidden on `EUR`/other fiat mismatches, `RATIO:` pairs, non-exact continuous futures, and `% Compare Mode` (undated legacy holdings skip markers while retaining the Avg Entry line).
+- **Customizable Display, Typography & PWA Installability:** Adjust ticker font size and watchlist/table row density (**Compact** / **Comfortable**) in **Settings**, or install VinnieView as a standalone Progressive Web App via the Top Bar / Settings **Install App** button (with iOS Safari Home Screen guide, standalone `manifest.json`, icons, subpath-safe asset paths, and automatic service worker registration outside static demo builds).
 - **Live Feed Health & Performance:** Real-time quote ticks flow through an isolated external store (`quoteStore`) with memoized chart/watchlist surfaces, automatic WebSocket wake-up watchdogs, and a clickable Top Bar connection status dot (hidden in Demo Mode).
 - **Sidebar Market Widgets:** Volume vs. 30-day average meter, multi-horizon **Performance** matrix, composite **Technicals** gauge, **Seasonals** year-over-year comparison, and **Gemini-powered Key Facts** for quick fundamental and catalyst context.
 
@@ -93,13 +94,14 @@ The **Portfolio Page** provides a full CoinMarketCap-style holdings, benchmark, 
 
 ---
 
-## 4. Demo Mode (`?demo=1`)
+## 4. Demo Mode (`?demo=1` & `VITE_DEFAULT_DEMO_MODE=1`)
 
-Append `?demo=1` to the application URL—or click **Launch Demo** in the Top Bar on an unconfigured fresh clone—to explore VinnieView immediately with realistic client-side mock data:
+Append `?demo=1` to the application URL—click **Launch Demo** in the Top Bar on an unconfigured fresh clone—or build with `VITE_DEFAULT_DEMO_MODE=1` to explore VinnieView immediately with realistic client-side mock data:
 
-- Pre-populates sample crypto and equity holdings, multi-lot buy/sell transaction history with fees and notes, dated equity curves with `BTC`/`SPY`/`QQQ`/`GLD` benchmark overlays and risk/return metrics across all ranges, a live-feeling sample Macro Strip, active and triggered price/EMA alerts, an inline Market Brief preview, annotated chart drawings (trendline + support/resistance), Fluent 3D chart stickers, a Compare Mode overlay, and sample ratio pairs.
-- Runs **strictly in client-side memory** — zero Firebase initialization, no Firestore reads or writes, no `localStorage` persistence, and no calls to paid, analytics, alert, or GIPHY backend endpoints.
-- Real authenticated behavior and Firestore security rules remain completely unaffected when `?demo=1` is not present.
+- Opens on the **Chart view** by default (desktop and mobile) with the **Macro Market-Context Strip** enabled, and lets visitors switch freely to **Portfolio**, **Alerts**, **Compare**, or **Settings** during their session.
+- Pre-populates sample crypto and equity holdings, multi-lot buy/sell transaction history with fees and notes, dated equity curves with `BTC`/`SPY`/`QQQ`/`GLD` benchmark overlays and risk/return metrics across all ranges, a simulated Macro Strip, deterministic multi-timeframe candles and symbol details, active and triggered price/EMA alerts, an inline Market Brief preview, annotated chart drawings (trendline + support/resistance), Fluent 3D chart stickers, a Compare Mode overlay, and sample ratio pairs.
+- Keeps all workspace, portfolio, alert, and drawing state **strictly in client-side memory** — zero Firebase initialization, no Firestore reads or writes, no workspace/portfolio `localStorage` persistence (only the lightweight `vv_macro_strip_open` UI toggle state is saved in `localStorage`), and zero `/api/*` backend calls.
+- Real authenticated behavior and Firestore security rules remain completely unaffected when Demo Mode is not active.
 
 ---
 
@@ -183,10 +185,25 @@ Copy `.env.example` to `.env` for local development (or set these in your hostin
 | `CRON_SECRET` | Optional (scheduler) | High-entropy shared secret (32+ random bytes recommended) for scheduled alert and brief runs. |
 | `VINNIEVIEW_GIPHY_API_KEY` | Optional | Server-side GIPHY Developer API key powering the chart GIF & Sticker search tab. |
 | `VITE_VAPID_PUBLIC_KEY` | Optional | Base64URL Web Push VAPID public key for background browser push notifications. |
+| `VITE_DEFAULT_DEMO_MODE` | Optional (build-time) | Set to `1` to launch a static build directly into offline Demo Mode without `?demo=1` (hides Sign-In / Exit Demo controls and skips service worker registration). |
+| `VINNIEVIEW_IGNORE_FIREBASE_JSON` | Optional (build-time) | Set to `1` during static demo builds to ignore any local `firebase-applet-config.json` on disk. |
+| `VITE_BASE_PATH` | Optional (build-time) | Optional Vite `base` subpath (e.g., `/VinnieView/`) for static subpath hosting such as GitHub Pages; leaves normal root `/` builds unchanged when unset. |
 
 > **Fail-Closed Security:** If neither `VINNIEVIEW_OWNER_EMAIL` nor `VINNIEVIEW_OWNER_UID` is configured, all single-tenant owner routes (Telegram notifications, alert/brief sync, and manual brief triggers) fail closed with **`403 Forbidden`** until an owner variable is set.
 
-### Firebase & Deployment
+### Static Demo & GitHub Pages Deployment
+
+VinnieView includes a standalone static demo deployment workflow at `.github/workflows/pages.yml` that builds and publishes the client-only Demo Mode bundle to GitHub Pages without affecting normal local or server builds:
+
+- **Optional Build-Time Flags:** Leaving `VITE_DEFAULT_DEMO_MODE`, `VINNIEVIEW_IGNORE_FIREBASE_JSON`, and `VITE_BASE_PATH` unset preserves standard local/server behavior 100%. Setting them produces a self-contained static demo bundle:
+  ```bash
+  VINNIEVIEW_IGNORE_FIREBASE_JSON=1 VITE_DEFAULT_DEMO_MODE=1 VITE_BASE_PATH=/VinnieView/ npm run build
+  ```
+- **Subpath-Safe Assets & SPA Fallback:** `index.html` references static icons and `manifest.json` via `%BASE_URL%`, `public/manifest.json` uses relative `./` paths for icons/scope, client brand/PWA icons resolve against `import.meta.env.BASE_URL`, and the workflow copies `dist/index.html` to `dist/404.html` as a static SPA fallback.
+- **GitHub Actions Workflow (`.github/workflows/pages.yml`):** Triggers on pushes to `main` and `workflow_dispatch` on Node `22`, runs `npm run lint` (`tsc --noEmit`), builds the static demo bundle with `VITE_BASE_PATH=/${{ github.event.repository.name }}/` and `dist/404.html`, and deploys via the official GitHub Pages actions (`actions/configure-pages@v5`, `actions/upload-pages-artifact@v3`, `actions/deploy-pages@v4`).
+- **CI Install & Bundler Notes:** The workflow installs dependencies with `--legacy-peer-deps` (using `npm ci --legacy-peer-deps` when a `package-lock.json` is present, or `npm install --legacy-peer-deps` otherwise) to resolve the `vite@8.4.4` / `esbuild@^0.25.0` peer-dependency conflict on CI runners. `react-is` (`^19.0.1`) is also declared directly in `package.json` to match `react` (`^19.0.1`) so Recharts resolves cleanly under Vite 8 / Rolldown when installed with `--legacy-peer-deps`.
+
+### Firebase & Server Deployment
 
 1. **Connect Firebase:** Create a Firebase project with **Google Sign-In** and **Cloud Firestore** enabled, configure either the `VITE_FIREBASE_*` environment variables or `firebase-applet-config.json`, and deploy the included `firestore.rules` to lock all user collections to the authenticated owner.
 2. **Build & Deploy:** Run `npm run build` and `npm start` (listening on port `3000`), or deploy the container/repo to a platform such as **Google Cloud Run** with the environment variables above configured as secrets.
@@ -200,4 +217,4 @@ VinnieView is provided for personal and informational use only and does not cons
 
 ## License
 
-Released under the [MIT License](./LICENSE).
+Released under the [Non-Commercial Distribution License (Internal Business Use Permitted)](./LICENSE).
