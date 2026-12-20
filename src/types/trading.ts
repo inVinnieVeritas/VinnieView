@@ -118,11 +118,29 @@ export interface PortfolioHolding {
 
 export type PortfolioAnalyticsRange = '24h' | '7d' | '30d' | '90d' | 'all';
 
+export type PortfolioBenchmarkKey = 'BTC' | 'SPY' | 'QQQ' | 'GLD';
+
 export interface PortfolioAnalyticsPoint {
   timestamp: number;
   portfolioValueUsd: number;
   portfolioReturnPct: number;
   btcReturnPct: number;
+  benchmarkReturns?: Partial<Record<PortfolioBenchmarkKey, number>>;
+}
+
+export interface PortfolioBenchmarkComparisonMetrics {
+  benchmarkReturnPct: number | null;
+  alphaPct: number | null;
+  beta: number | null;
+}
+
+export interface PortfolioRiskMetrics {
+  periodReturnPct: number | null;
+  ytdReturnPct: number | null;
+  maxDrawdownPct: number | null;
+  sharpeRatio: number | null;
+  riskFreeRatePct: number;
+  byBenchmark: Record<PortfolioBenchmarkKey, PortfolioBenchmarkComparisonMetrics>;
 }
 
 export interface PortfolioAssetMetrics {
@@ -143,8 +161,39 @@ export interface PortfolioAnalyticsResponse {
   assetMetrics: Record<string, PortfolioAssetMetrics>;
   portfolioChange24hUsd: number | null;
   portfolioChange24hPct: number | null;
+  riskMetrics?: PortfolioRiskMetrics;
   warnings: string[];
   generatedAt: number;
+}
+
+export type MacroStripItemId = 'BTC' | 'SPY' | 'QQQ' | 'GLD' | 'DXY' | 'US10Y';
+
+export type MacroStripDisplayFormat = 'price' | 'index' | 'yield';
+
+export type MacroStripChangeUnit = 'pct' | 'bps';
+
+export interface MacroStripItem {
+  id: MacroStripItemId;
+  label: string;
+  name: string;
+  chartSymbol: string | null;
+  upstreamSymbol: string;
+  displayFormat: MacroStripDisplayFormat;
+  changeUnit: MacroStripChangeUnit;
+  price: number | null;
+  previousClose: number | null;
+  changePct: number | null;
+  changeBps: number | null;
+  sparkline: number[];
+  status: 'ok' | 'stale' | 'unavailable';
+  updatedAt: number | null;
+}
+
+export interface MacroStripResponse {
+  items: MacroStripItem[];
+  generatedAt: number;
+  cached: boolean;
+  partial: boolean;
 }
 
 export type PersistedDrawingToolId =

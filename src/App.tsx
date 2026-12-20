@@ -172,6 +172,7 @@ import { ChartCanvas, type ChartCanvasHandle } from './components/ChartCanvas';
 import { DrawingToolbar } from './components/DrawingToolbar';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { IndicatorMenu } from './components/IndicatorMenu';
+import { MacroContextStrip } from './components/MacroContextStrip';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import type { ActiveBarsSummary } from './components/SymbolDetailsCard';
@@ -285,6 +286,23 @@ function VinnieViewApp() {
   const [watchlistOpen, setWatchlistOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
+  const [macroStripOpen, setMacroStripOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('vv_macro_strip_open') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('vv_macro_strip_open', macroStripOpen ? 'true' : 'false');
+    } catch {
+      // Ignore storage quota / private-browsing errors
+    }
+  }, [macroStripOpen]);
 
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -3884,6 +3902,7 @@ function VinnieViewApp() {
         watchlistOpen={watchlistOpen}
         portfolioOpen={portfolioOpen}
         alertsOpen={alertsOpen}
+        macroStripOpen={macroStripOpen}
         activeAlertsCount={activeAlertsCount}
         hasUnreadAlertTrigger={hasUnreadAlertTrigger}
         holdingsCount={portfolio.length}
@@ -3918,6 +3937,7 @@ function VinnieViewApp() {
           setCompareOpen(false);
           setAlertsOpen((o) => !o);
         }}
+        onToggleMacroStrip={() => setMacroStripOpen((o) => !o)}
         onUndo={() => chartHandleRef.current?.undo()}
         onRedo={() => chartHandleRef.current?.redo()}
         onOpenSettings={() => {
@@ -3947,6 +3967,20 @@ function VinnieViewApp() {
           handleSelectSymbol(ratioSym);
         }}
       />
+
+      {macroStripOpen && (
+        <MacroContextStrip
+          isOpen={macroStripOpen}
+          demoMode={demoMode}
+          activeSymbol={workspace.activeSymbol}
+          onSelectSymbol={(sym) => {
+            setPortfolioOpen(false);
+            setMobileTab('chart');
+            handleSelectSymbol(sym);
+          }}
+          onClose={() => setMacroStripOpen(false)}
+        />
+      )}
 
       {/* Non-intrusive PWA offline banner (hidden while online) */}
       <OfflineIndicator />

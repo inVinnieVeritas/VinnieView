@@ -19,8 +19,14 @@ import type {
   MarketPair,
   PortfolioAnalyticsPoint,
   PortfolioAnalyticsRange,
+  PortfolioBenchmarkKey,
+  PortfolioRiskMetrics,
 } from '../types/trading';
 import type { AllocationSlice } from '../utils/portfolio';
+import {
+  DEFAULT_RISK_FREE_RATE_PCT,
+  PORTFOLIO_BENCHMARK_KEYS,
+} from '../utils/portfolioRiskMetrics';
 import { formatCurrencyAmount, formatPercent } from '../utils/market';
 import { AssetIcon } from './AssetIcon';
 
@@ -31,6 +37,7 @@ interface PortfolioChartsProps {
   onRangeChange: (range: PortfolioAnalyticsRange) => void;
   allocations: AllocationSlice[];
   totalValueUsd: number;
+  riskMetrics?: PortfolioRiskMetrics;
   dexPairs: Record<string, MarketPair>;
   loading: boolean;
   error: string | null;
@@ -39,6 +46,20 @@ interface PortfolioChartsProps {
   privacyMode: boolean;
   hasHoldings: boolean;
   onOpenChart: (symbol: string) => void;
+}
+
+const BENCHMARK_CONFIG: Record<PortfolioBenchmarkKey, { label: string; color: string }> = {
+  BTC: { label: 'BTC', color: '#f97316' },
+  SPY: { label: 'SPY', color: '#38bdf8' },
+  QQQ: { label: 'QQQ', color: '#a78bfa' },
+  GLD: { label: 'GLD', color: '#eab308' },
+};
+
+interface FlattenedBenchmarkPoint extends PortfolioAnalyticsPoint {
+  bench_BTC?: number;
+  bench_SPY?: number;
+  bench_QQQ?: number;
+  bench_GLD?: number;
 }
 
 const RANGE_OPTIONS: Array<{ id: PortfolioAnalyticsRange; label: string }> = [
@@ -113,17 +134,33 @@ function HistoryTooltip({ active, payload, privacyMode }: HistoryTooltipProps) {
   );
 }
 
-interface BtcComparisonTooltipProps {
+interface BenchmarkComparisonTooltipProps {
   active?: boolean;
-  payload?: Array<{ payload?: PortfolioAnalyticsPoint }>;
+  payload?: Array<{ payload?: FlattenedBenchmarkPoint }>;
+  enabledBenchmarks: PortfolioBenchmarkKey[];
+  primaryBenchmark: PortfolioBenchmarkKey;
 }
 
-function BtcComparisonTooltip({ active, payload }: BtcComparisonTooltipProps) {
+function getFlattenedBenchmarkVal(
+  pt: FlattenedBenchmarkPoint,
+  key: PortfolioBenchmarkKey
+): number | null {
+  const val = pt[`bench_${key}`];
+  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+}
+
+function BenchmarkComparisonTooltip({
+  active,
+  payload,
+  enabledBenchmarks,
+  primaryBenchmark,
+}: BenchmarkComparisonTooltipProps) {
   if (!active || !payload || payload.length === 0) return null;
   const pt = payload[0]?.payload;
   if (!pt) return null;
 
-  const spread = pt.portfolioReturnPct - pt.btcReturnPct;
+  const primaryVal = getFlattenedBenchmarkVal(pt, primaryBenchmark);
+  const spread = primaryVal !== null ? pt.portfolioReturnPct - primaryVal : null;
 
   return (
     <div className="rounded border border-[#2a2e39] bg-[#131722] px-3 py-2 shadow-xl">
@@ -136,34 +173,57 @@ function BtcComparisonTooltip({ active, payload }: BtcComparisonTooltipProps) {
           </span>
           <span
             className={
-              pt.portfolioReturnPct >= 0 ? 'font-semibold text-[#089981]' : 'font-semibold text-[#f23645]'
+              pt.portfolioReturnPct >= 0
+                ? 'font-semibold text-[#089981]'
+                : 'font-semibold text-[#f23645]'
             }
           >
             {formatPercent(pt.portfolioReturnPct)}
           </span>
         </div>
-        <div className="flex items-center justify-between gap-4">
-          <span className="flex items-center gap-1.5 text-[#d1d4dc]">
-            <span className="inline-block h-2 w-2 bg-[#f59e0b]" />
-            BTC Trend
-          </span>
-          <span
-            className={
-              pt.btcReturnPct >= 0 ? 'font-semibold text-[#089981]' : 'font-semibold text-[#f23645]'
-            }
-          >
-            {formatPercent(pt.btcReturnPct)}
-          </span>
-        </div>
-        <div className="flex items-center justify-between gap-4 border-t border-[#2a2e39] pt-1 text-[11px]">
-          <span className="text-[#787b86]">vs. BTC</span>
-          <span className={spread >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>
-            {formatPercent(spread)}
-          </span>
-        </div>
+        {enabledBenchmarks.map((key) => {
+          const val = getFlattenedBenchmarkVal(pt, key);
+          if (val === null) return null;
+          return (
+            <div key={key} className="flex items-center justify-between gap-4">
+              <span className="flex items-center gap-1.5 text-[#d1d4dc]">
+                <span
+                  className="inline-block h-2 w-2"
+                  style={{ backgroundColor: BENCHMARK_CONFIG[key].color }}
+                />
+                {BENCHMARK_CONFIG[key].label}
+              </span>
+              <span
+                className={
+                  val >= 0 ? 'font-semibold text-[#089981]' : 'font-semibold text-[#f23645]'
+                }
+              >
+                {formatPercent(val)}
+              </span>
+            </div>
+          );
+        })}
+        {spread !== null && (
+          <div className="flex items-center justify-between gap-4 border-t border-[#2a2e39] pt-1 text-[11px]">
+            <span className="text-[#787b86]">vs. {primaryBenchmark}</span>
+            <span className={spread >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>
+              {formatPercent(spread)}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );
+}
+
+function formatNullablePercent(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return 'N/A';
+  return formatPercent(val);
+}
+
+function formatNullableRatio(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return 'N/A';
+  return val.toFixed(2);
 }
 
 export function PortfolioCharts({
@@ -173,6 +233,7 @@ export function PortfolioCharts({
   onRangeChange,
   allocations,
   totalValueUsd,
+  riskMetrics,
   dexPairs,
   loading,
   error,
@@ -184,20 +245,92 @@ export function PortfolioCharts({
 }: PortfolioChartsProps) {
   const [chartMode, setChartMode] = useState<'history' | 'allocation'>('history');
   const [activeSliceIndex, setActiveSliceIndex] = useState<number | null>(null);
+  const [enabledBenchmarks, setEnabledBenchmarks] = useState<PortfolioBenchmarkKey[]>(['BTC']);
+  const [primaryBenchmark, setPrimaryBenchmark] = useState<PortfolioBenchmarkKey>('BTC');
+
+  const chartSeries = useMemo<FlattenedBenchmarkPoint[]>(() => {
+    return points.map((pt) => {
+      const btc =
+        typeof pt.benchmarkReturns?.BTC === 'number' && Number.isFinite(pt.benchmarkReturns.BTC)
+          ? pt.benchmarkReturns.BTC
+          : Number.isFinite(pt.btcReturnPct)
+            ? pt.btcReturnPct
+            : undefined;
+      const spy =
+        typeof pt.benchmarkReturns?.SPY === 'number' && Number.isFinite(pt.benchmarkReturns.SPY)
+          ? pt.benchmarkReturns.SPY
+          : undefined;
+      const qqq =
+        typeof pt.benchmarkReturns?.QQQ === 'number' && Number.isFinite(pt.benchmarkReturns.QQQ)
+          ? pt.benchmarkReturns.QQQ
+          : undefined;
+      const gld =
+        typeof pt.benchmarkReturns?.GLD === 'number' && Number.isFinite(pt.benchmarkReturns.GLD)
+          ? pt.benchmarkReturns.GLD
+          : undefined;
+      return {
+        ...pt,
+        bench_BTC: btc,
+        bench_SPY: spy,
+        bench_QQQ: qqq,
+        bench_GLD: gld,
+      };
+    });
+  }, [points]);
+
+  const availableBenchmarks = useMemo<Record<PortfolioBenchmarkKey, boolean>>(() => {
+    const last = chartSeries[chartSeries.length - 1];
+    return {
+      BTC: last?.bench_BTC !== undefined,
+      SPY: last?.bench_SPY !== undefined,
+      QQQ: last?.bench_QQQ !== undefined,
+      GLD: last?.bench_GLD !== undefined,
+    };
+  }, [chartSeries]);
+
+  const handleToggleBenchmark = (key: PortfolioBenchmarkKey) => {
+    setEnabledBenchmarks((prev) => {
+      const isActive = prev.includes(key);
+      if (isActive) {
+        const next = prev.filter((k) => k !== key);
+        if (primaryBenchmark === key && next.length > 0) {
+          setPrimaryBenchmark(next[0]);
+        }
+        return next;
+      }
+      setPrimaryBenchmark(key);
+      const nextSet = new Set([...prev, key]);
+      return PORTFOLIO_BENCHMARK_KEYS.filter((k) => nextSet.has(k));
+    });
+  };
+
+  const handleSelectPrimaryBenchmark = (key: PortfolioBenchmarkKey) => {
+    setPrimaryBenchmark(key);
+    setEnabledBenchmarks((prev) => {
+      if (prev.includes(key)) return prev;
+      const nextSet = new Set([...prev, key]);
+      return PORTFOLIO_BENCHMARK_KEYS.filter((k) => nextSet.has(k));
+    });
+  };
 
   const rangeDelta = useMemo(() => {
-    if (points.length < 2) return null;
-    const firstNonZero = points.find((p) => p.portfolioValueUsd > 0) ?? points[0];
-    const last = points[points.length - 1];
+    if (chartSeries.length < 2) return null;
+    const firstNonZero = chartSeries.find((p) => p.portfolioValueUsd > 0) ?? chartSeries[0];
+    const last = chartSeries[chartSeries.length - 1];
     const diffUsd = last.portfolioValueUsd - firstNonZero.portfolioValueUsd;
     const pct = last.portfolioReturnPct;
     return {
       diffUsd,
       pct,
       isPositive: diffUsd >= 0,
-      btcReturnPct: last.btcReturnPct,
+      latestBenchmarks: {
+        BTC: last.bench_BTC ?? null,
+        SPY: last.bench_SPY ?? null,
+        QQQ: last.bench_QQQ ?? null,
+        GLD: last.bench_GLD ?? null,
+      },
     };
-  }, [points]);
+  }, [chartSeries]);
 
   const strokeColor = rangeDelta && !rangeDelta.isPositive ? '#f23645' : '#089981';
 
@@ -206,8 +339,12 @@ export function PortfolioCharts({
       ? allocations[activeSliceIndex]
       : null;
 
+  const primaryBenchMetrics = riskMetrics?.byBenchmark?.[primaryBenchmark];
+  const rfRateLabel = (riskMetrics?.riskFreeRatePct ?? DEFAULT_RISK_FREE_RATE_PCT).toFixed(2);
+
   return (
-    <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+    <div className="space-y-3">
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
       {/* Left Card (~65% width) - Holdings Chart (History | Allocation) */}
       <div className="flex flex-col rounded border border-[#2a2e39] bg-[#0b0e11] p-4 lg:col-span-8">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -473,59 +610,105 @@ export function PortfolioCharts({
         </div>
       </div>
 
-      {/* Right Card (~35% width) - Performance vs. BTC */}
+      {/* Right Card (~35% width) - Performance vs. Benchmarks */}
       <div className="flex flex-col rounded border border-[#2a2e39] bg-[#0b0e11] p-4 lg:col-span-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <h2 className="text-xs font-semibold uppercase tracking-wider text-[#868993]">
-              Performance vs. BTC
+              Performance vs. Benchmarks
             </h2>
             <p className="mt-0.5 text-[11px] text-[#5d606b]">
-              Normalized % trend ({range.toUpperCase()})
+              Normalized % return ({range.toUpperCase()})
             </p>
           </div>
-          {rangeDelta && hasHoldings && (
-            <div className="flex items-center gap-3 font-mono text-[11px] tabular-nums">
-              <span className="flex items-center gap-1.5 text-[#d1d4dc]">
-                <span className="inline-block h-2 w-2 bg-[#2962ff]" />
-                <span>Port</span>
-                <span className={rangeDelta.pct >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>
-                  {formatPercent(rangeDelta.pct)}
-                </span>
-              </span>
-              <span className="flex items-center gap-1.5 text-[#d1d4dc]">
-                <span className="inline-block h-2 w-2 bg-[#f59e0b]" />
-                <span>BTC</span>
-                <span
-                  className={rangeDelta.btcReturnPct >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}
+          <div
+            role="group"
+            aria-label="Toggle benchmark overlays"
+            className="flex items-center gap-1"
+          >
+            {PORTFOLIO_BENCHMARK_KEYS.map((key) => {
+              const active = enabledBenchmarks.includes(key);
+              const hasData = chartSeries.length === 0 || availableBenchmarks[key];
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  data-testid={`benchmark-toggle-${key.toLowerCase()}`}
+                  aria-pressed={active}
+                  disabled={!hasData && !active}
+                  onClick={() => handleToggleBenchmark(key)}
+                  title={
+                    hasData
+                      ? `${active ? 'Hide' : 'Show'} ${key} benchmark overlay`
+                      : `${key} benchmark unavailable for this range`
+                  }
+                  className={`flex h-6 items-center gap-1 rounded border px-1.5 font-mono text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                    active
+                      ? 'border-[#3b4150] bg-[#1e222d] text-white'
+                      : 'border-[#2a2e39] bg-transparent text-[#787b86] hover:border-[#3b4150] hover:text-[#d1d4dc]'
+                  } disabled:cursor-not-allowed disabled:opacity-40`}
                 >
-                  {formatPercent(rangeDelta.btcReturnPct)}
-                </span>
-              </span>
-            </div>
-          )}
+                  <span
+                    className="inline-block h-1.5 w-1.5 shrink-0"
+                    style={{
+                      backgroundColor: active ? BENCHMARK_CONFIG[key].color : '#5d606b',
+                    }}
+                  />
+                  <span>{key}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        <div className="mt-3 h-[252px] w-full">
+        {rangeDelta && hasHoldings && (
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums">
+            <span className="flex items-center gap-1.5 text-[#d1d4dc]">
+              <span className="inline-block h-2 w-2 bg-[#2962ff]" />
+              <span>Port</span>
+              <span className={rangeDelta.pct >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>
+                {formatPercent(rangeDelta.pct)}
+              </span>
+            </span>
+            {enabledBenchmarks.map((key) => {
+              const val = rangeDelta.latestBenchmarks[key];
+              if (val === null) return null;
+              return (
+                <span key={key} className="flex items-center gap-1.5 text-[#d1d4dc]">
+                  <span
+                    className="inline-block h-2 w-2"
+                    style={{ backgroundColor: BENCHMARK_CONFIG[key].color }}
+                  />
+                  <span>{key}</span>
+                  <span className={val >= 0 ? 'text-[#089981]' : 'text-[#f23645]'}>
+                    {formatPercent(val)}
+                  </span>
+                </span>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="mt-2.5 h-[236px] w-full">
           {!hasHoldings ? (
             <div className="flex h-full items-center justify-center rounded border border-dashed border-[#1e222d] text-xs text-[#5d606b]">
-              Benchmark unlocks once holdings are added.
+              Benchmarks unlock once holdings are added.
             </div>
-          ) : authRequired && points.length === 0 ? (
+          ) : authRequired && chartSeries.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center rounded border border-[#2a2e39] bg-[#131722]/60 px-4 text-center text-xs text-[#868993]">
               <Lock className="mb-1.5 h-4 w-4 text-[#5b8cff]" />
-              <span>Sign in to view BTC benchmark</span>
+              <span>Sign in to view benchmark overlays</span>
             </div>
-          ) : loading && points.length === 0 ? (
+          ) : loading && chartSeries.length === 0 ? (
             <div className="h-full w-full animate-pulse rounded bg-[#131722]" />
-          ) : error && points.length === 0 ? (
+          ) : error && chartSeries.length === 0 ? (
             <div className="flex h-full items-center justify-center rounded border border-[#2a2e39] bg-[#131722]/60 px-4 text-center text-xs text-[#787b86]">
-              BTC benchmark unavailable
+              Benchmarks unavailable
             </div>
           ) : (
             <div className={`relative h-full w-full ${loading ? 'opacity-60 transition-opacity' : ''}`}>
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={points} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                <LineChart data={chartSeries} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                   <CartesianGrid stroke="#1e222d" strokeDasharray="3 3" vertical={false} />
                   <XAxis
                     dataKey="timestamp"
@@ -547,35 +730,196 @@ export function PortfolioCharts({
                   />
                   <ReferenceLine y={0} stroke="#2a2e39" strokeDasharray="3 3" />
                   <Tooltip
-                    content={<BtcComparisonTooltip />}
+                    content={
+                      <BenchmarkComparisonTooltip
+                        enabledBenchmarks={enabledBenchmarks}
+                        primaryBenchmark={primaryBenchmark}
+                      />
+                    }
                     cursor={{ stroke: '#5d606b', strokeDasharray: '3 3' }}
                   />
                   <Line
                     type="monotone"
                     dataKey="portfolioReturnPct"
-                    name="Portfolio Profit %"
+                    name="Portfolio %"
                     stroke="#2962ff"
                     strokeWidth={2}
                     dot={false}
                     activeDot={{ r: 3.5, fill: '#2962ff', stroke: '#0b0e11', strokeWidth: 2 }}
                     isAnimationActive={false}
                   />
-                  <Line
-                    type="monotone"
-                    dataKey="btcReturnPct"
-                    name="BTC Trend %"
-                    stroke="#f59e0b"
-                    strokeWidth={1.75}
-                    dot={false}
-                    activeDot={{ r: 3.5, fill: '#f59e0b', stroke: '#0b0e11', strokeWidth: 2 }}
-                    isAnimationActive={false}
-                  />
+                  {enabledBenchmarks.map((key) => {
+                    if (!availableBenchmarks[key]) return null;
+                    const color = BENCHMARK_CONFIG[key].color;
+                    return (
+                      <Line
+                        key={key}
+                        type="monotone"
+                        dataKey={`bench_${key}`}
+                        name={`${key} %`}
+                        stroke={color}
+                        strokeWidth={key === primaryBenchmark ? 1.85 : 1.4}
+                        strokeDasharray={key === primaryBenchmark ? undefined : '4 2'}
+                        dot={false}
+                        activeDot={{ r: 3, fill: color, stroke: '#0b0e11', strokeWidth: 2 }}
+                        isAnimationActive={false}
+                        connectNulls
+                      />
+                    );
+                  })}
                 </LineChart>
               </ResponsiveContainer>
             </div>
           )}
         </div>
       </div>
+      </div>
+
+      {/* Risk & Return Metrics Strip */}
+      {hasHoldings && (
+        <section
+          data-testid="portfolio-risk-metrics-strip"
+          aria-label="Portfolio risk and return metrics"
+          className="rounded border border-[#2a2e39] bg-[#0b0e11]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1e222d] px-4 py-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#868993]">
+                Risk &amp; Return
+              </span>
+              <span className="font-mono text-[10px] text-[#5d606b]">
+                {range.toUpperCase()} · Rf {rfRateLabel}%
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] text-[#787b86]">Alpha/Beta vs</span>
+              <div
+                role="group"
+                aria-label="Primary benchmark for Alpha and Beta"
+                className="flex items-center rounded border border-[#2a2e39] bg-[#131722] p-0.5"
+              >
+                {PORTFOLIO_BENCHMARK_KEYS.map((key) => {
+                  const isPrimary = primaryBenchmark === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      data-testid={`primary-benchmark-${key.toLowerCase()}`}
+                      aria-pressed={isPrimary}
+                      onClick={() => handleSelectPrimaryBenchmark(key)}
+                      className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                        isPrimary
+                          ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                          : 'text-[#787b86] hover:text-[#d1d4dc]'
+                      }`}
+                    >
+                      {key}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 divide-y divide-[#1e222d] sm:grid-cols-3 sm:divide-y-0 sm:divide-x lg:grid-cols-6">
+            <div className="px-4 py-2.5">
+              <div className="text-[11px] text-[#787b86]">Period Return</div>
+              <div
+                data-testid="metric-period-return"
+                className={`mt-1 font-mono text-sm font-semibold tabular-nums ${
+                  riskMetrics?.periodReturnPct === null || riskMetrics?.periodReturnPct === undefined
+                    ? 'text-[#787b86]'
+                    : riskMetrics.periodReturnPct >= 0
+                      ? 'text-[#089981]'
+                      : 'text-[#f23645]'
+                }`}
+              >
+                {formatNullablePercent(riskMetrics?.periodReturnPct)}
+              </div>
+            </div>
+
+            <div className="px-4 py-2.5">
+              <div className="text-[11px] text-[#787b86]">YTD Return</div>
+              <div
+                data-testid="metric-ytd-return"
+                className={`mt-1 font-mono text-sm font-semibold tabular-nums ${
+                  riskMetrics?.ytdReturnPct === null || riskMetrics?.ytdReturnPct === undefined
+                    ? 'text-[#787b86]'
+                    : riskMetrics.ytdReturnPct >= 0
+                      ? 'text-[#089981]'
+                      : 'text-[#f23645]'
+                }`}
+              >
+                {formatNullablePercent(riskMetrics?.ytdReturnPct)}
+              </div>
+            </div>
+
+            <div className="px-4 py-2.5">
+              <div className="text-[11px] text-[#787b86]">Alpha vs {primaryBenchmark}</div>
+              <div
+                data-testid="metric-alpha"
+                className={`mt-1 font-mono text-sm font-semibold tabular-nums ${
+                  primaryBenchMetrics?.alphaPct === null || primaryBenchMetrics?.alphaPct === undefined
+                    ? 'text-[#787b86]'
+                    : primaryBenchMetrics.alphaPct >= 0
+                      ? 'text-[#089981]'
+                      : 'text-[#f23645]'
+                }`}
+              >
+                {formatNullablePercent(primaryBenchMetrics?.alphaPct)}
+              </div>
+            </div>
+
+            <div className="px-4 py-2.5">
+              <div className="text-[11px] text-[#787b86]">Beta vs {primaryBenchmark}</div>
+              <div
+                data-testid="metric-beta"
+                className={`mt-1 font-mono text-sm font-semibold tabular-nums ${
+                  primaryBenchMetrics?.beta === null || primaryBenchMetrics?.beta === undefined
+                    ? 'text-[#787b86]'
+                    : 'text-[#f8fafc]'
+                }`}
+              >
+                {formatNullableRatio(primaryBenchMetrics?.beta)}
+              </div>
+            </div>
+
+            <div className="px-4 py-2.5">
+              <div className="text-[11px] text-[#787b86]">Max Drawdown</div>
+              <div
+                data-testid="metric-max-drawdown"
+                className={`mt-1 font-mono text-sm font-semibold tabular-nums ${
+                  riskMetrics?.maxDrawdownPct === null || riskMetrics?.maxDrawdownPct === undefined
+                    ? 'text-[#787b86]'
+                    : riskMetrics.maxDrawdownPct < 0
+                      ? 'text-[#f23645]'
+                      : 'text-[#d1d4dc]'
+                }`}
+              >
+                {formatNullablePercent(riskMetrics?.maxDrawdownPct)}
+              </div>
+            </div>
+
+            <div className="px-4 py-2.5">
+              <div className="text-[11px] text-[#787b86]">Sharpe (Rf {rfRateLabel}%)</div>
+              <div
+                data-testid="metric-sharpe"
+                className={`mt-1 font-mono text-sm font-semibold tabular-nums ${
+                  riskMetrics?.sharpeRatio === null || riskMetrics?.sharpeRatio === undefined
+                    ? 'text-[#787b86]'
+                    : riskMetrics.sharpeRatio >= 1
+                      ? 'text-[#089981]'
+                      : riskMetrics.sharpeRatio < 0
+                        ? 'text-[#f23645]'
+                        : 'text-[#f8fafc]'
+                }`}
+              >
+                {formatNullableRatio(riskMetrics?.sharpeRatio)}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

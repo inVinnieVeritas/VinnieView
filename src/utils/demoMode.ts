@@ -2,12 +2,14 @@ import type {
   AssetType,
   CompareOverlayItem,
   EmaAlertSnapshot,
+  MacroStripResponse,
   MarketBriefSettings,
   OhlcBar,
   PortfolioAnalyticsPoint,
   PortfolioAnalyticsRange,
   PortfolioAnalyticsResponse,
   PortfolioAssetMetrics,
+  PortfolioBenchmarkKey,
   PortfolioHolding,
   PortfolioTransaction,
   PriceAlert,
@@ -23,6 +25,10 @@ import {
   getFxRateToUsd,
   recalculateFromTransactions,
 } from './portfolio';
+import {
+  computePortfolioRiskMetrics,
+  DEFAULT_RISK_FREE_RATE_PCT,
+} from './portfolioRiskMetrics';
 import { formatCurrencyAmount, formatPercent, formatPrice, formatSymbolDisplay } from './market';
 import { createDefaultWorkspace } from './storage';
 
@@ -968,11 +974,120 @@ export function buildDemoMarketBriefPreview(
   };
 }
 
+export function buildDemoMacroStrip(nowMs = Date.now()): MacroStripResponse {
+  return {
+    items: [
+      {
+        id: 'BTC',
+        label: 'BTC/USD',
+        name: 'Bitcoin Spot',
+        chartSymbol: 'BTCUSDT',
+        upstreamSymbol: 'BTCUSDT',
+        displayFormat: 'price',
+        changeUnit: 'pct',
+        price: 96420,
+        previousClose: 93757.29,
+        changePct: 2.84,
+        changeBps: null,
+        sparkline: [93820, 94050, 93940, 94310, 94680, 94520, 94990, 95410, 95280, 95840, 96110, 96420],
+        status: 'ok',
+        updatedAt: nowMs,
+      },
+      {
+        id: 'SPY',
+        label: 'SPY',
+        name: 'SPDR S&P 500 ETF',
+        chartSymbol: 'SPY',
+        upstreamSymbol: 'SPY',
+        displayFormat: 'price',
+        changeUnit: 'pct',
+        price: 598.42,
+        previousClose: 593.55,
+        changePct: 0.82,
+        changeBps: null,
+        sparkline: [593.6, 594.1, 594.8, 594.4, 595.2, 595.9, 596.3, 596.0, 597.1, 597.8, 598.1, 598.42],
+        status: 'ok',
+        updatedAt: nowMs,
+      },
+      {
+        id: 'QQQ',
+        label: 'QQQ',
+        name: 'Invesco QQQ Trust',
+        chartSymbol: 'QQQ',
+        upstreamSymbol: 'QQQ',
+        displayFormat: 'price',
+        changeUnit: 'pct',
+        price: 518.65,
+        previousClose: 512.1,
+        changePct: 1.28,
+        changeBps: null,
+        sparkline: [512.2, 513.0, 513.8, 513.2, 514.6, 515.4, 515.1, 516.3, 517.2, 517.9, 518.2, 518.65],
+        status: 'ok',
+        updatedAt: nowMs,
+      },
+      {
+        id: 'GLD',
+        label: 'GLD',
+        name: 'SPDR Gold Shares',
+        chartSymbol: 'GLD',
+        upstreamSymbol: 'GLD',
+        displayFormat: 'price',
+        changeUnit: 'pct',
+        price: 246.18,
+        previousClose: 245.15,
+        changePct: 0.42,
+        changeBps: null,
+        sparkline: [245.1, 245.3, 245.0, 245.4, 245.6, 245.5, 245.8, 245.7, 245.9, 246.0, 246.1, 246.18],
+        status: 'ok',
+        updatedAt: nowMs,
+      },
+      {
+        id: 'DXY',
+        label: 'DXY',
+        name: 'US Dollar Index',
+        chartSymbol: null,
+        upstreamSymbol: 'DX-Y.NYB',
+        displayFormat: 'index',
+        changeUnit: 'pct',
+        price: 106.38,
+        previousClose: 106.74,
+        changePct: -0.34,
+        changeBps: null,
+        sparkline: [106.78, 106.72, 106.75, 106.66, 106.61, 106.64, 106.55, 106.51, 106.48, 106.44, 106.41, 106.38],
+        status: 'ok',
+        updatedAt: nowMs,
+      },
+      {
+        id: 'US10Y',
+        label: '10Y Yield',
+        name: 'US 10-Year Treasury Yield',
+        chartSymbol: null,
+        upstreamSymbol: '^TNX',
+        displayFormat: 'yield',
+        changeUnit: 'bps',
+        price: 4.315,
+        previousClose: 4.352,
+        changePct: -0.85,
+        changeBps: -3.7,
+        sparkline: [4.352, 4.349, 4.355, 4.344, 4.338, 4.341, 4.332, 4.328, 4.325, 4.322, 4.318, 4.315],
+        status: 'ok',
+        updatedAt: nowMs,
+      },
+    ],
+    generatedAt: nowMs,
+    cached: false,
+    partial: false,
+  };
+}
+
 interface RangeCurveSpec {
   pointCount: number;
   spanMs: number;
   startPortfolioScale: number;
   btcTotalReturnPct: number;
+  spyTotalReturnPct: number;
+  qqqTotalReturnPct: number;
+  gldTotalReturnPct: number;
   waveAmp: number;
   btcWaveAmp: number;
 }
@@ -983,6 +1098,9 @@ const DEMO_RANGE_SPECS: Record<PortfolioAnalyticsRange, RangeCurveSpec> = {
     spanMs: 24 * HOUR_MS,
     startPortfolioScale: 0.978,
     btcTotalReturnPct: 2.84,
+    spyTotalReturnPct: 0.82,
+    qqqTotalReturnPct: 1.28,
+    gldTotalReturnPct: 0.42,
     waveAmp: 0.0045,
     btcWaveAmp: 0.45,
   },
@@ -991,6 +1109,9 @@ const DEMO_RANGE_SPECS: Record<PortfolioAnalyticsRange, RangeCurveSpec> = {
     spanMs: 7 * DAY_MS,
     startPortfolioScale: 0.946,
     btcTotalReturnPct: 6.45,
+    spyTotalReturnPct: 1.74,
+    qqqTotalReturnPct: 2.65,
+    gldTotalReturnPct: 1.12,
     waveAmp: 0.011,
     btcWaveAmp: 1.25,
   },
@@ -999,6 +1120,9 @@ const DEMO_RANGE_SPECS: Record<PortfolioAnalyticsRange, RangeCurveSpec> = {
     spanMs: 30 * DAY_MS,
     startPortfolioScale: 0.892,
     btcTotalReturnPct: 14.9,
+    spyTotalReturnPct: 4.15,
+    qqqTotalReturnPct: 6.28,
+    gldTotalReturnPct: 3.18,
     waveAmp: 0.019,
     btcWaveAmp: 2.4,
   },
@@ -1007,6 +1131,9 @@ const DEMO_RANGE_SPECS: Record<PortfolioAnalyticsRange, RangeCurveSpec> = {
     spanMs: 90 * DAY_MS,
     startPortfolioScale: 0.805,
     btcTotalReturnPct: 26.8,
+    spyTotalReturnPct: 8.95,
+    qqqTotalReturnPct: 12.6,
+    gldTotalReturnPct: 7.42,
     waveAmp: 0.028,
     btcWaveAmp: 4.1,
   },
@@ -1015,6 +1142,9 @@ const DEMO_RANGE_SPECS: Record<PortfolioAnalyticsRange, RangeCurveSpec> = {
     spanMs: 220 * DAY_MS,
     startPortfolioScale: 0.685,
     btcTotalReturnPct: 48.2,
+    spyTotalReturnPct: 18.4,
+    qqqTotalReturnPct: 24.8,
+    gldTotalReturnPct: 16.5,
     waveAmp: 0.036,
     btcWaveAmp: 6.5,
   },
@@ -1129,7 +1259,12 @@ export function buildDemoPortfolioAnalytics(
   const stepMs = spec.pointCount > 1 ? spec.spanMs / (spec.pointCount - 1) : spec.spanMs;
 
   // Replay dated holdings quantities + deterministic per-asset historical price paths
-  const rawSeries: Array<{ timestamp: number; valueUsd: number; btcReturnPct: number }> = [];
+  const rawSeries: Array<{
+    timestamp: number;
+    valueUsd: number;
+    btcReturnPct: number;
+    benchmarkReturns: Record<PortfolioBenchmarkKey, number>;
+  }> = [];
   for (let i = 0; i < spec.pointCount; i++) {
     const t = spec.pointCount > 1 ? i / (spec.pointCount - 1) : 1;
     const timestamp = Math.round(startTs + i * stepMs);
@@ -1156,24 +1291,65 @@ export function buildDemoPortfolioAnalytics(
         stepValueUsd += qtyAtTs * meta.latestPriceUsd * Math.max(0.2, priceFactor);
       }
       if (stepValueUsd <= 0) {
-        stepValueUsd = totalValueUsd * (spec.startPortfolioScale + (1 - spec.startPortfolioScale) * easedProgress);
+        stepValueUsd =
+          totalValueUsd * (spec.startPortfolioScale + (1 - spec.startPortfolioScale) * easedProgress);
       }
     }
 
     const btcWave =
       envelope *
       (Math.sin(t * Math.PI * 4.0 - 0.25) * 0.7 + Math.sin(t * Math.PI * 8.5 + 0.6) * 0.3);
+    const spyWave =
+      envelope *
+      (Math.sin(t * Math.PI * 3.0 + 0.35) * 0.75 + Math.cos(t * Math.PI * 6.0 - 0.2) * 0.25);
+    const qqqWave =
+      envelope *
+      (Math.sin(t * Math.PI * 3.5 + 0.1) * 0.7 + Math.cos(t * Math.PI * 7.2 + 0.4) * 0.3);
+    const gldWave =
+      envelope *
+      (Math.sin(t * Math.PI * 2.5 - 0.5) * 0.6 + Math.cos(t * Math.PI * 5.0 + 0.7) * 0.4);
+
     const btcReturnPct =
       i === 0
         ? 0
         : i === spec.pointCount - 1
           ? spec.btcTotalReturnPct
           : Number((spec.btcTotalReturnPct * easedProgress + spec.btcWaveAmp * btcWave).toFixed(2));
+    const spyReturnPct =
+      i === 0
+        ? 0
+        : i === spec.pointCount - 1
+          ? spec.spyTotalReturnPct
+          : Number(
+              (spec.spyTotalReturnPct * easedProgress + spec.btcWaveAmp * 0.38 * spyWave).toFixed(2)
+            );
+    const qqqReturnPct =
+      i === 0
+        ? 0
+        : i === spec.pointCount - 1
+          ? spec.qqqTotalReturnPct
+          : Number(
+              (spec.qqqTotalReturnPct * easedProgress + spec.btcWaveAmp * 0.52 * qqqWave).toFixed(2)
+            );
+    const gldReturnPct =
+      i === 0
+        ? 0
+        : i === spec.pointCount - 1
+          ? spec.gldTotalReturnPct
+          : Number(
+              (spec.gldTotalReturnPct * easedProgress + spec.btcWaveAmp * 0.3 * gldWave).toFixed(2)
+            );
 
     rawSeries.push({
       timestamp,
       valueUsd: Number(Math.max(1, stepValueUsd).toFixed(2)),
       btcReturnPct,
+      benchmarkReturns: {
+        BTC: btcReturnPct,
+        SPY: spyReturnPct,
+        QQQ: qqqReturnPct,
+        GLD: gldReturnPct,
+      },
     });
   }
 
@@ -1186,7 +1362,15 @@ export function buildDemoPortfolioAnalytics(
         ? 0
         : Number((((pt.valueUsd - baseStartValue) / baseStartValue) * 100).toFixed(2)),
     btcReturnPct: pt.btcReturnPct,
+    benchmarkReturns: pt.benchmarkReturns,
   }));
+
+  const riskMetrics = computePortfolioRiskMetrics({
+    points,
+    ytdReturnPct: 31.42,
+    riskFreeRatePct: DEFAULT_RISK_FREE_RATE_PCT,
+    availableBenchmarks: { BTC: true, SPY: true, QQQ: true, GLD: true },
+  });
 
   return {
     range,
@@ -1196,6 +1380,7 @@ export function buildDemoPortfolioAnalytics(
     assetMetrics,
     portfolioChange24hUsd,
     portfolioChange24hPct,
+    riskMetrics,
     warnings: [],
     generatedAt: nowMs,
   };

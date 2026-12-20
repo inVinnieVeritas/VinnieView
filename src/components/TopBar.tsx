@@ -7,6 +7,7 @@ import {
   Cloud,
   CloudOff,
   GitCompareArrows,
+  Globe,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
@@ -56,6 +57,7 @@ interface TopBarProps {
   watchlistOpen: boolean;
   portfolioOpen: boolean;
   alertsOpen: boolean;
+  macroStripOpen: boolean;
   activeAlertsCount: number;
   hasUnreadAlertTrigger?: boolean;
   holdingsCount: number;
@@ -68,6 +70,7 @@ interface TopBarProps {
   onToggleIndicators: () => void;
   onTogglePortfolio: () => void;
   onToggleAlerts: () => void;
+  onToggleMacroStrip: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onOpenSettings: () => void;
@@ -101,6 +104,7 @@ export function TopBar({
   watchlistOpen,
   portfolioOpen,
   alertsOpen,
+  macroStripOpen,
   activeAlertsCount,
   hasUnreadAlertTrigger = false,
   holdingsCount,
@@ -113,6 +117,7 @@ export function TopBar({
   onToggleIndicators,
   onTogglePortfolio,
   onToggleAlerts,
+  onToggleMacroStrip,
   onUndo,
   onRedo,
   onOpenSettings,
@@ -407,6 +412,26 @@ export function TopBar({
               aria-hidden="true"
             />
           )}
+        </button>
+
+        {/* Macro Market-Context Strip Toggle */}
+        <button
+          type="button"
+          data-testid="macro-strip-toggle-btn"
+          title={macroStripOpen ? 'Hide Macro Market Strip' : 'Show Macro Market Strip'}
+          aria-label={macroStripOpen ? 'Hide Macro Market Strip' : 'Show Macro Market Strip'}
+          aria-pressed={macroStripOpen}
+          onClick={onToggleMacroStrip}
+          className={`flex h-7 items-center gap-1.5 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            macroStripOpen
+              ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+              : 'text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white'
+          }`}
+        >
+          <Globe
+            className={`h-3.5 w-3.5 ${macroStripOpen ? 'text-[#5b8cff]' : 'text-[#868993]'}`}
+          />
+          <span className="hidden xl:inline">Macro</span>
         </button>
 
         <div className="mx-0.5 hidden h-4 w-px bg-[#2a2e39] md:block" aria-hidden="true" />

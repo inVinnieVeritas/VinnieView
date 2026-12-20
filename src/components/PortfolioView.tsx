@@ -965,6 +965,7 @@ export function PortfolioView({
           onRangeChange={setRange}
           allocations={dashboard.allocations}
           totalValueUsd={dashboard.totalValueUsd}
+          riskMetrics={activeAnalytics?.riskMetrics}
           dexPairs={dexPairs}
           loading={demoMode ? false : analyticsLoading}
           error={demoMode ? null : analyticsError}
