@@ -17,6 +17,7 @@ import {
   getAlertMirrorKey,
   getBriefMirrorDocumentUrl,
   getBriefMirrorKey,
+  loadFirebaseAppletClientConfig,
   markFirestoreAlertTriggeredViaRest,
   MAX_ALERTS_PER_USER,
   patchAlertMirrorInFirestore,
@@ -506,3 +507,106 @@ test('REST operations use injected fetchImpl without live network calls', async 
   );
   assert.equal(briefPatched, true);
 });
+
+test('loadFirebaseAppletClientConfig enforces VITE_FIREBASE_* > JSON > null precedence without mutating global cache', () => {
+  const jsonReader = () => ({
+    projectId: 'json-proj',
+    apiKey: 'json-api-key',
+    firestoreDatabaseId: 'json-db',
+  });
+
+  // 1. Env vars take precedence over JSON
+  assert.deepEqual(
+    loadFirebaseAppletClientConfig({
+      env: {
+        VITE_FIREBASE_PROJECT_ID: ' env-proj ',
+        VITE_FIREBASE_API_KEY: ' env-api-key ',
+        VITE_FIREBASE_FIRESTORE_DATABASE_ID: ' env-db ',
+      },
+      readJson: jsonReader,
+    }),
+    {
+      projectId: 'env-proj',
+      apiKey: 'env-api-key',
+      firestoreDatabaseId: 'env-db',
+    }
+  );
+
+  // Env vars default firestoreDatabaseId to (default) when omitted
+  assert.deepEqual(
+    loadFirebaseAppletClientConfig({
+      env: {
+        VITE_FIREBASE_PROJECT_ID: 'env-proj',
+        VITE_FIREBASE_API_KEY: 'env-api-key',
+      },
+      readJson: () => null,
+    }),
+    {
+      projectId: 'env-proj',
+      apiKey: 'env-api-key',
+      firestoreDatabaseId: '(default)',
+    }
+  );
+
+  // 2. Partial env vars fall through cleanly to JSON
+  assert.deepEqual(
+    loadFirebaseAppletClientConfig({
+      env: {
+        VITE_FIREBASE_PROJECT_ID: 'only-project-id',
+        VITE_FIREBASE_API_KEY: '   ',
+      },
+      readJson: jsonReader,
+    }),
+    {
+      projectId: 'json-proj',
+      apiKey: 'json-api-key',
+      firestoreDatabaseId: 'json-db',
+    }
+  );
+
+  // JSON defaults firestoreDatabaseId to (default) when omitted
+  assert.deepEqual(
+    loadFirebaseAppletClientConfig({
+      env: {},
+      readJson: () => ({ projectId: 'json-proj', apiKey: 'json-api-key' }),
+    }),
+    {
+      projectId: 'json-proj',
+      apiKey: 'json-api-key',
+      firestoreDatabaseId: '(default)',
+    }
+  );
+
+  // 3. Returns null when both env and JSON are absent or incomplete
+  assert.equal(
+    loadFirebaseAppletClientConfig({
+      env: {},
+      readJson: () => null,
+    }),
+    null
+  );
+  assert.equal(
+    loadFirebaseAppletClientConfig({
+      env: { VITE_FIREBASE_PROJECT_ID: 'only-proj' },
+      readJson: () => ({ projectId: 'missing-key' }),
+    }),
+    null
+  );
+});
+
+test('verifyFirebaseIdToken fails closed (returns null without network call) when Firebase config is null', async () => {
+  let fetchCalled = false;
+  const result = await verifyFirebaseIdToken(
+    { header: () => `Bearer ${VALID_TOKEN}` },
+    {
+      config: null,
+      fetchImpl: (async () => {
+        fetchCalled = true;
+        return makeMockResponse(200, { users: [{ localId: 'should-not-run' }] });
+      }) as typeof fetch,
+    }
+  );
+  assert.equal(result, null);
+  assert.equal(fetchCalled, false);
+});
+

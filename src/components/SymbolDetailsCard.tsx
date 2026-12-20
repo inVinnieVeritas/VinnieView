@@ -392,7 +392,12 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
   const effectiveFdv = assetType === 'stock' ? null : (stats?.fdv ?? null);
   const effectiveVolToMcap = stats?.volumeToMarketCap ?? null;
 
-  const { user: authUser, authReady, signIn: handleSignIn } = useFirebaseAuthUser();
+  const {
+    user: authUser,
+    authReady,
+    firebaseConfigured,
+    signIn: handleSignIn,
+  } = useFirebaseAuthUser();
 
   useEffect(() => {
     if (authUser) {
@@ -815,18 +820,22 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
               >
                 <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-[#d1d4dc]">
                   <Lock className="h-3 w-3 text-[#787b86]" />
-                  <span>Sign in required</span>
+                  <span>{firebaseConfigured ? 'Sign in required' : 'Firebase not configured'}</span>
                 </div>
                 <p className="text-[10px] leading-snug text-[#787b86]">
-                  Sign in with Google to generate on-demand Key Facts.
+                  {firebaseConfigured
+                    ? 'Sign in with Google to generate on-demand Key Facts.'
+                    : 'Key Facts requires Firebase sign-in (not configured in this environment).'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => void handleSignIn()}
-                  className="flex w-full items-center justify-center gap-1.5 rounded border border-[#2962ff]/50 bg-[#2962ff]/15 px-2.5 py-1.5 text-[11px] font-medium text-[#5b8cff] transition-colors hover:bg-[#2962ff]/25 hover:text-white"
-                >
-                  <span>Sign in with Google</span>
-                </button>
+                {firebaseConfigured && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSignIn()}
+                    className="flex w-full items-center justify-center gap-1.5 rounded border border-[#2962ff]/50 bg-[#2962ff]/15 px-2.5 py-1.5 text-[11px] font-medium text-[#5b8cff] transition-colors hover:bg-[#2962ff]/25 hover:text-white"
+                  >
+                    <span>Sign in with Google</span>
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-2">

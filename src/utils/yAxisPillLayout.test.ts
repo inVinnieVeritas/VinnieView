@@ -302,4 +302,68 @@ describe('Right-axis Y-axis price pill collision avoidance', () => {
     const livePctY = percentScalePixel(669.0);
     assert.ok(yPercent - DEFAULT_Y_AXIS_PILL_HEIGHT / 2 >= livePctY + 22.5 + DEFAULT_Y_AXIS_PILL_GAP - 1e-6);
   });
+
+  it('prevents bottom-edge overlap when convertToPixel exceeds convertToNicePixel 98% clamp and ignores off-screen levels', () => {
+    const paneHeight = 600;
+    const nowMs = Date.UTC(2026, 0, 10, 12, 30, 0);
+    const barOpenMs = Date.UTC(2026, 0, 10, 12, 0, 0);
+
+    // Realistic KLineCharts yAxis: convertToPixel is unclamped while convertToNicePixel clamps to [5%, 98%] = [30, 588]
+    const convertToPixel = (price: number) => 590 + (35500 - price) * 0.02;
+    const convertToNicePixel = (price: number) =>
+      Math.round(Math.max(paneHeight * 0.05, Math.min(convertToPixel(price), paneHeight * 0.98)));
+
+    // Two levels sitting past the 98% clamp (y=590 and y=596.33 -> 35,183.38) plus one completely off-screen (y=650)
+    const overlays = [
+      { id: 'red_level', name: 'horizontalStraightLine', visible: true, points: [{ value: 35500 }] },
+      { id: 'dark_alert', name: 'priceAlertLine', visible: true, points: [{ value: 35183.38 }] },
+      { id: 'offscreen_low', name: 'horizontalStraightLine', visible: true, points: [{ value: 32500 }] },
+    ];
+
+    const chart = {
+      getDataList: () => [{ close: 47272.15, timestamp: barOpenMs }],
+      getOverlays: () => overlays,
+      getStyles: () => ({ candle: { priceMark: DEFAULT_PRICE_MARK_STYLE } }),
+      getSymbol: () => ({ ticker: 'BTCUSDT' }),
+      getPeriod: () => ({ span: 1, type: 'week' }),
+    };
+
+    const yAxis = { convertToPixel, convertToNicePixel };
+    const yRed = resolveChartYAxisPillY({
+      chart,
+      yAxis,
+      overlay: overlays[0],
+      rawY: convertToPixel(35500),
+      paneHeight,
+      nowMs,
+    });
+    const yDark = resolveChartYAxisPillY({
+      chart,
+      yAxis,
+      overlay: overlays[1],
+      rawY: convertToPixel(35183.38),
+      paneHeight,
+      nowMs,
+    });
+    const yOffscreen = resolveChartYAxisPillY({
+      chart,
+      yAxis,
+      overlay: overlays[2],
+      rawY: convertToPixel(32500),
+      paneHeight,
+      nowMs,
+    });
+
+    const half = DEFAULT_Y_AXIS_PILL_HEIGHT / 2;
+    // Red (higher price) must sit cleanly above Dark (35,183.38) with full pill + gap separation
+    assert.ok(yRed < yDark, `Expected yRed (${yRed}) < yDark (${yDark})`);
+    assert.ok(
+      yDark - yRed >= DEFAULT_Y_AXIS_PILL_HEIGHT + DEFAULT_Y_AXIS_PILL_GAP - 1e-6,
+      `Expected >= ${DEFAULT_Y_AXIS_PILL_HEIGHT + DEFAULT_Y_AXIS_PILL_GAP}px separation, got ${yDark - yRed}px`
+    );
+    // Dark stays inside bottom edge (600 - 2 = 598)
+    assert.ok(yDark + half <= paneHeight - 2 + 1e-6);
+    // Off-screen level stays untouched at its off-screen rawY (never clamped onto bottom edge)
+    assert.equal(yOffscreen, convertToPixel(32500));
+  });
 });

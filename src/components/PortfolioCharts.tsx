@@ -42,6 +42,7 @@ interface PortfolioChartsProps {
   loading: boolean;
   error: string | null;
   authRequired?: boolean;
+  firebaseConfigured?: boolean;
   onSignIn?: () => void;
   privacyMode: boolean;
   hasHoldings: boolean;
@@ -238,6 +239,7 @@ export function PortfolioCharts({
   loading,
   error,
   authRequired = false,
+  firebaseConfigured = true,
   onSignIn,
   privacyMode,
   hasHoldings,
@@ -538,11 +540,15 @@ export function PortfolioCharts({
               className="flex h-full flex-col items-center justify-center rounded border border-[#2a2e39] bg-[#131722]/60 px-4 text-center"
             >
               <Lock className="mb-2 h-5 w-5 text-[#5b8cff]" />
-              <div className="text-xs font-semibold text-white">Sign in required</div>
+              <div className="text-xs font-semibold text-white">
+                {firebaseConfigured ? 'Sign in required' : 'Cloud analytics unavailable'}
+              </div>
               <p className="mt-1 max-w-xs text-[11px] leading-relaxed text-[#868993]">
-                Sign in with Google to load historical portfolio curves and benchmark analytics.
+                {firebaseConfigured
+                  ? 'Sign in with Google to load historical portfolio curves and benchmark analytics.'
+                  : 'Firebase is not configured in this environment. Launch Demo Mode (?demo=1) to preview historical portfolio curves and benchmark analytics.'}
               </p>
-              {onSignIn && (
+              {firebaseConfigured && onSignIn && (
                 <button
                   type="button"
                   onClick={onSignIn}
@@ -697,7 +703,11 @@ export function PortfolioCharts({
           ) : authRequired && chartSeries.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center rounded border border-[#2a2e39] bg-[#131722]/60 px-4 text-center text-xs text-[#868993]">
               <Lock className="mb-1.5 h-4 w-4 text-[#5b8cff]" />
-              <span>Sign in to view benchmark overlays</span>
+              <span>
+                {firebaseConfigured
+                  ? 'Sign in to view benchmark overlays'
+                  : 'Benchmark overlays unavailable'}
+              </span>
             </div>
           ) : loading && chartSeries.length === 0 ? (
             <div className="h-full w-full animate-pulse rounded bg-[#131722]" />

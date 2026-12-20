@@ -1,9 +1,10 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
   signOut as firebaseSignOut,
+  type Auth,
   type User,
 } from 'firebase/auth';
 import {
@@ -16,16 +17,27 @@ import {
   persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+import rawFirebaseAppletConfig from 'virtual:firebase-config';
+import {
+  resolveFirebaseClientConfig,
+  type FirebaseClientConfig,
+  type FirebaseConfigSource,
+} from './utils/firebaseConfig';
 
-const app = initializeApp(firebaseConfig);
+const resolvedFirebase = resolveFirebaseClientConfig(
+  import.meta.env,
+  rawFirebaseAppletConfig
+);
 
-function initFirestoreClient(): Firestore {
-  const databaseId = firebaseConfig.firestoreDatabaseId;
+export const isFirebaseConfigured: boolean = resolvedFirebase.isConfigured;
+export const firebaseConfigSource: FirebaseConfigSource = resolvedFirebase.source;
+
+function initFirestoreClient(firebaseApp: FirebaseApp, config: FirebaseClientConfig): Firestore {
+  const databaseId = config.firestoreDatabaseId;
   const isBrowser = typeof window !== 'undefined';
 
   if (!isBrowser) {
-    return getFirestore(app, databaseId);
+    return getFirestore(firebaseApp, databaseId);
   }
 
   // Force HTTP long-polling in browser environments so streaming WebChannel requests
@@ -33,7 +45,7 @@ function initFirestoreClient(): Firestore {
   // "Could not reach Cloud Firestore backend" offline timeout).
   try {
     return initializeFirestore(
-      app,
+      firebaseApp,
       {
         experimentalForceLongPolling: true,
         localCache: persistentLocalCache({
@@ -46,7 +58,7 @@ function initFirestoreClient(): Firestore {
     // Fallback when IndexedDB is unavailable (e.g., restricted iframe / private mode)
     try {
       return initializeFirestore(
-        app,
+        firebaseApp,
         {
           experimentalForceLongPolling: true,
           localCache: memoryLocalCache(),
@@ -54,16 +66,22 @@ function initFirestoreClient(): Firestore {
         databaseId
       );
     } catch {
-      return getFirestore(app, databaseId);
+      return getFirestore(firebaseApp, databaseId);
     }
   }
 }
 
-export const db = initFirestoreClient();
-export const auth = getAuth(app);
+export const app: FirebaseApp | null = resolvedFirebase.config
+  ? initializeApp(resolvedFirebase.config)
+  : null;
+export const db: Firestore | null =
+  app && resolvedFirebase.config ? initFirestoreClient(app, resolvedFirebase.config) : null;
+export const auth: Auth | null = app ? getAuth(app) : null;
 
-const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: 'select_account' });
+const googleProvider = app ? new GoogleAuthProvider() : null;
+if (googleProvider) {
+  googleProvider.setCustomParameters({ prompt: 'select_account' });
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -128,17 +146,18 @@ export function handleFirestoreError(
   path: string | null
 ): never {
   const code = extractFirestoreErrorCode(error);
+  const currentUser = auth?.currentUser ?? null;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     code,
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: currentUser?.uid,
+      email: currentUser?.email,
+      emailVerified: currentUser?.emailVerified,
+      isAnonymous: currentUser?.isAnonymous,
+      tenantId: currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -158,11 +177,15 @@ export function handleFirestoreError(
 }
 
 export async function signInWithGoogle(): Promise<User> {
+  if (!auth || !googleProvider) {
+    throw new Error('Firebase authentication is not configured in this environment.');
+  }
   const result = await signInWithPopup(auth, googleProvider);
   return result.user;
 }
 
 export async function signOutUser(): Promise<void> {
+  if (!auth) return;
   await firebaseSignOut(auth);
 }
 
@@ -176,7 +199,7 @@ function isDemoUrlActive(): boolean {
 }
 
 async function testConnection(): Promise<void> {
-  if (isDemoUrlActive()) return;
+  if (!db || isDemoUrlActive()) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -190,4 +213,6 @@ async function testConnection(): Promise<void> {
   }
 }
 
-void testConnection();
+if (isFirebaseConfigured) {
+  void testConnection();
+}

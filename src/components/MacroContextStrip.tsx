@@ -182,7 +182,7 @@ export function MacroContextStrip({
     <section
       data-testid="macro-context-strip"
       aria-label="Macro market context"
-      className="z-30 flex min-h-[34px] shrink-0 items-center justify-between border-b border-[#2a2e39] bg-[#0b0e11] select-none"
+      className="z-30 flex min-h-[34px] shrink-0 items-center justify-between border-b border-[#2a2e39] bg-[#0b0e11] pl-3 select-none"
     >
       <div className="flex min-w-0 flex-1 items-center divide-x divide-[#1e222d] overflow-x-auto no-scrollbar">
         {items.length === 0 && loading

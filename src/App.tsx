@@ -3,11 +3,13 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   auth,
   extractFirestoreErrorCode,
+  isFirebaseConfigured,
   isFirestoreOfflineError,
   signInWithGoogle,
   signOutUser,
 } from './firebase';
 import { authFetch } from './utils/authFetch';
+import { buildEnterDemoUrl } from './utils/firebaseConfig';
 import {
   addCloudWatchlistSymbol,
   createCloudAlert,
@@ -310,6 +312,7 @@ function VinnieViewApp() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('local');
   const [pendingLocalMerge, setPendingLocalMerge] = useState<PendingMergePayload | null>(null);
+  const [unconfiguredBannerDismissed, setUnconfiguredBannerDismissed] = useState(false);
 
   const chartHandleRef = useRef<ChartCanvasHandle>(null);
   const workspaceRef = useRef(workspace);
@@ -1259,7 +1262,7 @@ function VinnieViewApp() {
     let cancelled = false;
 
     const evaluateEmaAlerts = async () => {
-      if (!auth.currentUser) return;
+      if (!auth?.currentUser) return;
       const currentList = alertsRef.current.filter((a) => isEmaAlert(a)).slice(0, 50);
       if (currentList.length === 0) return;
 
@@ -1622,9 +1625,9 @@ function VinnieViewApp() {
     };
   }, [clearAllPendingWatchlistTimers]);
 
-  // Firebase Auth listener & initial Cloud Sync bootstrap (strictly disabled in ?demo=1)
+  // Firebase Auth listener & initial Cloud Sync bootstrap (strictly disabled in ?demo=1 or when unconfigured)
   useEffect(() => {
-    if (demoMode) {
+    if (demoMode || !auth) {
       userRef.current = null;
       authReadyRef.current = true;
       cloudReadyUidRef.current = null;
@@ -3434,9 +3437,17 @@ function VinnieViewApp() {
     });
   }, []);
 
+  const handleLaunchDemo = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    window.location.assign(buildEnterDemoUrl(window.location.href));
+  }, []);
+
   const handleSignIn = useCallback(async () => {
     if (demoMode) {
       handleExitDemo();
+      return;
+    }
+    if (!isFirebaseConfigured) {
       return;
     }
     setAuthError(null);
@@ -3945,6 +3956,8 @@ function VinnieViewApp() {
           setSettingsOpen(true);
         }}
         onToggleWatchlist={() => setWatchlistOpen((o) => !o)}
+        firebaseConfigured={isFirebaseConfigured}
+        onLaunchDemo={handleLaunchDemo}
         onSignIn={handleSignIn}
         compareOverlays={compareOverlays}
         compareOpen={compareOpen}
@@ -3980,6 +3993,38 @@ function VinnieViewApp() {
           }}
           onClose={() => setMacroStripOpen(false)}
         />
+      )}
+
+      {/* Subtle local-mode notice when Firebase is not configured (fresh clone) */}
+      {!isFirebaseConfigured && !demoMode && !unconfiguredBannerDismissed && (
+        <div
+          role="status"
+          data-testid="firebase-unconfigured-banner"
+          className="z-30 flex flex-wrap items-center justify-between gap-2 border-b border-[#2a2e39] bg-[#171c28] px-3 py-1.5 text-xs text-[#d1d4dc]"
+        >
+          <span className="text-[#9ca3af]">
+            Running in local-only mode (Firebase is not configured). Charts, watchlists, and
+            drawings save in this browser.
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="banner-launch-demo-btn"
+              onClick={handleLaunchDemo}
+              className="rounded bg-[#2962ff] px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-[#1e53e5] transition-colors"
+            >
+              Launch Demo
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss local mode banner"
+              onClick={() => setUnconfiguredBannerDismissed(true)}
+              className="rounded border border-[#2a2e39] px-2 py-0.5 text-[11px] text-[#868993] hover:text-white transition-colors"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Non-intrusive PWA offline banner (hidden while online) */}
@@ -4223,7 +4268,7 @@ function VinnieViewApp() {
               pushSubscription={pushSubscription}
               onUpdatePushSubscription={handleUpdatePushSubscription}
               onSendTestTelegram={handleSendTestTelegram}
-              onOpenSignIn={handleSignIn}
+              onOpenSignIn={isFirebaseConfigured ? handleSignIn : undefined}
               demoMode={demoMode}
             />
           </Suspense>
@@ -4295,7 +4340,7 @@ function VinnieViewApp() {
             pushSubscription={pushSubscription}
             onUpdatePushSubscription={handleUpdatePushSubscription}
             onSendTestTelegram={handleSendTestTelegram}
-            onOpenSignIn={handleSignIn}
+            onOpenSignIn={isFirebaseConfigured ? handleSignIn : undefined}
             demoMode={demoMode}
           />
         </Suspense>
@@ -4362,6 +4407,8 @@ function VinnieViewApp() {
             onClose={() => setSettingsOpen(false)}
             demoMode={demoMode}
             demoBriefPreview={demoBriefPreview}
+            firebaseConfigured={isFirebaseConfigured}
+            onLaunchDemo={handleLaunchDemo}
           />
         </Suspense>
       )}

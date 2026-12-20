@@ -234,7 +234,12 @@ export function EmojiPickerPopover({
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
-  const { user: authUser, authReady, signIn: handleSignIn } = useFirebaseAuthUser();
+  const {
+    user: authUser,
+    authReady,
+    firebaseConfigured,
+    signIn: handleSignIn,
+  } = useFirebaseAuthUser();
   const [authRequired, setAuthRequired] = useState(false);
 
   useEffect(() => {
@@ -805,18 +810,23 @@ export function EmojiPickerPopover({
                 className="flex flex-col items-center justify-center rounded border border-[#2a2e39] bg-[#0b0e11] px-3 py-6 text-center"
               >
                 <Lock className="mb-2 h-5 w-5 text-[#5b8cff]" />
-                <div className="text-xs font-semibold text-white">Sign in required</div>
+                <div className="text-xs font-semibold text-white">
+                  {firebaseConfigured ? 'Sign in required' : 'Firebase not configured'}
+                </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-[#868993]">
-                  Sign in with Google to search GIPHY stickers and GIFs. Local 3D icons in the
-                  Icons tab work anytime.
+                  {firebaseConfigured
+                    ? 'Sign in with Google to search GIPHY stickers and GIFs. Local 3D icons in the Icons tab work anytime.'
+                    : 'GIPHY search requires Firebase sign-in (not configured). Local 3D icons in the Icons tab work anytime.'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => void handleSignIn()}
-                  className="mt-3 flex items-center gap-1.5 rounded border border-[#2962ff]/60 bg-[#2962ff]/20 px-3 py-1.5 text-[11px] font-medium text-[#5b8cff] transition-colors hover:bg-[#2962ff]/30 hover:text-white"
-                >
-                  <span>Sign in with Google</span>
-                </button>
+                {firebaseConfigured && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSignIn()}
+                    className="mt-3 flex items-center gap-1.5 rounded border border-[#2962ff]/60 bg-[#2962ff]/20 px-3 py-1.5 text-[11px] font-medium text-[#5b8cff] transition-colors hover:bg-[#2962ff]/30 hover:text-white"
+                  >
+                    <span>Sign in with Google</span>
+                  </button>
+                )}
               </div>
             ) : !apiConfigured ? (
               <div

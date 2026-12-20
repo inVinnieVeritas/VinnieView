@@ -1,6 +1,6 @@
 # VinnieView
 
-**A private, single-tenant market command center combining TradingView-style multi-asset charting with CoinMarketCap-style portfolio tracking, real-time alerts, and automated Telegram market briefs.**
+**A private, single-tenant market command center combining TradingView-style multi-asset charting, a live Macro Market-Context Strip, CoinMarketCap-style portfolio tracking with multi-benchmark risk analytics, real-time alerts, and automated Telegram market briefs.**
 
 Built with React, TypeScript, Express, Firebase (Auth & Firestore), Google AI Studio (Gemini API), and Google Cloud Run.
 
@@ -8,55 +8,61 @@ Built with React, TypeScript, Express, Firebase (Auth & Firestore), Google AI St
 
 ## 1. Overview & Concept
 
-Most active investors juggle separate tabs for technical charting, cross-asset watchlists, portfolio P&L ledgers, and price alerts. **VinnieView** unifies those workflows into one fast, dark-themed personal workspace:
+Most active investors juggle separate tabs for technical charting, macro tape context, cross-asset watchlists, portfolio P&L ledgers, benchmark risk metrics, and price alerts. **VinnieView** unifies those workflows into one fast, dark-themed personal workspace:
 
-- **TradingView-style Technical Charting** — Multi-timeframe candlesticks across crypto, equities, futures, and custom ratio pairs, paired with persistent drawing tools, moving-average overlays, % performance comparison mode, and side-panel market analytics.
-- **CoinMarketCap-style Portfolio & Trade Ledger** — Real-time holdings valuation, unrealized and realized P&L, transaction-weighted equity curves, BTC benchmark comparison, and an inline per-asset buy/sell transaction history with fees, notes, and CSV export.
+- **TradingView-Style Technical Charting & Macro Strip** — Multi-timeframe candlesticks across crypto, equities, futures, DEX pairs, and custom ratio pairs, paired with a collapsible **Macro Market-Context Strip**, persistent drawing tools, trade execution markers, moving-average overlays, % performance comparison mode, and side-panel market analytics.
+- **CoinMarketCap-Style Portfolio, Benchmarks & Risk Analytics** — Real-time holdings valuation, unrealized and realized P&L, transaction-weighted equity curves, multi-select benchmark overlays (`BTC`, `SPY`, `QQQ`, `GLD`), risk/return metrics (`Period Return`, `YTD Return`, `Alpha`, `Beta`, `Max Drawdown`, annualized `Sharpe`), and an inline per-asset buy/sell transaction ledger with fees, notes, and CSV export.
 - **Automated Alerts & Market Briefs** — Static price levels and dynamic moving-average (EMA) alerts backed by Telegram forwarding and scheduled market digest reports, all locked down behind single-tenant owner authentication.
 
 ---
 
 ## 2. Screenshots
 
-### Charts Page
+### Main Chart & Macro Market-Context Strip
 
-![VinnieView Charts Page](docs/charts-page.png)
+![VinnieView Charts Page with Macro Market-Context Strip](docs/charts-page.png)
 
-The **Charts Page** centers on an interactive multi-asset candlestick canvas (`BTCUSDT` 1D shown above) with:
+The **Charts Page** centers on an interactive multi-asset candlestick canvas (`BTCUSDT` 1W shown above in `?demo=1` Demo Mode) with:
+- **Macro Market-Context Strip** toggled from the Top Bar, showing live `BTC/USD`, `SPY`, `QQQ`, `GLD`, `DXY`, and `10Y Yield` (formatted in `bps`) alongside compact sparklines and click-to-chart navigation for chartable tickers.
 - **Compare Mode Overlay** plotting relative % performance (`ETHUSDT`) directly alongside the active chart with quick toggle controls.
-- **Technical Overlays & Volume** including configurable EMA ribbons (`EMA 20`, `50`, `200`) and volume histogram.
-- **Persistent Drawings & Fluent 3D Annotations** featuring custom trendlines, dashed horizontal support/resistance levels, and resizable/rotatable Microsoft Fluent 3D chart stickers anchored to `(timestamp, price)` coordinates.
-- **Right-Hand Multi-Asset Watchlist** organized into collapsible **Crypto**, **Stocks & Futures**, and **Ratios** (such as `BTCUSDT / NVDA`) sections with color-coded flags and quick search.
-- **Symbol Details Analytics** beneath the watchlist: a multi-window **Performance** matrix (`1W`, `1M`, `3M`, `6M`, `YTD`, `1Y`), a **Technicals** oscillator/moving-average summary gauge, and a multi-year **Seasonals** overlay.
+- **Technical Overlays & Trade Markers** including configurable EMA ribbons (`EMA 20`, `50`, `200`), volume histogram, read-only dashed **Avg Entry** line (`$71,753.84`), and directional `B`/`S` execution markers with interactive fill tooltips.
+- **Persistent Drawings, Alerts & Fluent 3D Annotations** featuring active price alerts (`Alert > 98,500.00`), color-matched collision-free Y-axis price pills, custom horizontal support/resistance levels, and resizable/rotatable Microsoft Fluent 3D chart stickers anchored to `(timestamp, price)` coordinates.
+- **Right-Hand Multi-Asset Watchlist & Symbol Details** organized into collapsible **Crypto**, **Stocks & Futures**, and **Ratios** (`BTCUSDT / NVDA`) sections above the **Performance** matrix (`1W`–`1Y`), **Technicals** gauge, and **Seasonals** year-over-year overlay.
 
 ---
 
-### Portfolio Page
+### Portfolio Benchmarks, Risk Metrics & Demo Mode
 
-![VinnieView Portfolio Page](docs/portfolio-page.png)
+![VinnieView Portfolio Page with Multi-Benchmark Overlays and Risk Metrics](docs/portfolio-page.png)
 
-The **Portfolio Page** provides a full CoinMarketCap-style holdings and P&L dashboard (shown above in `?demo=1` mode with sample in-memory data):
-- **Holdings Equity Curve** (`24h`, `7d`, `30d`, `90d`, `All`) with a toggle between historical value and asset allocation views.
-- **Performance vs. BTC** normalized % return chart benchmarking your portfolio trajectory directly against Bitcoin.
-- **Summary Metric Cards** displaying **All-Time Profit** (split into unrealized and realized P&L), **Cost Basis**, and **Best / Worst Performer** highlights.
-- **Holdings Table & Expandable Transaction History Drawer** showing per-asset price, multi-horizon changes (`1h`, `24h`, `7d`, `30d`), position value, average buy price, P&L, and an inline collapsible ledger of individual `BUY` / `SELL` fills with timestamps, execution prices, totals, fees, notes, inline edit/delete controls, Privacy masking, and **Export CSV** (Transactions ledger or Summary snapshot).
+The **Portfolio Page** provides a full CoinMarketCap-style holdings, benchmark, and risk analytics dashboard (shown above in `?demo=1` **Demo Mode** with sample in-memory data and the expanded **Macro Strip**):
+- **Holdings Chart** (`24h`, `7d`, `30d`, `90d`, `All`) with a toggle between historical equity curve and asset allocation views.
+- **Performance vs. Benchmarks** normalized `%` return chart with multi-select toggles for **`BTC`**, **`SPY`**, **`QQQ`**, and **`GLD`** plotted directly alongside your portfolio trajectory.
+- **Risk & Return Strip** displaying **`Period Return`**, **`YTD Return`**, **`Alpha`**, **`Beta`**, **`Max Drawdown`**, and annualized **`Sharpe`** (`4.25%` fixed risk-free rate), paired with a dedicated primary **`Alpha/Beta vs`** selector (`BTC`, `SPY`, `QQQ`, `GLD`).
+- **Summary Metric Cards & Expandable Transaction Ledger** showing **All-Time Profit** (split into unrealized and realized P&L), **Cost Basis**, **Best / Worst Performer**, multi-horizon asset returns (`1h`, `24h`, `7d`, `30d`), an inline collapsible `BUY` / `SELL` transaction drawer with fees, notes, edit/delete controls, **Privacy** masking, and **Export CSV** (Transactions ledger or Summary snapshot).
 
 ---
 
 ## 3. Key Features
 
+### Macro Market-Context Strip
+- **Compact Collapsible Strip:** Collapsed by default to preserve vertical chart space and toggled on demand from the Top Bar **Macro** button (with preference persisted locally).
+- **6 Cross-Asset Context Indicators:** Streams cached quotes and compact sparklines for **`BTC/USD`**, **`SPY`**, **`QQQ`**, **`GLD`**, **`DXY`** (`DX-Y.NYB`), and **`10Y Yield`** (`^TNX`) via `GET /api/macro/strip`, refreshing every 60 seconds with graceful partial fallbacks.
+- **Accurate Macro Formatting & Click-to-Chart:** Displays 1-session `%` changes for risk assets/DXY and **`bps`** for 10Y Yield, and opens the corresponding chart directly when clicking chartable tickers (`BTC/USD`, `SPY`, `QQQ`, `GLD`).
+
 ### Charting & Technical Analysis (TradingView-Style)
 - **Multi-Asset Coverage:** Stream and chart spot crypto pairs, equities, ETFs, futures, DEX pairs, and synthetic **Ratio Charts** (e.g., `BTCUSDT / NVDA`, `ETHUSDT / BTCUSDT`) across intraday (`1m`–`4h`) and higher timeframes (`1D`, `1W`, `1M`).
 - **Compare Mode (% Performance Overlay):** Overlay one or more assets onto the active chart to compare relative percentage moves over the visible window, with one-click switching into a dedicated Ratio Chart.
 - **Indicators & Study Controls:** Configurable EMA, SMA, Bollinger Bands, VWAP, Volume, RSI, and MACD overlays with customizable periods, colors, widths, and line styles.
-- **Persistent Drawing Tools & Stickers:** Trendlines, rays, horizontal support/resistance levels, price channels, Fibonacci retracements, boxes, text notes, and **Microsoft Fluent 3D / GIPHY chart stickers** with TradingView-style corner resize handles, free/snapped rotation, flip/opacity controls, and undo/redo history synced per symbol.
+- **Persistent Drawing Tools & Stickers:** Trendlines, rays, horizontal support/resistance levels, price channels, Fibonacci retracements, boxes, text notes, and **Microsoft Fluent 3D / GIPHY chart stickers** with TradingView-style corner resize handles, free/snapped rotation, flip/opacity controls, collision-free right Y-axis price pills, and undo/redo history synced per symbol.
 - **Trade Execution Markers & Average Entry Line:** Automatically overlays a read-only dashed **Avg Entry** price line and directional `B`/`S` execution markers (with hover fill details for side, quantity, price, fee, and timestamp) from your existing portfolio holdings without writing to saved chart drawings. Toggles live in both **Settings** and the **Chart Legend**; USD-equivalent quote currencies (`USD`/`USDT`/`USDC`/`FDUSD`/`BUSD`/`DAI`) match together, while overlays stay hidden on `EUR`/other fiat mismatches, `RATIO:` pairs, non-exact continuous futures, and `% Compare Mode` (undated legacy holdings skip markers while retaining the Avg Entry line).
 - **Live Feed Health & Performance:** Real-time quote ticks flow through an isolated external store (`quoteStore`) with memoized chart/watchlist surfaces, automatic WebSocket wake-up watchdogs, and a clickable Top Bar connection status dot (hidden in Demo Mode).
 - **Sidebar Market Widgets:** Volume vs. 30-day average meter, multi-horizon **Performance** matrix, composite **Technicals** gauge, **Seasonals** year-over-year comparison, and **Gemini-powered Key Facts** for quick fundamental and catalyst context.
 
-### Portfolio & Transaction Tracking (CoinMarketCap-Style)
+### Portfolio Benchmarks & Risk Metrics (CoinMarketCap-Style)
 - **Real-Time Valuation & P&L:** Tracks total portfolio equity, 24h change, total cost basis, unrealized P&L, realized P&L from partial or full sells, and automatic **Best & Worst Performer** attribution.
-- **Equity Curve & BTC Benchmark:** Replays historical position quantities and prices across `24h`, `7d`, `30d`, `90d`, and `All` ranges alongside a normalized **Performance vs. BTC** comparison curve.
+- **Multi-Benchmark Overlays:** Replays historical position quantities and prices across `24h`, `7d`, `30d`, `90d`, and `All` ranges alongside normalized multi-select **`BTC`**, **`SPY`**, **`QQQ`**, and **`GLD`** benchmark curves (backward-compatible with `btcReturnPct` while failing soft per benchmark if an upstream feed is unavailable).
+- **Risk & Return Analytics:** Computes **`Period Return`**, **`YTD Return`**, **`Alpha`** and **`Beta`** against your selected primary benchmark (`BTC`, `SPY`, `QQQ`, or `GLD`), **`Max Drawdown`**, and annualized **`Sharpe Ratio`** using a **`4.25%`** fixed risk-free rate.
 - **Full Transaction Ledger:** Record backdated buys and sells with exact date/time, execution price, quantity, brokerage/exchange fees, and trade notes; editing or deleting any fill immediately recalculates position quantity, average cost basis, and realized/unrealized P&L.
 - **CSV Export & Privacy Mode:** Export either a complete timestamped **Transactions CSV** ledger or a one-row-per-asset **Summary CSV** snapshot, and toggle **Privacy Mode** to mask dollar balances on screen.
 
@@ -72,7 +78,7 @@ The **Portfolio Page** provides a full CoinMarketCap-style holdings and P&L dash
 
 ### Built-in Security
 - **Fail-Closed Single-Tenant Owner Allowlist:** Sensitive single-tenant routes (Telegram notifications, alert/brief synchronization, forced brief runs, and paid/AI endpoints) verify the caller's Firebase ID token and enforce an explicit owner match via `VINNIEVIEW_OWNER_EMAIL` or `VINNIEVIEW_OWNER_UID`, failing closed with `403 Forbidden` if unconfigured or mismatched.
-- **Authenticated Paid & High-Fanout Endpoints:** Gemini Key Facts, GIPHY search, portfolio historical analytics, and batch EMA evaluation require a verified Firebase ID token, with clean sign-in prompts on the client when logged out.
+- **Authenticated Paid & High-Fanout Endpoints:** Gemini Key Facts, GIPHY search, portfolio historical analytics, and batch EMA evaluation require a verified Firebase ID token, failing closed with `401 Unauthorized` when unauthenticated or when Firebase is unconfigured.
 - **Tiered Rate Limiting:** In-memory per-IP and per-user rate limiting behind Cloud Run proxy headers protects AI, GIPHY, Telegram, and analytics endpoints while keeping standard quote and candlestick polling smooth.
 - **Hardened Firestore Security Rules:** User workspaces, watchlists, per-symbol drawings, portfolio holdings, and alerts are strictly scoped to the authenticated owner's UID without wildcard catch-all collection access.
 - **Header-First Cron Authentication:** Scheduled background endpoints authenticate via a high-entropy `CRON_SECRET` passed in request headers (`x-cron-secret` or `Authorization: Bearer`).
@@ -81,34 +87,72 @@ The **Portfolio Page** provides a full CoinMarketCap-style holdings and P&L dash
 
 ## 4. Demo Mode (`?demo=1`)
 
-Append `?demo=1` to the application URL to explore VinnieView immediately with realistic client-side mock data:
+Append `?demo=1` to the application URL—or click **Launch Demo** in the Top Bar on an unconfigured fresh clone—to explore VinnieView immediately with realistic client-side mock data:
 
-- Pre-populates sample crypto and equity holdings, multi-lot buy/sell transaction history with fees and notes, a local dated equity curve across all ranges, active and triggered price/EMA alerts, an inline Market Brief preview, annotated chart drawings (trendline + support/resistance), Fluent 3D chart stickers, a Compare Mode overlay, and sample ratio pairs.
-- Runs **strictly in client-side memory** — no Firestore reads or writes, no `localStorage` persistence, and no calls to paid, analytics, alert, or GIPHY backend endpoints.
+- Pre-populates sample crypto and equity holdings, multi-lot buy/sell transaction history with fees and notes, dated equity curves with `BTC`/`SPY`/`QQQ`/`GLD` benchmark overlays and risk/return metrics across all ranges, a live-feeling sample Macro Strip, active and triggered price/EMA alerts, an inline Market Brief preview, annotated chart drawings (trendline + support/resistance), Fluent 3D chart stickers, a Compare Mode overlay, and sample ratio pairs.
+- Runs **strictly in client-side memory** — zero Firebase initialization, no Firestore reads or writes, no `localStorage` persistence, and no calls to paid, analytics, alert, or GIPHY backend endpoints.
 - Real authenticated behavior and Firestore security rules remain completely unaffected when `?demo=1` is not present.
 
 ---
 
-## 5. Tech Stack
+## 5. Architecture & Tech Stack
 
-- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS, KLineCharts (financial charting), Recharts (portfolio analytics), Lucide Icons
-- **Backend & Hosting:** Node.js 22, Express (`server.ts`), Google Cloud Run
+### Tech Stack
+- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS, KLineCharts (financial charting), Recharts (portfolio & benchmark analytics), Lucide Icons
+- **Backend & Hosting:** Node.js 22, Express (`server.ts` + modular `server/*` services), Google Cloud Run
 - **Data & Auth:** Firebase Authentication (Google Sign-In) & Cloud Firestore
 - **Integrations:** Google AI Studio / Gemini API (`@google/genai`), GIPHY API, Telegram Bot API, Web Push (VAPID)
 
+### Modular Backend Architecture (`server/`)
+`server.ts` acts as a thin Express route/middleware shell backed by focused, offline-testable service modules:
+
+| Module | Responsibility |
+| --- | --- |
+| `server/marketData.ts` | Multi-venue quote, kline, search, and DEX data adapters with shared caching & venue fallbacks. |
+| `server/ratio.ts` | Synthetic cross-asset ratio leg fetching, caching, and quote/kline alignment. |
+| `server/portfolioAnalytics.ts` | Historical portfolio equity replay, live FX conversion, `BTC`/`SPY`/`QQQ`/`GLD` benchmark grids, and risk/return metrics (`Alpha`, `Beta`, `Max Drawdown`, `Sharpe`, `YTD`). |
+| `server/macroStrip.ts` | Cached `GET /api/macro/strip` aggregator for `BTC/USD`, `SPY`, `QQQ`, `GLD`, `DXY`, and `10Y Yield` (`bps`) with sparklines and graceful partial fallbacks. |
+| `server/marketBrief.ts` | Scheduled and on-demand Telegram Market Brief generator (portfolio summary, movers, approaching alerts, optional Gemini recap). |
+| `server/tickerStats.ts` | Symbol market cap, 52w/performance stats, and on-demand Gemini Key Facts orchestration. |
+| `server/alertsCron.ts` | Background static-price and dynamic-EMA alert evaluation runner and Telegram forwarding. |
+| `server/spotChecks.ts` | Authoritative single-symbol REST spot verification and `>10%` outlier safeguards. |
+| `server/firestoreRest.ts` | Lazy Firebase config loader (`VITE_FIREBASE_*` → `firebase-applet-config.json` → `null`), Firebase ID token verifier, and Firestore REST mirror helpers. |
+
 ---
 
-## 6. Self-Hosting & Quick Start
+## 6. Self-Hosting, Fresh Clone & Quick Start
 
-### Local Preview (No Firebase Required)
+### Fresh Clone / Local Preview (Zero Firebase Config Required)
+
+`firebase-applet-config.json` is optional. On a fresh clone with no Firebase file or env vars, `npm run dev` and `npm run build` succeed cleanly out of the box:
 
 ```bash
 npm install
-cp firebase-applet-config.example.json firebase-applet-config.json
 npm run dev
 ```
 
-Open `http://localhost:3000/?demo=1` to preview the full interface with in-memory mock portfolio holdings, transaction history, alerts, and annotated charts without configuring Firebase or backend secrets.
+- Open **`http://localhost:3000/`** to use the full local-only workspace (charts, watchlists, drawings, and Macro Strip saved in browser storage) with a subtle dismissible local-mode banner and a Top Bar **Launch Demo** button.
+- Open **`http://localhost:3000/?demo=1`** to jump straight into interactive Demo Mode with pre-populated portfolio benchmarks, risk metrics, transactions, alerts, and annotated charts.
+
+### Development, Build & Test Commands
+
+```bash
+npm run dev          # Start Express + Vite dev server on port 3000
+npm run lint         # TypeScript type-check (tsc --noEmit)
+npm run build        # Production client bundle (works with or without firebase-applet-config.json)
+npm start            # Run production Express server (port 3000)
+
+# Run full offline unit test suite (Firestore rules, client utils/services, and server modules)
+npx tsx --test firestore.rules.test.ts src/utils/*.test.ts src/services/*.test.ts server/*.test.ts
+```
+
+### Firebase Configuration Precedence
+
+Both the browser client (via a safe `virtual:firebase-config` Vite module) and the Express backend (`server/firestoreRest.ts`) resolve Firebase credentials lazily in the exact same order:
+
+1. **`VITE_FIREBASE_*` environment variables** (`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID`, plus optional `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_FIRESTORE_DATABASE_ID`) — takes precedence when all required fields are set.
+2. **`firebase-applet-config.json`** on disk (optional fallback; copy `firebase-applet-config.example.json` if you prefer a JSON file).
+3. **`null`** — cleanly disables Firebase Auth/Firestore initialization on the client (local/demo mode) and fails closed with **`401 Unauthorized`** on auth-protected backend routes.
 
 ### Environment Variables
 
@@ -116,6 +160,13 @@ Copy `.env.example` to `.env` for local development (or set these in your hostin
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
+| `VITE_FIREBASE_API_KEY` | Optional (Cloud Sync) | Public Firebase Web API key (overrides `firebase-applet-config.json` when paired with required `VITE_FIREBASE_*` vars). |
+| `VITE_FIREBASE_AUTH_DOMAIN` | Optional (Cloud Sync) | Firebase Auth domain (e.g., `your-project.firebaseapp.com`). |
+| `VITE_FIREBASE_PROJECT_ID` | Optional (Cloud Sync) | Firebase / GCP project ID (also used lazily by backend token verification). |
+| `VITE_FIREBASE_APP_ID` | Optional (Cloud Sync) | Firebase Web App ID. |
+| `VITE_FIREBASE_STORAGE_BUCKET` | Optional | Firebase Storage bucket (optional Web SDK field). |
+| `VITE_FIREBASE_MESSAGING_SENDER_ID` | Optional | Firebase Messaging sender ID (optional Web SDK field). |
+| `VITE_FIREBASE_FIRESTORE_DATABASE_ID` | Optional | Named Firestore database ID (defaults to `(default)` if omitted). |
 | `GEMINI_API_KEY` | For AI features | Server-side Gemini API key for ticker Key Facts and Scheduled Market Brief AI recaps. |
 | `VINNIEVIEW_OWNER_EMAIL` | Yes (or UID) | Case-insensitive Google account email allowed on single-tenant owner routes. |
 | `VINNIEVIEW_OWNER_UID` | Alternative to email | Firebase Auth UID allowlist alternative or complement to `VINNIEVIEW_OWNER_EMAIL`. |
@@ -129,7 +180,7 @@ Copy `.env.example` to `.env` for local development (or set these in your hostin
 
 ### Firebase & Deployment
 
-1. **Connect Firebase:** Create a Firebase project with **Google Sign-In** and **Cloud Firestore** enabled, copy `firebase-applet-config.example.json` to `firebase-applet-config.json` with your project's public Web SDK config, and deploy the included `firestore.rules` to lock all user collections to the authenticated owner.
+1. **Connect Firebase:** Create a Firebase project with **Google Sign-In** and **Cloud Firestore** enabled, configure either the `VITE_FIREBASE_*` environment variables or `firebase-applet-config.json`, and deploy the included `firestore.rules` to lock all user collections to the authenticated owner.
 2. **Build & Deploy:** Run `npm run build` and `npm start` (listening on port `3000`), or deploy the container/repo to a platform such as **Google Cloud Run** with the environment variables above configured as secrets.
 3. **External Scheduler (Optional):** Point your external cron scheduler at your deployed instance and pass `CRON_SECRET` via the `x-cron-secret` request header (header-first auth is preferred over query parameters).
 
@@ -142,4 +193,3 @@ VinnieView is provided for personal and informational use only and does not cons
 ## License
 
 Released under the [MIT License](./LICENSE).
-

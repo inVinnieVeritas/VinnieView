@@ -511,7 +511,12 @@ export function PortfolioView({
     [holdings]
   );
 
-  const { user: authUser, authReady, signIn: handleSignIn } = useFirebaseAuthUser();
+  const {
+    user: authUser,
+    authReady,
+    firebaseConfigured,
+    signIn: handleSignIn,
+  } = useFirebaseAuthUser();
   const [analyticsAuthRequired, setAnalyticsAuthRequired] = useState(false);
 
   const demoAnalytics = useMemo(
@@ -970,7 +975,8 @@ export function PortfolioView({
           loading={demoMode ? false : analyticsLoading}
           error={demoMode ? null : analyticsError}
           authRequired={demoMode ? false : analyticsAuthRequired}
-          onSignIn={() => void handleSignIn()}
+          firebaseConfigured={firebaseConfigured}
+          onSignIn={firebaseConfigured ? () => void handleSignIn() : undefined}
           privacyMode={privacyMode}
           hasHoldings={holdings.length > 0}
           onOpenChart={onOpenChart}

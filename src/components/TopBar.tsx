@@ -75,6 +75,8 @@ interface TopBarProps {
   onRedo: () => void;
   onOpenSettings: () => void;
   onToggleWatchlist: () => void;
+  firebaseConfigured?: boolean;
+  onLaunchDemo?: () => void;
   onSignIn: () => void;
   compareOverlays: CompareOverlayItem[];
   compareOpen: boolean;
@@ -122,6 +124,8 @@ export function TopBar({
   onRedo,
   onOpenSettings,
   onToggleWatchlist,
+  firebaseConfigured = true,
+  onLaunchDemo,
   onSignIn,
   compareOverlays,
   compareOpen,
@@ -515,7 +519,9 @@ export function TopBar({
           title={
             user
               ? 'Cloud sync active via Firebase Firestore'
-              : 'Saved locally in browser storage — sign in to sync across devices'
+              : firebaseConfigured
+                ? 'Saved locally in browser storage — sign in to sync across devices'
+                : 'Saved locally in browser storage (Firebase not configured)'
           }
           aria-label={`Save status: ${saveStatus}`}
           className="hidden h-7 items-center gap-1.5 rounded px-2 text-xs text-[#868993] hover:bg-[#1e222d] hover:text-[#d1d4dc] transition-colors md:flex whitespace-nowrap shrink-0"
@@ -546,15 +552,26 @@ export function TopBar({
           )}
         </button>
 
-        {/* Auth Button */}
+        {/* Auth Button (or Launch Demo when Firebase is unconfigured on a fresh clone) */}
         {!user ? (
-          <button
-            type="button"
-            onClick={onSignIn}
-            className="flex h-7 items-center gap-1.5 rounded bg-[#2962ff] px-2.5 text-xs font-semibold text-white hover:bg-[#1e53e5] transition-colors whitespace-nowrap shrink-0"
-          >
-            <span>Sign in</span>
-          </button>
+          firebaseConfigured ? (
+            <button
+              type="button"
+              onClick={onSignIn}
+              className="flex h-7 items-center gap-1.5 rounded bg-[#2962ff] px-2.5 text-xs font-semibold text-white hover:bg-[#1e53e5] transition-colors whitespace-nowrap shrink-0"
+            >
+              <span>Sign in</span>
+            </button>
+          ) : !demoMode && onLaunchDemo ? (
+            <button
+              type="button"
+              data-testid="launch-demo-btn"
+              onClick={onLaunchDemo}
+              className="flex h-7 items-center gap-1.5 rounded bg-[#2962ff] px-2.5 text-xs font-semibold text-white hover:bg-[#1e53e5] transition-colors whitespace-nowrap shrink-0"
+            >
+              <span>Launch Demo</span>
+            </button>
+          ) : null
         ) : (
           <button
             type="button"

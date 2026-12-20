@@ -97,14 +97,61 @@ export const MAX_ALERTS_PER_USER = 100;
 export const MAX_BRIEF_WATCHLIST_ITEMS = 200;
 export const MAX_BRIEF_PORTFOLIO_ITEMS = 200;
 
+export interface LoadFirebaseAppletClientConfigOptions {
+  configPath?: string;
+  env?: Record<string, string | undefined>;
+  readJson?: (configPath: string) => Record<string, unknown> | null;
+}
+
 let cachedFirebaseAppletConfig: FirebaseAppletClientConfig | null | undefined;
 
-export function loadFirebaseAppletClientConfig(
-  configPath = path.resolve(__dirname, '..', 'firebase-applet-config.json')
+function readFirebaseConfigFromEnv(
+  env: Record<string, string | undefined> | undefined
 ): FirebaseAppletClientConfig | null {
+  if (!env) return null;
+  const projectId =
+    typeof env.VITE_FIREBASE_PROJECT_ID === 'string' ? env.VITE_FIREBASE_PROJECT_ID.trim() : '';
+  const apiKey =
+    typeof env.VITE_FIREBASE_API_KEY === 'string' ? env.VITE_FIREBASE_API_KEY.trim() : '';
+  if (!projectId || !apiKey) return null;
+  const firestoreDatabaseId =
+    typeof env.VITE_FIREBASE_FIRESTORE_DATABASE_ID === 'string' &&
+    env.VITE_FIREBASE_FIRESTORE_DATABASE_ID.trim()
+      ? env.VITE_FIREBASE_FIRESTORE_DATABASE_ID.trim()
+      : '(default)';
+  return { projectId, apiKey, firestoreDatabaseId };
+}
+
+function readFirebaseConfigJsonFromDisk(configPath: string): Record<string, unknown> | null {
+  if (!fs.existsSync(configPath)) return null;
+  const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed as Record<string, unknown>;
+}
+
+export function loadFirebaseAppletClientConfig(
+  configPathOrOptions: string | LoadFirebaseAppletClientConfigOptions = {}
+): FirebaseAppletClientConfig | null {
+  const options: LoadFirebaseAppletClientConfigOptions =
+    typeof configPathOrOptions === 'string'
+      ? { configPath: configPathOrOptions }
+      : configPathOrOptions;
+
+  // 1. Lazy environment variable precedence (matches browser VITE_FIREBASE_* precedence)
+  const env = options.env !== undefined ? options.env : process.env;
+  const fromEnv = readFirebaseConfigFromEnv(env);
+  if (fromEnv) {
+    return fromEnv;
+  }
+
+  // 2. Fallback to optional firebase-applet-config.json on disk
+  const configPath =
+    options.configPath ?? path.resolve(__dirname, '..', 'firebase-applet-config.json');
   try {
-    if (!fs.existsSync(configPath)) return null;
-    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    const raw = options.readJson
+      ? options.readJson(configPath)
+      : readFirebaseConfigJsonFromDisk(configPath);
+    if (!raw) return null;
     const projectId = typeof raw.projectId === 'string' ? raw.projectId.trim() : '';
     const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
     const firestoreDatabaseId =

@@ -4,11 +4,47 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+const VIRTUAL_FIREBASE_CONFIG_ID = 'virtual:firebase-config';
+const RESOLVED_VIRTUAL_FIREBASE_CONFIG_ID = `\0${VIRTUAL_FIREBASE_CONFIG_ID}`;
+
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      // Resolves firebase-applet-config.json optionally so fresh clones build and run
+      // cleanly with VITE_FIREBASE_* env vars or ?demo=1 without a local JSON file.
+      {
+        name: 'optional-firebase-applet-config',
+        resolveId(id: string): string | null {
+          if (id === VIRTUAL_FIREBASE_CONFIG_ID) {
+            return RESOLVED_VIRTUAL_FIREBASE_CONFIG_ID;
+          }
+          return null;
+        },
+        load(id: string): string | null {
+          if (id !== RESOLVED_VIRTUAL_FIREBASE_CONFIG_ID) {
+            return null;
+          }
+          if (process.env.VINNIEVIEW_IGNORE_FIREBASE_JSON === '1') {
+            return 'export default null;';
+          }
+          const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+          if (!fs.existsSync(configPath)) {
+            return 'export default null;';
+          }
+          try {
+            const raw = fs.readFileSync(configPath, 'utf8');
+            const parsed = JSON.parse(raw) as unknown;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              return 'export default null;';
+            }
+            return `export default ${JSON.stringify(parsed)};`;
+          } catch {
+            return 'export default null;';
+          }
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

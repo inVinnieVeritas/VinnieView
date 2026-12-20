@@ -61,7 +61,7 @@ import {
 } from '../utils/storage';
 
 function isAuthenticatedOwner(uid: string): boolean {
-  return Boolean(uid && auth.currentUser && auth.currentUser.uid === uid);
+  return Boolean(db && uid && auth?.currentUser && auth.currentUser.uid === uid);
 }
 
 export interface CloudWorkspaceLoadResult {
@@ -163,6 +163,12 @@ function enqueueUserWorkspaceWrite<T>(uid: string, task: () => Promise<T>): Prom
 }
 
 export async function loadCloudWorkspace(uid: string): Promise<CloudWorkspaceLoadResult> {
+  if (!db) {
+    return {
+      exists: false,
+      workspace: createDefaultWorkspace(),
+    };
+  }
   const userDocPath = `users/${uid}`;
   const userRef = doc(db, 'users', uid);
 
@@ -238,6 +244,7 @@ export function subscribeToWorkspaceMeta(
   onRemoteUpdate: (meta: RemoteWorkspaceMeta) => void,
   onError?: (error: unknown) => void
 ): Unsubscribe {
+  if (!db) return () => {};
   const userRef = doc(db, 'users', uid);
   return onSnapshot(
     userRef,
@@ -313,6 +320,10 @@ export function subscribeToSymbolDrawings(
     return () => {};
   }
 
+  if (!db) {
+    return () => {};
+  }
+
   const drawingRef = doc(db, 'users', uid, 'symbolDrawings', key);
   return onSnapshot(
     drawingRef,
@@ -341,7 +352,7 @@ async function upsertUserWorkspaceFields(
   fields: Record<string, unknown>,
   workspaceFallback: WorkspaceState
 ): Promise<void> {
-  if (!isAuthenticatedOwner(uid)) {
+  if (!db || !isAuthenticatedOwner(uid)) {
     console.warn(
       `[cloudSync] Skipping workspace write for users/${uid}: Firebase Auth is not ready or UID mismatch.`
     );
@@ -513,7 +524,7 @@ export async function saveCloudSymbolDrawings(
   drawings: SerializedDrawing[],
   workspaceFallback: WorkspaceState
 ): Promise<void> {
-  if (!isAuthenticatedOwner(uid)) return;
+  if (!db || !isAuthenticatedOwner(uid)) return;
   const normalizedSymbol = migrateLegacySymbol(symbol);
   if (!normalizedSymbol) return;
   const key = symbolToDocKey(normalizedSymbol);
@@ -608,6 +619,7 @@ export async function saveFullCloudWorkspace(
   uid: string,
   workspace: WorkspaceState
 ): Promise<void> {
+  if (!db || !isAuthenticatedOwner(uid)) return;
   const clean = sanitizeWorkspace(workspace);
   await saveCloudWorkspaceMeta(uid, clean);
 
@@ -656,6 +668,9 @@ export interface CloudPortfolioLoadResult {
 }
 
 export async function loadCloudPortfolio(uid: string): Promise<CloudPortfolioLoadResult> {
+  if (!db) {
+    return { exists: false, holdings: [] };
+  }
   const portfolioPath = `users/${uid}/portfolio/holdings`;
   const portfolioRef = doc(db, 'users', uid, 'portfolio', 'holdings');
 
@@ -691,6 +706,7 @@ export function subscribeToPortfolioHoldings(
   onRemoteHoldings: (holdings: PortfolioHolding[]) => void,
   onError?: (error: unknown) => void
 ): Unsubscribe {
+  if (!db) return () => {};
   const portfolioRef = doc(db, 'users', uid, 'portfolio', 'holdings');
   return onSnapshot(
     portfolioRef,
@@ -720,7 +736,7 @@ export async function saveCloudPortfolioHoldings(
   workspaceFallback: WorkspaceState,
   options?: SaveCloudPortfolioOptions
 ): Promise<void> {
-  if (!isAuthenticatedOwner(uid)) return;
+  if (!db || !isAuthenticatedOwner(uid)) return;
   const userRef = doc(db, 'users', uid);
   const portfolioPath = `users/${uid}/portfolio/holdings`;
   const portfolioRef = doc(db, 'users', uid, 'portfolio', 'holdings');
@@ -871,6 +887,7 @@ function parseFirestoreAlertDoc(docId: string, data: Record<string, unknown>): P
 }
 
 export async function loadCloudAlerts(uid: string): Promise<PriceAlert[]> {
+  if (!db) return [];
   const alertsPath = `users/${uid}/alerts`;
   const alertsQuery = query(
     collection(db, 'users', uid, 'alerts'),
@@ -902,6 +919,7 @@ export function subscribeToAlerts(
   onRemoteAlerts: (alerts: PriceAlert[]) => void,
   onError?: (error: unknown) => void
 ): Unsubscribe {
+  if (!db) return () => {};
   const alertsQuery = query(
     collection(db, 'users', uid, 'alerts'),
     where('ownerId', '==', uid)
@@ -957,7 +975,7 @@ export async function createCloudAlert(
   alert: PriceAlert,
   workspaceFallback: WorkspaceState
 ): Promise<void> {
-  if (!isAuthenticatedOwner(uid)) return;
+  if (!db || !isAuthenticatedOwner(uid)) return;
   const clean = sanitizePriceAlert(alert);
   if (!clean) return;
 
@@ -995,7 +1013,7 @@ export async function createCloudAlert(
 }
 
 export async function updateCloudAlert(uid: string, alert: PriceAlert): Promise<void> {
-  if (!isAuthenticatedOwner(uid)) return;
+  if (!db || !isAuthenticatedOwner(uid)) return;
   const clean = sanitizePriceAlert(alert);
   if (!clean) return;
 
@@ -1010,7 +1028,7 @@ export async function updateCloudAlert(uid: string, alert: PriceAlert): Promise<
 }
 
 export async function deleteCloudAlert(uid: string, alertId: string): Promise<void> {
-  if (!isAuthenticatedOwner(uid)) return;
+  if (!db || !isAuthenticatedOwner(uid)) return;
   const alertPath = `users/${uid}/alerts/${alertId}`;
   const alertRef = doc(db, 'users', uid, 'alerts', alertId);
   try {
@@ -1023,6 +1041,7 @@ export async function deleteCloudAlert(uid: string, alertId: string): Promise<vo
 export async function loadCloudPushSubscription(
   uid: string
 ): Promise<PushSubscriptionRecord | null> {
+  if (!db) return null;
   const userDocPath = `users/${uid}`;
   const userRef = doc(db, 'users', uid);
   try {

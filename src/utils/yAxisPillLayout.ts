@@ -310,8 +310,10 @@ export function resolveYAxisPillPositions(
       typeof c.height === 'number' && Number.isFinite(c.height) && c.height > 0
         ? c.height
         : defaultHeight;
-    // Skip far off-screen levels so they never act as phantom edge spacers
-    if (c.rawY < -height || c.rawY > paneHeight + height) {
+    const halfHeight = height / 2;
+    // Skip completely off-screen levels (natural pill box does not intersect [0, paneHeight])
+    // so they never act as phantom edge spacers or get pulled onto the visible axis.
+    if (c.rawY + halfHeight <= 0 || c.rawY - halfHeight >= paneHeight) {
       result.set(c.id, c.rawY);
       continue;
     }
@@ -320,7 +322,7 @@ export function resolveYAxisPillPositions(
       price: c.price,
       rawY: c.rawY,
       height,
-      halfHeight: height / 2,
+      halfHeight,
     });
   }
 
@@ -411,7 +413,8 @@ export function resolveChartYAxisPillY(params: {
     return rawY;
   }
 
-  const convertY = (value: number): number | null => {
+  // Live price label (CandleLastPriceLabelView) uses yAxis.convertToNicePixel (clamped to [5%, 98%]).
+  const convertLivePriceY = (value: number): number | null => {
     if (yAxis?.convertToNicePixel) {
       const px = yAxis.convertToNicePixel(value);
       return Number.isFinite(px) ? px : null;
@@ -423,12 +426,29 @@ export function resolveChartYAxisPillY(params: {
     return null;
   };
 
+  // Overlay coordinates (OverlayView._drawOverlay) use unclamped yAxis.convertToPixel.
+  // Using convertToPixel consistently for every overlay prevents bottom/top-edge clamp
+  // asymmetry (where convertToNicePixel clamps peer pills to 5%..98% while rawY is unclamped,
+  // causing two near-edge pills to swap order and collide on the same edge slot) and prevents
+  // off-screen levels from clamping onto the visible axis as phantom spacers.
+  const convertOverlayY = (value: number): number | null => {
+    if (yAxis?.convertToPixel) {
+      const px = yAxis.convertToPixel(value);
+      return Number.isFinite(px) ? px : null;
+    }
+    if (yAxis?.convertToNicePixel) {
+      const px = yAxis.convertToNicePixel(value);
+      return Number.isFinite(px) ? px : null;
+    }
+    return null;
+  };
+
   // 1. Compute live current-price + countdown exclusion box using exact CandleLastPriceLabelView coordinates
   let exclusionBox: YAxisExclusionBox | null = null;
   const dataList = chart.getDataList?.() ?? [];
   const lastBar = dataList.length > 0 ? dataList[dataList.length - 1] : null;
   if (lastBar && typeof lastBar.close === 'number' && Number.isFinite(lastBar.close)) {
-    const priceY = convertY(lastBar.close);
+    const priceY = convertLivePriceY(lastBar.close);
     if (priceY !== null) {
       const styles = chart.getStyles?.();
       const priceMarkStyle = styles?.candle?.priceMark ?? null;
@@ -464,7 +484,7 @@ export function resolveChartYAxisPillY(params: {
     }
 
     const isSelf = ov.id === overlay.id;
-    const y = isSelf ? rawY : convertY(val);
+    const y = isSelf ? rawY : convertOverlayY(val);
     if (y === null) continue;
     seenIds.add(ov.id);
     candidates.push({

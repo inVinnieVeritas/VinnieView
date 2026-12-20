@@ -68,6 +68,8 @@ interface SettingsModalProps {
   onClose: () => void;
   demoMode?: boolean;
   demoBriefPreview?: DemoMarketBriefPreview | null;
+  firebaseConfigured?: boolean;
+  onLaunchDemo?: () => void;
 }
 
 function buildBriefTimezoneOptions(resolvedBriefTimezone: string): string[] {
@@ -104,6 +106,8 @@ export function SettingsModal({
   onClose,
   demoMode = false,
   demoBriefPreview = null,
+  firebaseConfigured = true,
+  onLaunchDemo,
 }: SettingsModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [backupMessage, setBackupMessage] = useState<{
@@ -244,20 +248,42 @@ export function SettingsModal({
           <section className="py-3">
             <h3 className="text-xs font-semibold text-white">Cloud Sync (Firebase)</h3>
             {!user ? (
-              <div className="mt-2">
-                <p className="text-xs text-[#868993]">
-                  Your watchlist, indicators, and per-symbol drawings are saved locally in this
-                  browser. Sign in with Google to sync across desktop and mobile devices.
-                </p>
-                <button
-                  type="button"
-                  onClick={onSignIn}
-                  className="mt-3 flex w-full items-center justify-center gap-2 rounded bg-[#2962ff] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1e53e5] transition-colors"
-                >
-                  <Cloud className="h-3.5 w-3.5" />
-                  <span>Sign in with Google</span>
-                </button>
-              </div>
+              firebaseConfigured ? (
+                <div className="mt-2">
+                  <p className="text-xs text-[#868993]">
+                    Your watchlist, indicators, and per-symbol drawings are saved locally in this
+                    browser. Sign in with Google to sync across desktop and mobile devices.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onSignIn}
+                    className="mt-3 flex w-full items-center justify-center gap-2 rounded bg-[#2962ff] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1e53e5] transition-colors"
+                  >
+                    <Cloud className="h-3.5 w-3.5" />
+                    <span>Sign in with Google</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="mt-2" data-testid="settings-firebase-unconfigured">
+                  <p className="text-xs text-[#868993]">
+                    Firebase is not configured in this environment. Your workspace saves locally in
+                    this browser. Set <span className="font-mono text-[#d1d4dc]">VITE_FIREBASE_*</span>{' '}
+                    environment variables (or add{' '}
+                    <span className="font-mono text-[#d1d4dc]">firebase-applet-config.json</span>) to
+                    enable cloud sync.
+                  </p>
+                  {!demoMode && onLaunchDemo && (
+                    <button
+                      type="button"
+                      onClick={onLaunchDemo}
+                      className="mt-3 flex w-full items-center justify-center gap-2 rounded bg-[#2962ff] px-3 py-2 text-xs font-semibold text-white hover:bg-[#1e53e5] transition-colors"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>Launch Demo Mode</span>
+                    </button>
+                  )}
+                </div>
+              )
             ) : (
               <div className="mt-2 space-y-2.5">
                 <div className="flex items-center justify-between rounded border border-[#2a2e39] bg-[#0b0e11] px-3 py-2">
@@ -989,8 +1015,9 @@ export function SettingsModal({
                 </button>
                 {!user && !demoMode && (
                   <p className="mt-1.5 text-[11px] text-[#787b86]">
-                    Sign in with Google above to sync your brief settings and send a Telegram
-                    preview.
+                    {firebaseConfigured
+                      ? 'Sign in with Google above to sync your brief settings and send a Telegram preview.'
+                      : 'Configure Firebase env vars to sync brief settings, or launch Demo Mode to preview a sample brief.'}
                   </p>
                 )}
                 {briefStatus && (

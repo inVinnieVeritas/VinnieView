@@ -510,7 +510,7 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
               <Cloud className="h-3 w-3" />
               Cloud Sync
             </span>
-          ) : (
+          ) : onOpenSignIn ? (
             <button
               type="button"
               onClick={onOpenSignIn}
@@ -518,6 +518,10 @@ export const AlertsPanel: React.FC<AlertsPanelProps> = ({
             >
               Sign in to sync
             </button>
+          ) : (
+            <span className="rounded bg-[#1e222d] px-2 py-0.5 text-[10px] font-medium text-[#787b86]">
+              Local only
+            </span>
           )}
           {mode === 'drawer' && onClose && (
             <button
