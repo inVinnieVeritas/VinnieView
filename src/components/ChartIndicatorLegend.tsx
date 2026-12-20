@@ -420,13 +420,13 @@ export function ChartIndicatorLegend({
               }
               onClick={onToggleAvgEntryLine}
               className={`pointer-events-auto inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[#2a2e39]/80 ${
-                showAvgEntryLine ? 'text-[#bae6fd]' : 'text-[#5d606b]'
+                showAvgEntryLine ? 'text-[#fde68a]' : 'text-[#5d606b]'
               }`}
             >
               <span
                 aria-hidden="true"
                 className={`h-2 w-2 shrink-0 rounded-full ${
-                  showAvgEntryLine ? 'bg-[#38bdf8]' : 'bg-[#5d606b]'
+                  showAvgEntryLine ? 'bg-[#f59e0b]' : 'bg-[#5d606b]'
                 }`}
               />
               <span
@@ -437,7 +437,7 @@ export function ChartIndicatorLegend({
                 {formatPrice(chartPosition.avgBuyPrice, pricePrecision)}
               </span>
               {showAvgEntryLine ? (
-                <Eye className="h-3 w-3 shrink-0 text-[#7dd3fc]" />
+                <Eye className="h-3 w-3 shrink-0 text-[#fbbf24]" />
               ) : (
                 <EyeOff className="h-3 w-3 shrink-0 text-[#f59e0b]" />
               )}

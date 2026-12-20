@@ -16,12 +16,32 @@ import { formatTimeframeBadge } from './cronAlerts';
 import { isDemoMode } from './demoMode';
 import { formatPrice, getCurrencySymbol } from './market';
 import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
+import { resolveChartYAxisPillY } from './yAxisPillLayout';
 
 export interface AvgEntryOverlayData {
   avgBuyPrice: number;
   totalQuantity: number;
   currency: string;
   symbol: string;
+}
+
+/**
+ * Computes a left-aligned X coordinate for the `Avg Entry` inline chart badge,
+ * anchored left-of-center (~26% of pane width) away from right-side live candles
+ * and price-axis badges, and clamped cleanly inside narrow viewports.
+ */
+export function computeAvgEntryBadgeX(paneWidth: number, labelText: string): number {
+  const MIN_LEFT_MARGIN = 12;
+  const RIGHT_MARGIN = 12;
+  if (!Number.isFinite(paneWidth) || paneWidth <= 0) return MIN_LEFT_MARGIN;
+  // 11px JetBrains Mono (~6.8px/char) + 6px left/right padding + 2px border
+  const estimatedBadgeWidth = Math.ceil(labelText.length * 6.8) + 14;
+  const preferredX = Math.round(paneWidth * 0.26);
+  const maxAllowedX = Math.max(
+    MIN_LEFT_MARGIN,
+    Math.floor(paneWidth - estimatedBadgeWidth - RIGHT_MARGIN)
+  );
+  return Math.min(Math.max(MIN_LEFT_MARGIN, preferredX), maxAllowedX);
 }
 
 export interface PriceAlertOverlayData {
@@ -1181,6 +1201,13 @@ export function registerCustomOverlays(): void {
       const isFromZero = yAxis?.isFromZero() ?? true;
       const x = isFromZero ? 0 : bounding.width;
       const align = isFromZero ? 'left' : 'right';
+      const pillY = resolveChartYAxisPillY({
+        chart,
+        yAxis,
+        overlay,
+        rawY: coordinates[0].y,
+        paneHeight: bounding.height,
+      });
 
       return [
         {
@@ -1188,7 +1215,7 @@ export function registerCustomOverlays(): void {
           ignoreEvent: true,
           attrs: {
             x,
-            y: coordinates[0].y,
+            y: pillY,
             text: formatPrice(val, precision),
             align,
             baseline: 'middle',
@@ -1286,6 +1313,13 @@ export function registerCustomOverlays(): void {
       const isFromZero = yAxis?.isFromZero() ?? true;
       const x = isFromZero ? 0 : bounding.width;
       const align = isFromZero ? 'left' : 'right';
+      const pillY = resolveChartYAxisPillY({
+        chart,
+        yAxis,
+        overlay,
+        rawY: coordinates[0].y,
+        paneHeight: bounding.height,
+      });
 
       return [
         {
@@ -1293,7 +1327,7 @@ export function registerCustomOverlays(): void {
           ignoreEvent: true,
           attrs: {
             x,
-            y: coordinates[0].y,
+            y: pillY,
             text: formatPrice(val, precision),
             align,
             baseline: 'middle',
@@ -1431,6 +1465,13 @@ export function registerCustomOverlays(): void {
       const isFromZero = yAxis?.isFromZero() ?? true;
       const x = isFromZero ? 0 : bounding.width;
       const align = isFromZero ? 'left' : 'right';
+      const pillY = resolveChartYAxisPillY({
+        chart,
+        yAxis,
+        overlay,
+        rawY: coordinates[0].y,
+        paneHeight: bounding.height,
+      });
 
       return [
         {
@@ -1438,7 +1479,7 @@ export function registerCustomOverlays(): void {
           ignoreEvent: true,
           attrs: {
             x,
-            y: coordinates[0].y,
+            y: pillY,
             text: formatPrice(val, precision),
             align,
             baseline: 'middle',
@@ -1490,7 +1531,7 @@ export function registerCustomOverlays(): void {
       const precision = chart.getSymbol()?.pricePrecision ?? 2;
       const currencySym = getCurrencySymbol(data?.currency || 'USD');
       const labelText = `Avg Entry ${currencySym}${formatPrice(val, precision)}`;
-      const badgeX = Math.max(12, bounding.width - 10);
+      const badgeX = computeAvgEntryBadgeX(bounding.width, labelText);
       const drawBadgeBelow = c0.y < 26;
 
       return [
@@ -1506,7 +1547,7 @@ export function registerCustomOverlays(): void {
           styles: {
             style: 'dashed',
             dashedValue: [5, 4],
-            color: '#38bdf8',
+            color: '#f59e0b',
             size: 1.25,
           },
         },
@@ -1517,16 +1558,16 @@ export function registerCustomOverlays(): void {
             x: badgeX,
             y: drawBadgeBelow ? c0.y + 4 : c0.y - 4,
             text: labelText,
-            align: 'right',
+            align: 'left',
             baseline: drawBadgeBelow ? 'top' : 'bottom',
           },
           styles: {
-            color: '#bae6fd',
+            color: '#fde68a',
             size: 11,
             weight: '600',
             family: 'JetBrains Mono, monospace',
             backgroundColor: 'rgba(15, 23, 42, 0.92)',
-            borderColor: 'rgba(56, 189, 248, 0.65)',
+            borderColor: 'rgba(245, 158, 11, 0.65)',
             borderSize: 1,
             borderRadius: 3,
             paddingLeft: 6,
@@ -1546,6 +1587,13 @@ export function registerCustomOverlays(): void {
       const isFromZero = yAxis?.isFromZero() ?? true;
       const x = isFromZero ? 0 : bounding.width;
       const align = isFromZero ? 'left' : 'right';
+      const pillY = resolveChartYAxisPillY({
+        chart,
+        yAxis,
+        overlay,
+        rawY: coordinates[0].y,
+        paneHeight: bounding.height,
+      });
 
       return [
         {
@@ -1553,7 +1601,7 @@ export function registerCustomOverlays(): void {
           ignoreEvent: true,
           attrs: {
             x,
-            y: coordinates[0].y,
+            y: pillY,
             text: formatPrice(val, precision),
             align,
             baseline: 'middle',

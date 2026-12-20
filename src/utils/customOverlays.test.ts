@@ -15,6 +15,7 @@ if (typeof globalThis.window === 'undefined') {
 }
 
 const {
+  computeAvgEntryBadgeX,
   computeFibonacciLevels,
   computeMeasureMetrics,
   EMOJI_CATEGORIES,
@@ -428,6 +429,28 @@ describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', (
 
     const rektMatches = searchEmojiCatalog('rekt');
     assert.ok(rektMatches.some((item) => item.symbol === '💀'));
+  });
+
+  it('positions the Avg Entry inline label left-of-center and clamps cleanly on narrow viewports', () => {
+    const label = 'Avg Entry $68,420.50';
+
+    // Desktop pane: anchored ~26% from left edge, well clear of right-side candles & price axis
+    const desktopX = computeAvgEntryBadgeX(1200, label);
+    assert.equal(desktopX, 312);
+
+    // Medium pane: still ~26% from left edge
+    const mediumX = computeAvgEntryBadgeX(600, label);
+    assert.equal(mediumX, 156);
+
+    // Narrow viewport: clamped inward so the badge never spills onto the right price axis
+    const narrowX = computeAvgEntryBadgeX(200, label);
+    assert.ok(narrowX >= 12);
+    assert.ok(narrowX < Math.round(200 * 0.26));
+
+    // Ultra-narrow / degenerate widths never clip past left margin
+    assert.equal(computeAvgEntryBadgeX(120, label), 12);
+    assert.equal(computeAvgEntryBadgeX(0, label), 12);
+    assert.equal(computeAvgEntryBadgeX(Number.NaN, label), 12);
   });
 });
 
