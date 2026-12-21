@@ -896,6 +896,7 @@ export const ChartCanvas = React.memo(
     const pricePrecisionRef = useRef(pricePrecision);
     pricePrecisionRef.current = pricePrecision;
     const draggingAlertIdRef = useRef<string | null>(null);
+    const hoveredAlertOverlayIdRef = useRef<string | null>(null);
     const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
     const lastOverlayInteractionAtRef = useRef<number>(0);
     const isResizingRef = useRef(false);
@@ -2257,6 +2258,21 @@ export const ChartCanvas = React.memo(
       };
       const onContainerPointerLeave = () => {
         scheduleOverlayLegendSyncRef.current(null);
+        const hoveredId = hoveredAlertOverlayIdRef.current;
+        if (hoveredId) {
+          hoveredAlertOverlayIdRef.current = null;
+          const matches = chart.getOverlays({ id: hoveredId });
+          const target = Array.isArray(matches) ? matches[0] : null;
+          if (target && target.name === 'priceAlertLine') {
+            const prevData = (target.extendData ?? {}) as PriceAlertOverlayData;
+            if (prevData.hovered) {
+              chart.overrideOverlay({
+                id: hoveredId,
+                extendData: { ...prevData, hovered: false },
+              });
+            }
+          }
+        }
       };
       chart.subscribeAction('onZoom', onChartViewportAction);
       chart.subscribeAction('onScroll', onChartViewportAction);
@@ -3546,6 +3562,7 @@ export const ChartCanvas = React.memo(
       setSelectedAlertId(null);
       setSelectedEmaLine(null);
       draggingAlertIdRef.current = null;
+      hoveredAlertOverlayIdRef.current = null;
     }, [symbol]);
 
     useEffect(() => {
@@ -3622,12 +3639,14 @@ export const ChartCanvas = React.memo(
 
         if (!Number.isFinite(displayPrice) || displayPrice <= 0) continue;
         const isTriggered = !alert.active && alert.triggeredAt !== null;
+        const overlayId = `price_alert_${alert.id}`;
         const extendData: PriceAlertOverlayData = {
           alertId: alert.id,
           alertType: isEma ? 'ema' : 'price',
           condition: alert.condition,
           active: alert.active,
           triggered: isTriggered,
+          hovered: hoveredAlertOverlayIdRef.current === overlayId,
           emaPeriod: isEma ? alert.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD : undefined,
           emaTimeframe: isEma ? alert.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME : undefined,
           emaTriggerOn: isEma ? alert.emaTriggerOn ?? 'candle_close' : undefined,
@@ -3636,14 +3655,40 @@ export const ChartCanvas = React.memo(
           note: alert.note,
         };
 
+        const setOverlayHovered = (targetChart: Chart, targetId: string, hovered: boolean) => {
+          const matches = targetChart.getOverlays({ id: targetId });
+          const target = Array.isArray(matches) ? matches[0] : null;
+          if (!target || target.name !== 'priceAlertLine') return;
+          const prevData = (target.extendData ?? {}) as PriceAlertOverlayData;
+          if (Boolean(prevData.hovered) === hovered) return;
+          targetChart.overrideOverlay({
+            id: targetId,
+            extendData: { ...prevData, hovered },
+          });
+        };
+
         chart.createOverlay({
-          id: `price_alert_${alert.id}`,
+          id: overlayId,
           name: 'priceAlertLine',
           groupId: PRICE_ALERTS_GROUP,
           lock: !alert.active || isEma,
           visible: true,
           points: [{ value: displayPrice }],
           extendData,
+          onMouseEnter: (event: OverlayEvent<unknown>) => {
+            const prevHoveredId = hoveredAlertOverlayIdRef.current;
+            if (prevHoveredId && prevHoveredId !== event.overlay.id) {
+              setOverlayHovered(event.chart, prevHoveredId, false);
+            }
+            hoveredAlertOverlayIdRef.current = event.overlay.id;
+            setOverlayHovered(event.chart, event.overlay.id, true);
+          },
+          onMouseLeave: (event: OverlayEvent<unknown>) => {
+            if (hoveredAlertOverlayIdRef.current === event.overlay.id) {
+              hoveredAlertOverlayIdRef.current = null;
+            }
+            setOverlayHovered(event.chart, event.overlay.id, false);
+          },
           onClick: () => {
             lastOverlayInteractionAtRef.current = Date.now();
             setSelectedDrawing(null);

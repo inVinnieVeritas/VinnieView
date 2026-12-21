@@ -15,12 +15,16 @@ if (typeof globalThis.window === 'undefined') {
 }
 
 const {
+  ALERT_LABEL_LEFT_MARGIN_PX,
+  ALERT_LABEL_LEFT_ZONE_WIDTH_PX,
+  ALERT_LABEL_MIN_VERTICAL_GAP_PX,
   computeAvgEntryBadgeX,
   computeFibonacciLevels,
   computeMeasureMetrics,
   EMOJI_CATEGORIES,
   formatChartAlertBadgeText,
   formatMeasureElapsed,
+  shouldShowAlertOverlayLabel,
 } = await import('./customOverlays');
 
 const {
@@ -452,5 +456,97 @@ describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', (
     assert.equal(computeAvgEntryBadgeX(0, label), 12);
     assert.equal(computeAvgEntryBadgeX(Number.NaN, label), 12);
   });
+
+  it('hides colliding on-chart alert labels within 20px vertically and reveals hovered alerts on top', () => {
+    assert.equal(ALERT_LABEL_LEFT_MARGIN_PX, 12);
+    assert.equal(ALERT_LABEL_MIN_VERTICAL_GAP_PX, 20);
+
+    // Well-spaced alerts (>= 20px apart) all show their labels
+    const spaced = [
+      { id: 'a1', y: 100 },
+      { id: 'a2', y: 120 },
+      { id: 'a3', y: 165 },
+    ];
+    assert.equal(shouldShowAlertOverlayLabel('a1', spaced, { paneHeight: 500 }), true);
+    assert.equal(shouldShowAlertOverlayLabel('a2', spaced, { paneHeight: 500 }), true);
+    assert.equal(shouldShowAlertOverlayLabel('a3', spaced, { paneHeight: 500 }), true);
+
+    // Compressed higher-timeframe cluster (< 20px apart) hides colliding labels while keeping distant label visible
+    const compressed = [
+      { id: 'c1', y: 200 },
+      { id: 'c2', y: 211 },
+      { id: 'c3', y: 219 },
+      { id: 'far', y: 310 },
+    ];
+    assert.equal(shouldShowAlertOverlayLabel('c1', compressed, { paneHeight: 500 }), false);
+    assert.equal(shouldShowAlertOverlayLabel('c2', compressed, { paneHeight: 500 }), false);
+    assert.equal(shouldShowAlertOverlayLabel('c3', compressed, { paneHeight: 500 }), false);
+    assert.equal(shouldShowAlertOverlayLabel('far', compressed, { paneHeight: 500 }), true);
+
+    // Hovering an alert inside a colliding cluster temporarily reveals ONLY that alert's label
+    const hoveredCluster = [
+      { id: 'c1', y: 200, hovered: false },
+      { id: 'c2', y: 211, hovered: true },
+      { id: 'c3', y: 219, hovered: false },
+    ];
+    assert.equal(shouldShowAlertOverlayLabel('c1', hoveredCluster, { paneHeight: 500 }), false);
+    assert.equal(shouldShowAlertOverlayLabel('c2', hoveredCluster, { paneHeight: 500 }), true);
+    assert.equal(shouldShowAlertOverlayLabel('c3', hoveredCluster, { paneHeight: 500 }), false);
+
+    // Off-screen alerts outside the visible viewport never suppress visible on-screen alert labels
+    const withOffscreen = [
+      { id: 'visible', y: 12 },
+      { id: 'offscreen_top', y: -40 },
+      { id: 'offscreen_bottom', y: 545 },
+    ];
+    assert.equal(shouldShowAlertOverlayLabel('visible', withOffscreen, { paneHeight: 500 }), true);
+  });
+
+  it('hides resting alert labels that collide with left-side drawing labels (<= 180px) and reveals them on hover', () => {
+    assert.equal(ALERT_LABEL_LEFT_ZONE_WIDTH_PX, 180);
+
+    const alerts = [
+      { id: 'near_target', y: 150, hovered: false },
+      { id: 'clear_alert', y: 240, hovered: false },
+    ];
+    const drawingLabels = [
+      // Left-side horizontal line label like "Target 2" within 20px vertically of near_target
+      { id: 'draw_target2', x: 12, y: 158 },
+      // Far-right drawing label at same Y as clear_alert should NOT hide the left-aligned alert label
+      { id: 'draw_right', x: 420, y: 242 },
+    ];
+
+    assert.equal(
+      shouldShowAlertOverlayLabel('near_target', alerts, {
+        paneHeight: 500,
+        drawingLabels,
+      }),
+      false
+    );
+    assert.equal(
+      shouldShowAlertOverlayLabel('clear_alert', alerts, {
+        paneHeight: 500,
+        drawingLabels,
+      }),
+      true
+    );
+
+    // Hovering the colliding alert line or its Y-axis pill still reveals the full label on top
+    assert.equal(
+      shouldShowAlertOverlayLabel(
+        'near_target',
+        [
+          { id: 'near_target', y: 150, hovered: true },
+          { id: 'clear_alert', y: 240, hovered: false },
+        ],
+        {
+          paneHeight: 500,
+          drawingLabels,
+        }
+      ),
+      true
+    );
+  });
 });
+
 

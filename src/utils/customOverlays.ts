@@ -44,12 +44,103 @@ export function computeAvgEntryBadgeX(paneWidth: number, labelText: string): num
   return Math.min(Math.max(MIN_LEFT_MARGIN, preferredX), maxAllowedX);
 }
 
+export const ALERT_LABEL_LEFT_MARGIN_PX = 12;
+export const ALERT_LABEL_MIN_VERTICAL_GAP_PX = 20;
+export const ALERT_LABEL_LEFT_ZONE_WIDTH_PX = 180;
+
+export interface AlertLabelLayoutCandidate {
+  id: string;
+  y: number;
+  hovered?: boolean;
+}
+
+export interface LeftEdgeDrawingLabelObstacle {
+  id?: string;
+  x: number;
+  y: number;
+}
+
+/**
+ * Determines whether a visible alert line's on-chart text label should render:
+ * - Always shows the label when the alert is hovered (line or Y-axis pill),
+ *   revealing the full text cleanly on top.
+ * - Hides the label when any other visible on-screen alert line is within
+ *   `minVerticalGapPx` (default 20px) vertically on the current Y-axis scale,
+ *   OR when any visible user drawing/text overlay label sits near the left edge
+ *   (within `leftZoneWidthPx`, default 180px) and within `minVerticalGapPx` vertically,
+ *   keeping the horizontal dashed line and right Y-axis price pill intact.
+ */
+export function shouldShowAlertOverlayLabel(
+  targetId: string,
+  candidates: readonly AlertLabelLayoutCandidate[],
+  options: {
+    minVerticalGapPx?: number;
+    paneHeight?: number;
+    drawingLabels?: readonly LeftEdgeDrawingLabelObstacle[];
+    leftZoneWidthPx?: number;
+  } = {}
+): boolean {
+  const minGap =
+    typeof options.minVerticalGapPx === 'number' &&
+    Number.isFinite(options.minVerticalGapPx) &&
+    options.minVerticalGapPx >= 0
+      ? options.minVerticalGapPx
+      : ALERT_LABEL_MIN_VERTICAL_GAP_PX;
+  const leftZoneWidth =
+    typeof options.leftZoneWidthPx === 'number' &&
+    Number.isFinite(options.leftZoneWidthPx) &&
+    options.leftZoneWidthPx >= 0
+      ? options.leftZoneWidthPx
+      : ALERT_LABEL_LEFT_ZONE_WIDTH_PX;
+  const paneHeight =
+    typeof options.paneHeight === 'number' &&
+    Number.isFinite(options.paneHeight) &&
+    options.paneHeight > 0
+      ? options.paneHeight
+      : null;
+
+  const visible = candidates.filter((c) => {
+    if (!Number.isFinite(c.y)) return false;
+    if (paneHeight !== null && (c.y < -minGap || c.y > paneHeight + minGap)) {
+      return false;
+    }
+    return true;
+  });
+
+  const target = visible.find((c) => c.id === targetId);
+  if (!target) return false;
+  if (target.hovered) return true;
+
+  for (const other of visible) {
+    if (other.id === targetId) continue;
+    if (Math.abs(other.y - target.y) < minGap) {
+      return false;
+    }
+  }
+
+  if (options.drawingLabels && options.drawingLabels.length > 0) {
+    for (const obstacle of options.drawingLabels) {
+      if (!Number.isFinite(obstacle.x) || !Number.isFinite(obstacle.y)) continue;
+      if (paneHeight !== null && (obstacle.y < -minGap || obstacle.y > paneHeight + minGap)) {
+        continue;
+      }
+      if (obstacle.x < -120 || obstacle.x > leftZoneWidth) continue;
+      if (Math.abs(obstacle.y - target.y) < minGap) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 export interface PriceAlertOverlayData {
   alertId: string;
   alertType?: AlertType;
   condition: PriceAlertCondition;
   active: boolean;
   triggered: boolean;
+  hovered?: boolean;
   emaPeriod?: number;
   emaTimeframe?: TimeframeInterval;
   emaTriggerOn?: EmaAlertTriggerOn;
@@ -1367,7 +1458,7 @@ export function registerCustomOverlays(): void {
     needDefaultPointFigure: false,
     needDefaultXAxisFigure: false,
     needDefaultYAxisFigure: false,
-    createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
+    createPointFigures: ({ chart, coordinates, bounding, overlay, yAxis }) => {
       if (coordinates.length === 0) return [];
       const c0 = coordinates[0];
       const val = overlay.points?.[0]?.value;
@@ -1375,6 +1466,7 @@ export function registerCustomOverlays(): void {
 
       const rawData = overlay.extendData as PriceAlertOverlayData | undefined;
       const isEma = rawData?.alertType === 'ema';
+      const isHovered = rawData?.hovered === true;
       const alertData: PriceAlertOverlayData = {
         alertId: rawData?.alertId ?? '',
         alertType: isEma ? 'ema' : 'price',
@@ -1391,6 +1483,7 @@ export function registerCustomOverlays(): void {
               : 'above',
         active: rawData?.active !== false,
         triggered: rawData?.triggered === true,
+        hovered: isHovered,
         emaPeriod: rawData?.emaPeriod,
         emaTimeframe: rawData?.emaTimeframe,
         emaTriggerOn: rawData?.emaTriggerOn,
@@ -1404,10 +1497,177 @@ export function registerCustomOverlays(): void {
       const accentColor = isActive ? (isEma ? '#38bdf8' : '#f59e0b') : '#64748b';
       const textColor = isActive ? (isEma ? '#bae6fd' : '#fde68a') : '#cbd5e1';
       const badgeText = formatChartAlertBadgeText(alertData, val, precision);
-      const badgeX = Math.max(12, bounding.width - 10);
       const drawBadgeBelow = c0.y < 26;
 
-      return [
+      // Collect visible alert lines and left-side user drawing/text labels on the current scale
+      const paneId = overlay.paneId || 'candle_pane';
+      const alertCandidates: AlertLabelLayoutCandidate[] = [];
+      const drawingLabels: LeftEdgeDrawingLabelObstacle[] = [];
+      let includedSelf = false;
+      const paneOverlays = chart.getOverlays?.({ paneId }) ?? [];
+
+      const resolveOverlayPointX = (
+        pt: { timestamp?: number; dataIndex?: number; value?: number } | undefined
+      ): number | null => {
+        if (!pt || typeof chart.convertToPixel !== 'function') return null;
+        if (typeof pt.timestamp !== 'number' && typeof pt.dataIndex !== 'number') return null;
+        const converted = chart.convertToPixel(pt, { paneId });
+        const coord = Array.isArray(converted) ? converted[0] : converted;
+        return typeof coord?.x === 'number' && Number.isFinite(coord.x) ? coord.x : null;
+      };
+
+      const resolveOverlayValueY = (value: unknown): number | null => {
+        if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+        const px = yAxis?.convertToPixel ? yAxis.convertToPixel(value) : null;
+        return typeof px === 'number' && Number.isFinite(px) ? px : null;
+      };
+
+      for (const ov of paneOverlays) {
+        if (!ov || ov.visible === false) continue;
+
+        if (ov.name === 'priceAlertLine') {
+          const ovVal = ov.points?.[0]?.value;
+          if (typeof ovVal !== 'number' || !Number.isFinite(ovVal) || ovVal <= 0) continue;
+          const isSelf = ov.id === overlay.id;
+          const ovY = isSelf ? c0.y : resolveOverlayValueY(ovVal);
+          if (ovY === null) continue;
+          if (isSelf) includedSelf = true;
+          const ovData = ov.extendData as PriceAlertOverlayData | undefined;
+          alertCandidates.push({
+            id: ov.id,
+            y: ovY,
+            hovered: isSelf ? isHovered : ovData?.hovered === true,
+          });
+          continue;
+        }
+
+        if (ov.name === 'horizontalStraightLine') {
+          const labelText = resolveHorizontalLineLabel(ov.extendData);
+          if (!labelText) continue;
+          const p0 = ov.points?.[0];
+          const ovY = resolveOverlayValueY(p0?.value);
+          if (ovY === null) continue;
+          const rawX = resolveOverlayPointX(p0);
+          const anchorX =
+            rawX !== null ? Math.max(12, Math.min(bounding.width - 12, rawX)) : 12;
+          drawingLabels.push({ id: ov.id, x: anchorX, y: ovY });
+          continue;
+        }
+
+        if (ov.name === 'horizontalRayLine') {
+          const labelText = resolveHorizontalLineLabel(ov.extendData);
+          if (!labelText) continue;
+          const p0 = ov.points?.[0];
+          const ovY = resolveOverlayValueY(p0?.value);
+          if (ovY === null) continue;
+          const rawX0 = resolveOverlayPointX(p0);
+          const rawX1 = resolveOverlayPointX(ov.points?.[1]);
+          const extendsRight = rawX0 === null || rawX1 === null || rawX0 <= rawX1;
+          const labelX =
+            rawX0 === null
+              ? 8
+              : extendsRight
+                ? Math.max(8, Math.min(bounding.width - 12, rawX0 + 8))
+                : Math.max(12, Math.min(bounding.width - 8, rawX0 - 8));
+          drawingLabels.push({ id: ov.id, x: labelX, y: ovY });
+          continue;
+        }
+
+        if (ov.name === 'simpleAnnotation') {
+          const p0 = ov.points?.[0];
+          const ovY = resolveOverlayValueY(p0?.value);
+          const ovX = resolveOverlayPointX(p0);
+          if (ovY !== null && ovX !== null) {
+            drawingLabels.push({ id: ov.id, x: ovX, y: ovY });
+          }
+          continue;
+        }
+
+        if (ov.name === 'fibonacciLine') {
+          const p0 = ov.points?.[0];
+          const p1 = ov.points?.[1];
+          if (
+            typeof p0?.value === 'number' &&
+            Number.isFinite(p0.value) &&
+            typeof p1?.value === 'number' &&
+            Number.isFinite(p1.value)
+          ) {
+            const x0 = resolveOverlayPointX(p0);
+            const x1 = resolveOverlayPointX(p1);
+            if (x0 !== null && x1 !== null) {
+              const leftX = Math.min(x0, x1) + 4;
+              if (leftX >= -120 && leftX <= ALERT_LABEL_LEFT_ZONE_WIDTH_PX) {
+                for (const level of computeFibonacciLevels(p0.value, p1.value)) {
+                  const lvlY = resolveOverlayValueY(level.price);
+                  if (lvlY !== null) {
+                    drawingLabels.push({
+                      id: `${ov.id}_${level.ratio}`,
+                      x: leftX,
+                      y: lvlY,
+                    });
+                  }
+                }
+              }
+            }
+          }
+          continue;
+        }
+
+        if (ov.name === 'avgEntryLine') {
+          const ovVal = ov.points?.[0]?.value;
+          const ovY = resolveOverlayValueY(ovVal);
+          if (ovY !== null && typeof ovVal === 'number' && ovVal > 0) {
+            const avgData = ov.extendData as AvgEntryOverlayData | undefined;
+            const avgText = `Avg Entry ${getCurrencySymbol(avgData?.currency || 'USD')}${formatPrice(ovVal, precision)}`;
+            drawingLabels.push({
+              id: ov.id,
+              x: computeAvgEntryBadgeX(bounding.width, avgText),
+              y: ovY,
+            });
+          }
+          continue;
+        }
+
+        // Generic fallback for any other labeled drawing/box overlay near the left edge
+        const genericLabel = resolveHorizontalLineLabel(ov.extendData);
+        if (genericLabel && Array.isArray(ov.points) && ov.points.length > 0) {
+          let minX: number | null = null;
+          let labelY: number | null = null;
+          for (const pt of ov.points) {
+            const ptY = resolveOverlayValueY(pt?.value);
+            const ptX = resolveOverlayPointX(pt);
+            if (ptY !== null && (labelY === null || ptY < labelY)) {
+              labelY = ptY;
+            }
+            if (ptX !== null && (minX === null || ptX < minX)) {
+              minX = ptX;
+            }
+          }
+          if (labelY !== null) {
+            drawingLabels.push({
+              id: ov.id,
+              x: minX !== null ? Math.max(0, minX) : 12,
+              y: labelY,
+            });
+          }
+        }
+      }
+      if (!includedSelf) {
+        alertCandidates.push({ id: overlay.id, y: c0.y, hovered: isHovered });
+      }
+
+      const showLabel = shouldShowAlertOverlayLabel(overlay.id, alertCandidates, {
+        minVerticalGapPx: ALERT_LABEL_MIN_VERTICAL_GAP_PX,
+        paneHeight: bounding.height,
+        drawingLabels,
+        leftZoneWidthPx: ALERT_LABEL_LEFT_ZONE_WIDTH_PX,
+      });
+
+      const figures: Array<{
+        type: string;
+        attrs: Record<string, unknown>;
+        styles: Record<string, unknown>;
+      }> = [
         {
           type: 'line',
           attrs: {
@@ -1420,36 +1680,45 @@ export function registerCustomOverlays(): void {
             style: 'dashed',
             dashedValue: isActive ? (isEma ? [4, 3] : [6, 4]) : [3, 4],
             color: accentColor,
-            size: isActive ? 1.5 : 1,
+            size: isHovered ? (isActive ? 2 : 1.5) : isActive ? 1.5 : 1,
           },
         },
-        {
+      ];
+
+      if (showLabel) {
+        figures.push({
           type: 'text',
           attrs: {
-            x: badgeX,
+            x: ALERT_LABEL_LEFT_MARGIN_PX,
             y: drawBadgeBelow ? c0.y + 4 : c0.y - 4,
             text: badgeText,
-            align: 'right',
+            align: 'left',
             baseline: drawBadgeBelow ? 'top' : 'bottom',
           },
           styles: {
-            color: textColor,
+            color: isHovered ? '#ffffff' : textColor,
             size: 11,
             weight: '600',
             family: 'JetBrains Mono, monospace',
-            backgroundColor: isActive
-              ? 'rgba(24, 28, 39, 0.94)'
-              : 'rgba(24, 28, 39, 0.82)',
-            borderColor: accentColor,
-            borderSize: 1,
-            borderRadius: 3,
+            backgroundColor: isHovered
+              ? 'rgba(19, 23, 34, 0.96)'
+              : isActive
+                ? 'rgba(19, 23, 34, 0.88)'
+                : 'rgba(19, 23, 34, 0.82)',
+            borderColor: isHovered
+              ? accentColor
+              : hexToRgba(accentColor, isActive ? 0.55 : 0.45),
+            borderSize: isHovered ? 1.5 : 1,
+            borderRadius: 4,
             paddingLeft: 6,
             paddingRight: 6,
             paddingTop: 2,
             paddingBottom: 2,
           },
-        },
-      ];
+        });
+      }
+
+      return figures;
     },
     createYAxisFigures: ({ chart, overlay, coordinates, bounding, yAxis }) => {
       if (coordinates.length === 0) return [];
@@ -1476,7 +1745,19 @@ export function registerCustomOverlays(): void {
       return [
         {
           type: 'text',
-          ignoreEvent: true,
+          // Allow hover enter/leave on the Y-axis pill to reveal colliding alert labels
+          // without intercepting Y-axis price-scale drag or click interactions.
+          ignoreEvent: [
+            'onClick',
+            'onDoubleClick',
+            'onRightClick',
+            'onPressedMoveStart',
+            'onPressedMoving',
+            'onPressedMoveEnd',
+            'onSelected',
+            'onDeselected',
+            'onMouseMove',
+          ],
           attrs: {
             x,
             y: pillY,
