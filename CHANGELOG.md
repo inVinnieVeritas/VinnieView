@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Unified Demo-Mode Guards:** Updated `src/firebase.ts` and `src/utils/tickerDetails.ts` to use `isDemoMode()` so `VITE_DEFAULT_DEMO_MODE=1` builds never initialize Firebase, run `testConnection`, or persist cached key facts to `localStorage` even when `VINNIEVIEW_IGNORE_FIREBASE_JSON=1` is not set.
 
 ### Changed
+- **Macro Market-Context Strip Refinements:** Added a subtle left-padded `MACRO` label prefix with vertical dividers, ordered `BTC/USD` first (`MACRO | BTC/USD [badge] | SPY  QQQ  GLD  DXY  10Y Yield`), made the `BTC/USD` tile context-aware (active highlight + `Base` badge on BTC spot pairs; compact `vs BTC` 24h relative spread badge on non-BTC tickers computed strictly from client-side quote state with no extra network requests), reserved fixed tile/badge slot widths so `SPY` and the rest of the strip never shift horizontally when switching symbols, and added client unit test coverage.
 - **Social Preview Metadata & Changelog Sync:** Added `og:url`, `og:image`, and `twitter:image` tags in `index.html` pointing to the GitHub Pages deployment and synced `CHANGELOG.md` and `package.json` for `v1.2.2`.
 
 ## [1.2.1] - 2026-12-21
