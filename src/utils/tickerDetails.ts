@@ -1,3 +1,5 @@
+import { isDemoMode } from './demoMode';
+
 export interface DailyCandle {
   timestamp: number; // ms epoch
   open: number;
@@ -795,7 +797,7 @@ export function saveCachedKeyFacts(
           delete store[oldKey];
         }
       }
-      if (new URLSearchParams(window.location.search).get('demo') !== '1') {
+      if (!isDemoMode()) {
         window.localStorage.setItem(KEY_FACTS_STORAGE_KEY, JSON.stringify(store));
       }
     } catch {

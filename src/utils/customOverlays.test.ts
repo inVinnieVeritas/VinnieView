@@ -21,6 +21,7 @@ const {
   computeAvgEntryBadgeX,
   computeFibonacciLevels,
   computeMeasureMetrics,
+  createPriceAlertOverlayExtendData,
   EMOJI_CATEGORIES,
   formatChartAlertBadgeText,
   formatMeasureElapsed,
@@ -546,6 +547,28 @@ describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', (
       ),
       true
     );
+  });
+
+  it('always seeds recreated priceAlertLine overlays with hovered: false so timeframe switches cannot stick labels open', () => {
+    const recreated = createPriceAlertOverlayExtendData({
+      alertId: 'a1',
+      alertType: 'price',
+      condition: 'above',
+      active: true,
+      triggered: false,
+      chartInterval: '1w',
+      note: 'Weekly level',
+    });
+
+    assert.equal(recreated.hovered, false);
+    assert.equal(recreated.chartInterval, '1w');
+
+    // Colliding recreated alerts must remain hidden at rest until genuinely hovered again
+    const candidates = [
+      { id: 'price_alert_a1', y: 200, hovered: recreated.hovered },
+      { id: 'price_alert_a2', y: 210, hovered: false },
+    ];
+    assert.equal(shouldShowAlertOverlayLabel('price_alert_a1', candidates, { paneHeight: 500 }), false);
   });
 });
 

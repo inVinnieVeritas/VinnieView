@@ -1,7 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import type { MacroStripItem, MacroStripResponse } from '../types/trading';
+import { useSymbolQuote } from '../services/quoteStore';
 import { buildDemoMacroStrip } from '../utils/demoMode';
+import { formatSymbolDisplay } from '../utils/market';
+import {
+  computeVsBtcSpread,
+  isBtcMacroSymbol,
+  MACRO_SKELETON_CRYPTO_LABELS,
+  MACRO_SKELETON_TRADITIONAL_LABELS,
+  orderMacroStripItems,
+} from '../utils/macroStrip';
 
 const MACRO_REFRESH_INTERVAL_MS = 60_000;
 
@@ -9,6 +18,8 @@ interface MacroContextStripProps {
   isOpen: boolean;
   demoMode?: boolean;
   activeSymbol: string;
+  activeChangePct?: number | null;
+  isChartActive?: boolean;
   onSelectSymbol: (symbol: string) => void;
   onClose: () => void;
 }
@@ -104,12 +115,12 @@ function MacroSparkline({
   );
 }
 
-const SKELETON_LABELS = ['BTC/USD', 'SPY', 'QQQ', 'GLD', 'DXY', '10Y Yield'];
-
 export function MacroContextStrip({
   isOpen,
   demoMode = false,
   activeSymbol,
+  activeChangePct,
+  isChartActive = true,
   onSelectSymbol,
   onClose,
 }: MacroContextStripProps) {
@@ -117,6 +128,7 @@ export function MacroContextStrip({
     demoMode ? buildDemoMacroStrip() : null
   );
   const [loading, setLoading] = useState(false);
+  const activeQuote = useSymbolQuote(isOpen ? activeSymbol : null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -173,93 +185,216 @@ export function MacroContextStrip({
     };
   }, [isOpen, demoMode]);
 
+  const items = stripData?.items ?? [];
+  const orderedGroups = useMemo(() => orderMacroStripItems(items), [items]);
+
   if (!isOpen) return null;
 
   const normalizedActive = activeSymbol.trim().toUpperCase();
-  const items = stripData?.items ?? [];
+  const isBtcActive = isChartActive && isBtcMacroSymbol(activeSymbol);
+  const btcMacroItem = orderedGroups.crypto.find((item) => item.id === 'BTC') ?? null;
+
+  const matchingStripItem = items.find(
+    (item) => item.chartSymbol !== null && item.chartSymbol.toUpperCase() === normalizedActive
+  );
+
+  const resolvedActiveChangePct =
+    typeof activeChangePct === 'number' && Number.isFinite(activeChangePct)
+      ? activeChangePct
+      : activeQuote && Number.isFinite(activeQuote.changePct)
+        ? activeQuote.changePct
+        : activeQuote && typeof activeQuote.change24h === 'number' && Number.isFinite(activeQuote.change24h)
+          ? activeQuote.change24h
+          : matchingStripItem &&
+              typeof matchingStripItem.changePct === 'number' &&
+              Number.isFinite(matchingStripItem.changePct)
+            ? matchingStripItem.changePct
+            : null;
+
+  const vsBtcSpread = computeVsBtcSpread({
+    activeSymbol,
+    activeChangePct: resolvedActiveChangePct,
+    btcChangePct: btcMacroItem?.changePct ?? null,
+    isChartActive,
+  });
+
+  const renderMacroItem = (item: MacroStripItem) => {
+    const delta = formatMacroDelta(item);
+    const deltaClass =
+      delta.tone === 'up'
+        ? 'text-[#089981]'
+        : delta.tone === 'down'
+          ? 'text-[#f23645]'
+          : 'text-[#5d606b]';
+    const isBtcItem = item.id === 'BTC';
+    const isSelected = isBtcItem
+      ? isBtcActive
+      : isChartActive &&
+        item.chartSymbol !== null &&
+        item.chartSymbol.toUpperCase() === normalizedActive;
+
+    const content = (
+      <>
+        <span
+          className={`text-[11px] font-semibold tracking-tight ${
+            isSelected ? 'text-[#5b8cff]' : 'text-[#9ea3b0]'
+          }`}
+        >
+          {item.label}
+        </span>
+        <span className="font-mono text-xs font-medium text-[#f8fafc] tabular-nums">
+          {formatMacroPrice(item)}
+        </span>
+        <span className={`font-mono text-[11px] font-medium tabular-nums ${deltaClass}`}>
+          {delta.text}
+        </span>
+        <MacroSparkline points={item.sparkline} tone={delta.tone} />
+      </>
+    );
+
+    if (item.chartSymbol) {
+      const buttonClasses = isBtcItem
+        ? `my-[3px] flex h-[28px] shrink-0 items-center gap-2 rounded border px-2.5 transition-colors whitespace-nowrap ${
+            isSelected
+              ? 'border-[#2962ff]/50 bg-[#2962ff]/12 text-white'
+              : 'border-transparent hover:bg-[#161a25]'
+          }`
+        : `flex h-[34px] shrink-0 items-center gap-2 px-3 transition-colors whitespace-nowrap ${
+            isSelected ? 'bg-[#2962ff]/12 text-white' : 'hover:bg-[#161a25]'
+          }`;
+
+      return (
+        <button
+          key={item.id}
+          type="button"
+          data-testid={`macro-strip-item-${item.id.toLowerCase()}`}
+          data-active={isSelected ? 'true' : 'false'}
+          onClick={() => onSelectSymbol(item.chartSymbol!)}
+          title={
+            isBtcItem && isSelected
+              ? `${item.name} — Currently viewing ${formatSymbolDisplay(activeSymbol)}`
+              : `${item.name} — Click to open ${item.chartSymbol} chart`
+          }
+          aria-label={`${item.label} ${formatMacroPrice(item)} ${delta.text}.${
+            isSelected ? ' Currently active chart.' : ' Click to open chart.'
+          }`}
+          className={buttonClasses}
+        >
+          {content}
+        </button>
+      );
+    }
+
+    return (
+      <div
+        key={item.id}
+        data-testid={`macro-strip-item-${item.id.toLowerCase()}`}
+        title={`${item.name} (${item.upstreamSymbol}) — Macro reference`}
+        className="flex h-[34px] shrink-0 cursor-default items-center gap-2 px-3 whitespace-nowrap"
+      >
+        {content}
+      </div>
+    );
+  };
 
   return (
     <section
       data-testid="macro-context-strip"
       aria-label="Macro market context"
-      className="z-30 flex min-h-[34px] shrink-0 items-center justify-between border-b border-[#2a2e39] bg-[#0b0e11] pl-3 select-none"
+      className="z-30 flex min-h-[34px] shrink-0 items-center justify-between border-b border-[#2a2e39] bg-[#0b0e11] pl-4 select-none"
     >
-      <div className="flex min-w-0 flex-1 items-center divide-x divide-[#1e222d] overflow-x-auto no-scrollbar">
-        {items.length === 0 && loading
-          ? SKELETON_LABELS.map((label) => (
-              <div
-                key={label}
-                className="flex h-[34px] shrink-0 items-center gap-2 px-3 whitespace-nowrap"
-              >
-                <span className="text-[11px] font-semibold tracking-tight text-[#787b86]">
-                  {label}
-                </span>
-                <span className="h-3 w-12 animate-pulse rounded bg-[#1e222d]" />
-                <span className="h-3 w-9 animate-pulse rounded bg-[#1e222d]" />
-              </div>
-            ))
-          : items.map((item) => {
-              const delta = formatMacroDelta(item);
-              const deltaClass =
-                delta.tone === 'up'
-                  ? 'text-[#089981]'
-                  : delta.tone === 'down'
-                    ? 'text-[#f23645]'
-                    : 'text-[#5d606b]';
-              const isSelected =
-                item.chartSymbol !== null &&
-                item.chartSymbol.toUpperCase() === normalizedActive;
+      <div className="flex min-w-0 flex-1 items-center overflow-x-auto no-scrollbar">
+        <div
+          data-testid="macro-strip-prefix"
+          className="flex h-[34px] shrink-0 items-center pr-2.5"
+        >
+          <span className="text-[10px] font-semibold tracking-[0.12em] text-[#5d606b] uppercase">
+            MACRO
+          </span>
+        </div>
+        <span className="h-4 w-px shrink-0 bg-[#2a2e39]/80" aria-hidden="true" />
 
-              const content = (
-                <>
-                  <span
-                    className={`text-[11px] font-semibold tracking-tight ${
-                      isSelected ? 'text-[#5b8cff]' : 'text-[#9ea3b0]'
-                    }`}
-                  >
-                    {item.label}
-                  </span>
-                  <span className="font-mono text-xs font-medium text-[#f8fafc] tabular-nums">
-                    {formatMacroPrice(item)}
-                  </span>
-                  <span className={`font-mono text-[11px] font-medium tabular-nums ${deltaClass}`}>
-                    {delta.text}
-                  </span>
-                  <MacroSparkline points={item.sparkline} tone={delta.tone} />
-                </>
-              );
-
-              if (item.chartSymbol) {
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    data-testid={`macro-strip-item-${item.id.toLowerCase()}`}
-                    onClick={() => onSelectSymbol(item.chartSymbol!)}
-                    title={`${item.name} — Click to open ${item.chartSymbol} chart`}
-                    aria-label={`${item.label} ${formatMacroPrice(item)} ${delta.text}. Click to open chart.`}
-                    className={`flex h-[34px] shrink-0 items-center gap-2 px-3 transition-colors whitespace-nowrap ${
-                      isSelected
-                        ? 'bg-[#2962ff]/12 text-white'
-                        : 'hover:bg-[#161a25]'
-                    }`}
-                  >
-                    {content}
-                  </button>
-                );
-              }
-
-              return (
+        {items.length === 0 && loading ? (
+          <>
+            <div className="flex shrink-0 items-center gap-1.5 pl-1.5 pr-1">
+              {MACRO_SKELETON_CRYPTO_LABELS.map((label) => (
                 <div
-                  key={item.id}
-                  data-testid={`macro-strip-item-${item.id.toLowerCase()}`}
-                  title={`${item.name} (${item.upstreamSymbol}) — Macro reference`}
-                  className="flex h-[34px] shrink-0 cursor-default items-center gap-2 px-3 whitespace-nowrap"
+                  key={label}
+                  className="flex h-[34px] shrink-0 items-center gap-2 px-2.5 whitespace-nowrap"
                 >
-                  {content}
+                  <span className="text-[11px] font-semibold tracking-tight text-[#787b86]">
+                    {label}
+                  </span>
+                  <span className="h-3 w-12 animate-pulse rounded bg-[#1e222d]" />
+                  <span className="h-3 w-9 animate-pulse rounded bg-[#1e222d]" />
                 </div>
-              );
-            })}
+              ))}
+              <div className="flex w-[104px] shrink-0 items-center" aria-hidden="true" />
+            </div>
+            <span className="mx-1 h-4 w-px shrink-0 bg-[#2a2e39]/80" aria-hidden="true" />
+            <div className="flex shrink-0 items-center divide-x divide-[#1e222d]">
+              {MACRO_SKELETON_TRADITIONAL_LABELS.map((label) => (
+                <div
+                  key={label}
+                  className="flex h-[34px] shrink-0 items-center gap-2 px-3 whitespace-nowrap"
+                >
+                  <span className="text-[11px] font-semibold tracking-tight text-[#787b86]">
+                    {label}
+                  </span>
+                  <span className="h-3 w-12 animate-pulse rounded bg-[#1e222d]" />
+                  <span className="h-3 w-9 animate-pulse rounded bg-[#1e222d]" />
+                </div>
+              ))}
+            </div>
+          </>
+        ) : (
+          <>
+            {orderedGroups.crypto.length > 0 && (
+              <>
+                <div className="flex shrink-0 items-center gap-1.5 pl-1.5 pr-1">
+                  {orderedGroups.crypto.map(renderMacroItem)}
+                  <div
+                    data-testid="macro-strip-btc-context-slot"
+                    className="flex w-[104px] shrink-0 items-center justify-start"
+                  >
+                    {isBtcActive ? (
+                      <span
+                        data-testid="macro-strip-btc-base-badge"
+                        title="Active chart is the BTC macro benchmark"
+                        className="inline-flex shrink-0 items-center rounded border border-[#2a2e39] bg-[#161a25] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#787b86] whitespace-nowrap"
+                      >
+                        Base
+                      </span>
+                    ) : vsBtcSpread ? (
+                      <span
+                        data-testid="macro-strip-vs-btc-badge"
+                        title={`${formatSymbolDisplay(activeSymbol)} 24h change relative to BTC`}
+                        className={`inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums whitespace-nowrap ${
+                          vsBtcSpread.tone === 'up'
+                            ? 'border-[#089981]/30 bg-[#089981]/10 text-[#26a69a]'
+                            : vsBtcSpread.tone === 'down'
+                              ? 'border-[#f23645]/30 bg-[#f23645]/10 text-[#ef5350]'
+                              : 'border-[#2a2e39] bg-[#161a25] text-[#868993]'
+                        }`}
+                      >
+                        {vsBtcSpread.text}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+                <span
+                  data-testid="macro-strip-btc-divider"
+                  className="mx-1 h-4 w-px shrink-0 bg-[#2a2e39]/80"
+                  aria-hidden="true"
+                />
+              </>
+            )}
+
+            <div className="flex shrink-0 items-center divide-x divide-[#1e222d] pr-2">
+              {orderedGroups.traditional.map(renderMacroItem)}
+            </div>
+          </>
+        )}
       </div>
 
       <button
@@ -275,3 +410,4 @@ export function MacroContextStrip({
     </section>
   );
 }
+

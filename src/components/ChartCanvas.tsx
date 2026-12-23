@@ -53,6 +53,7 @@ import {
 import { registerCustomIndicators } from '../utils/customIndicators';
 import {
   registerCustomOverlays,
+  createPriceAlertOverlayExtendData,
   type AvgEntryOverlayData,
   type PriceAlertOverlayData,
 } from '../utils/customOverlays';
@@ -3567,6 +3568,7 @@ export const ChartCanvas = React.memo(
 
     useEffect(() => {
       setSelectedEmaLine(null);
+      hoveredAlertOverlayIdRef.current = null;
     }, [interval]);
 
     useEffect(() => {
@@ -3595,6 +3597,7 @@ export const ChartCanvas = React.memo(
       if (!chart || loadingBars || barCount === 0) return;
       if (draggingAlertIdRef.current) return;
 
+      hoveredAlertOverlayIdRef.current = null;
       chart.removeOverlay({ groupId: PRICE_ALERTS_GROUP });
 
       const loadedBars = chart.getDataList();
@@ -3640,20 +3643,19 @@ export const ChartCanvas = React.memo(
         if (!Number.isFinite(displayPrice) || displayPrice <= 0) continue;
         const isTriggered = !alert.active && alert.triggeredAt !== null;
         const overlayId = `price_alert_${alert.id}`;
-        const extendData: PriceAlertOverlayData = {
+        const extendData: PriceAlertOverlayData = createPriceAlertOverlayExtendData({
           alertId: alert.id,
           alertType: isEma ? 'ema' : 'price',
           condition: alert.condition,
           active: alert.active,
           triggered: isTriggered,
-          hovered: hoveredAlertOverlayIdRef.current === overlayId,
           emaPeriod: isEma ? alert.emaPeriod ?? DEFAULT_EMA_ALERT_PERIOD : undefined,
           emaTimeframe: isEma ? alert.emaTimeframe ?? DEFAULT_EMA_ALERT_TIMEFRAME : undefined,
           emaTriggerOn: isEma ? alert.emaTriggerOn ?? 'candle_close' : undefined,
           withinPct: isEma ? alert.withinPct : undefined,
           chartInterval: interval,
           note: alert.note,
-        };
+        });
 
         const setOverlayHovered = (targetChart: Chart, targetId: string, hovered: boolean) => {
           const matches = targetChart.getOverlays({ id: targetId });

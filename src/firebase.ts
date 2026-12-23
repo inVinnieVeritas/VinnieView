@@ -18,16 +18,22 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import rawFirebaseAppletConfig from 'virtual:firebase-config';
+import { isDemoMode } from './utils/demoMode';
 import {
   resolveFirebaseClientConfig,
   type FirebaseClientConfig,
   type FirebaseConfigSource,
 } from './utils/firebaseConfig';
 
-const resolvedFirebase = resolveFirebaseClientConfig(
-  import.meta.env,
-  rawFirebaseAppletConfig
-);
+const demoModeActive = isDemoMode();
+
+const resolvedFirebase = demoModeActive
+  ? {
+      config: null,
+      isConfigured: false,
+      source: 'none' as FirebaseConfigSource,
+    }
+  : resolveFirebaseClientConfig(import.meta.env, rawFirebaseAppletConfig);
 
 export const isFirebaseConfigured: boolean = resolvedFirebase.isConfigured;
 export const firebaseConfigSource: FirebaseConfigSource = resolvedFirebase.source;
@@ -189,17 +195,8 @@ export async function signOutUser(): Promise<void> {
   await firebaseSignOut(auth);
 }
 
-function isDemoUrlActive(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return new URLSearchParams(window.location.search).get('demo') === '1';
-  } catch {
-    return false;
-  }
-}
-
 async function testConnection(): Promise<void> {
-  if (!db || isDemoUrlActive()) return;
+  if (!db || isDemoMode()) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -213,6 +210,6 @@ async function testConnection(): Promise<void> {
   }
 }
 
-if (isFirebaseConfigured) {
+if (isFirebaseConfigured && !isDemoMode()) {
   void testConnection();
 }

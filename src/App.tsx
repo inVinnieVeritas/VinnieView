@@ -4000,6 +4000,7 @@ function VinnieViewApp() {
           isOpen={macroStripOpen}
           demoMode={demoMode}
           activeSymbol={workspace.activeSymbol}
+          isChartActive={showChartWorkspace}
           onSelectSymbol={(sym) => {
             setPortfolioOpen(false);
             setMobileTab('chart');

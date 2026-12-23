@@ -4,6 +4,38 @@ All notable changes to **VinnieView** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-22
+
+### Fixed
+- **Chart Alert Hover Reset:** Cleared `hoveredAlertOverlayIdRef` on timeframe (`interval`) switches and before recreating `PRICE_ALERTS_GROUP` overlays (always seeding recreated alert overlays with `hovered: false`), preventing hovered alert labels from sticking open outside KLineCharts' active hover tracker.
+- **Unified Demo-Mode Guards:** Updated `src/firebase.ts` and `src/utils/tickerDetails.ts` to use `isDemoMode()` so `VITE_DEFAULT_DEMO_MODE=1` builds never initialize Firebase, run `testConnection`, or persist cached key facts to `localStorage` even when `VINNIEVIEW_IGNORE_FIREBASE_JSON=1` is not set.
+
+### Changed
+- **Social Preview Metadata & Changelog Sync:** Added `og:url`, `og:image`, and `twitter:image` tags in `index.html` pointing to the GitHub Pages deployment and synced `CHANGELOG.md` and `package.json` for `v1.2.2`.
+
+## [1.2.1] - 2026-12-21
+
+### Added
+- **Static GitHub Pages Demo Deployment:** Added `.github/workflows/pages.yml` and optional build-time flags (`VITE_BASE_PATH`, `VITE_DEFAULT_DEMO_MODE=1`, `VINNIEVIEW_IGNORE_FIREBASE_JSON=1`) with subpath-safe asset paths and `dist/404.html` SPA fallback, while keeping standard local/server builds unchanged.
+
+### Changed
+- **Chart-First & Macro-On Defaults:** Opened VinnieView on the **Chart** view by default (desktop and mobile) with the **Macro Market-Context Strip** enabled by default unless explicitly toggled off in `localStorage` (`vv_macro_strip_open`).
+- **Documentation:** Updated `README.md` with the live GitHub Pages demo URL (`https://invinnieveritas.github.io/VinnieView/`), static deployment notes, and feature coverage.
+
+### Fixed
+- **On-Chart Alert Label Clutter:** Anchored `priceAlertLine` text badges to the left edge of the chart pane inside compact dark pills, suppressed resting labels that collide vertically (`< 20px`) with other visible alert lines or left-side drawing labels (`<= 180px`), and revealed full labels cleanly on hover.
+- **Pages CI Build Compatibility:** Declared `react-is` (`^19.0.1`) directly in `package.json` matching `react` (`^19.0.1`) and passed `--legacy-peer-deps` in `.github/workflows/pages.yml` so Recharts resolves cleanly under Vite 8 / Rolldown.
+
+## [1.2.0] - 2026-12-20
+
+### Added
+- **Macro Market-Context Strip:** Added a collapsible cross-asset macro strip (`BTC/USD`, `SPY`, `QQQ`, `GLD`, `DXY`, and `10Y Yield` in `bps`) backed by `GET /api/macro/strip` with compact sparklines, click-to-chart navigation, and demo-mode simulation.
+- **Portfolio Multi-Benchmark Overlays & Risk Metrics:** Added multi-select benchmark curves (`BTC`, `SPY`, `QQQ`, `GLD`), primary `Alpha/Beta vs` selector, and risk/return metrics (`Period Return`, `YTD Return`, `Alpha`, `Beta`, `Max Drawdown`, and annualized `Sharpe` at a `4.25%` fixed risk-free rate).
+- **Fresh-Clone Firebase Fallback & Modular Server Decomposition:** Added graceful unconfigured fresh-clone fallback with a one-click **Launch Demo** banner and extracted backend logic into focused, offline-tested `server/*` modules.
+
+### Fixed
+- **Right Y-Axis Pill Clamping & Spacing:** Resolved right Y-axis pill overlap near the bottom edge of the price scale and aligned Macro Strip left padding with the Top Bar.
+
 ## [1.1.0] - 2026-12-19
 
 ### Added
@@ -16,7 +48,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added a compact live feed status dot in `TopBar` next to Save Status (hidden in `?demo=1` Demo Mode) backed by `src/services/feedStatus.ts`, displaying `Live`, `Reconnecting`, or `Stale` status tooltips.
   - Clicking the indicator triggers a debounced (`2.5s`) manual reconnect for active Binance/OKX streams while ignoring clicks during active reconnection and never marking polling-only views (stocks, futures, DEX) as `stale`.
 - **Licensing & Financial Disclaimer:**
-  - Added a root MIT `LICENSE` (`Copyright (c) 2026 Vincent Vanderveken`) and a concise financial/informational disclaimer section in `README.md`.
+  - Added a root `LICENSE` (`Non-Commercial Distribution License (Internal Business Use Permitted)`, `Copyright (c) 2026 Vincent Vanderveken`) and a concise financial/informational disclaimer section in `README.md`.
 
 ### Changed / Reliability
 - **Phase 2 Performance & Rendering Optimizations:**

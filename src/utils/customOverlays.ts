@@ -149,6 +149,20 @@ export interface PriceAlertOverlayData {
   note?: string;
 }
 
+/**
+ * Builds fresh extendData for a `priceAlertLine` overlay, always initializing `hovered: false`
+ * so overlays recreated on timeframe switch or alert list updates never inherit a stale
+ * hovered state outside KLineCharts' active hover tracker.
+ */
+export function createPriceAlertOverlayExtendData(
+  data: Omit<PriceAlertOverlayData, 'hovered'>
+): PriceAlertOverlayData {
+  return {
+    ...data,
+    hovered: false,
+  };
+}
+
 export function formatChartAlertBadgeText(
   data: Pick<
     PriceAlertOverlayData,
