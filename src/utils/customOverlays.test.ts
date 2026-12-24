@@ -18,13 +18,20 @@ const {
   ALERT_LABEL_LEFT_MARGIN_PX,
   ALERT_LABEL_LEFT_ZONE_WIDTH_PX,
   ALERT_LABEL_MIN_VERTICAL_GAP_PX,
+  blendHexColors,
+  buildSecondaryYAxisPillStyle,
   computeAvgEntryBadgeX,
   computeFibonacciLevels,
+  computeLivePriceTagGeometry,
   computeMeasureMetrics,
   createPriceAlertOverlayExtendData,
   EMOJI_CATEGORIES,
   formatChartAlertBadgeText,
   formatMeasureElapsed,
+  LIVE_PRICE_OVERLAY_Z_LEVEL,
+  LIVE_PRICE_TAG_BORDER_SIZE,
+  resolveLivePriceDirectionColor,
+  SECONDARY_Y_AXIS_PILL_BG_BASE,
   shouldShowAlertOverlayLabel,
 } = await import('./customOverlays');
 
@@ -570,6 +577,66 @@ describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', (
     ];
     assert.equal(shouldShowAlertOverlayLabel('price_alert_a1', candidates, { paneHeight: 500 }), false);
   });
+
+  it('styles secondary Y-axis pills as dark-themed outlined badges with stroke_fill and readable hover contrast', () => {
+    const resting = buildSecondaryYAxisPillStyle('#f59e0b');
+    assert.equal(resting.style, 'stroke_fill');
+    assert.equal(resting.borderSize, 1);
+    assert.equal(resting.borderColor, '#f59e0b');
+    assert.equal(resting.backgroundColor, blendHexColors('#f59e0b', SECONDARY_Y_AXIS_PILL_BG_BASE, 0.18));
+    assert.notEqual(resting.backgroundColor, '#f59e0b');
+    assert.equal(resting.color, blendHexColors('#ffffff', '#f59e0b', 0.62));
+    assert.equal(resting.weight, '600');
+
+    const hovered = buildSecondaryYAxisPillStyle('#f59e0b', { hovered: true });
+    assert.equal(hovered.style, 'stroke_fill');
+    assert.equal(hovered.color, '#ffffff');
+    assert.equal(hovered.weight, '700');
+    assert.equal(hovered.backgroundColor, blendHexColors('#f59e0b', SECONDARY_Y_AXIS_PILL_BG_BASE, 0.3));
+
+    const muted = buildSecondaryYAxisPillStyle('#64748b', { muted: true });
+    assert.equal(muted.style, 'stroke_fill');
+    assert.equal(muted.borderColor, '#475569');
+    assert.equal(muted.color, '#cbd5e1');
+  });
+
+  it('elevates livePriceTag above hovered overlays with unified border geometry and a left-pointing notch', () => {
+    // Must exceed KLineCharts hover promotion (Number.MAX_SAFE_INTEGER) so no secondary pill paints over it
+    assert.ok(Number.isFinite(LIVE_PRICE_OVERLAY_Z_LEVEL));
+    assert.ok(LIVE_PRICE_OVERLAY_Z_LEVEL > Number.MAX_SAFE_INTEGER);
+    assert.equal(LIVE_PRICE_TAG_BORDER_SIZE, 1.5);
+
+    const withCountdown = computeLivePriceTagGeometry({
+      priceY: 250,
+      axisWidth: 78,
+      isFromZero: true,
+      hasCountdown: true,
+    });
+    assert.equal(withCountdown.priceCenterY, 250);
+    assert.equal(withCountdown.outerTop, 238.5); // 250 - 10 - 1.5
+    assert.equal(withCountdown.outerBottom, 275.5); // 250 + 10 + 14 + 1.5
+    assert.ok(withCountdown.notchTipX < withCountdown.bodyLeft);
+    assert.equal(withCountdown.textAlign, 'left');
+    assert.ok(withCountdown.countdownCenterY !== null && withCountdown.countdownCenterY > 250);
+
+    const leftAxisNoCountdown = computeLivePriceTagGeometry({
+      priceY: 250,
+      axisWidth: 78,
+      isFromZero: false,
+      hasCountdown: false,
+    });
+    assert.equal(leftAxisNoCountdown.outerTop, 238.5);
+    assert.equal(leftAxisNoCountdown.outerBottom, 261.5); // 250 + 10 + 1.5
+    assert.ok(leftAxisNoCountdown.notchTipX > leftAxisNoCountdown.bodyRight);
+    assert.equal(leftAxisNoCountdown.textAlign, 'right');
+    assert.equal(leftAxisNoCountdown.countdownCenterY, null);
+
+    // Directional fill matches candle up / down / flat polarity
+    assert.equal(resolveLivePriceDirectionColor({ open: 100, close: 105 }), '#089981');
+    assert.equal(resolveLivePriceDirectionColor({ open: 100, close: 95 }), '#f23645');
+    assert.equal(resolveLivePriceDirectionColor({ open: 100, close: 100 }), '#787b86');
+  });
 });
+
 
 

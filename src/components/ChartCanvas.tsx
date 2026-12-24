@@ -52,9 +52,12 @@ import {
 } from '../utils/emaHitTest';
 import { registerCustomIndicators } from '../utils/customIndicators';
 import {
+  LIVE_PRICE_OVERLAY_Z_LEVEL,
+  LIVE_PRICE_TAG_BORDER_SIZE,
   registerCustomOverlays,
   createPriceAlertOverlayExtendData,
   type AvgEntryOverlayData,
+  type LivePriceTagExtendData,
   type PriceAlertOverlayData,
 } from '../utils/customOverlays';
 import type { ChartPositionMatch } from '../utils/portfolio';
@@ -159,6 +162,8 @@ const USER_DRAWINGS_GROUP = 'user_drawings';
 const MEASURE_GROUP = 'temporary_measure';
 const PRICE_ALERTS_GROUP = 'price_alerts';
 const POSITION_OVERLAY_GROUP = 'portfolio_position';
+const LIVE_PRICE_OVERLAY_GROUP = 'live_price_tag';
+const LIVE_PRICE_OVERLAY_ID = 'live_price_tag_overlay';
 const BINANCE_PAGE_LIMIT = 1000;
 
 function isHtmlStickerDrawing(name: string | undefined): boolean {
@@ -455,20 +460,27 @@ function buildChartStyles(
           line: {
             show: true,
             style: 'dashed',
-            dashedValue: [4, 4],
-            size: 1,
+            dashedValue: [5, 3],
+            size: 1.5,
           },
+          // Visible live price + countdown badge is drawn on top of all overlay pills via
+          // the isolated `livePriceTag` overlay (`zLevel: LIVE_PRICE_OVERLAY_Z_LEVEL`).
+          // Keeping `text.show: true` with matching font/padding/border metrics preserves
+          // KLineCharts' Y-axis auto-width sizing and `computeLivePriceExclusionBox()`.
           text: {
             show: true,
-            size: 11,
-            paddingLeft: 5,
-            paddingRight: 5,
-            paddingTop: 3,
-            paddingBottom: 3,
-            color: '#ffffff',
+            size: 12,
+            paddingLeft: 10,
+            paddingRight: 6,
+            paddingTop: 4,
+            paddingBottom: 4,
+            color: 'transparent',
+            backgroundColor: 'transparent',
+            borderColor: 'transparent',
+            borderSize: LIVE_PRICE_TAG_BORDER_SIZE,
             family: 'JetBrains Mono, monospace',
-            weight: '500',
-            borderRadius: 2,
+            weight: '700',
+            borderRadius: 3,
           },
           extendTexts: [
             {
@@ -476,15 +488,17 @@ function buildChartStyles(
               position: 'below_price',
               updateInterval: 1000,
               size: 10,
-              paddingLeft: 5,
-              paddingRight: 5,
+              paddingLeft: 10,
+              paddingRight: 6,
               paddingTop: 1,
               paddingBottom: 3,
-              color: '#ffffff',
+              color: 'transparent',
+              backgroundColor: 'transparent',
+              borderColor: 'transparent',
+              borderSize: 0,
               family: 'JetBrains Mono, monospace',
-              weight: '500',
+              weight: '600',
               borderRadius: 2,
-              backgroundColor: null,
             },
           ],
         },
@@ -3780,6 +3794,61 @@ export const ChartCanvas = React.memo(
       loadingBars,
       pricePrecision,
     ]);
+
+    // Render top-z-order Live Current Price Tag in isolated LIVE_PRICE_OVERLAY_GROUP so it
+    // always sits above horizontal drawing, alert, and Avg Entry pills on the right Y-axis.
+    useEffect(() => {
+      const chart = chartRef.current;
+      if (!chart) return;
+
+      const stockMode = isStockSymbol(symbol);
+      const nextExtendData: LivePriceTagExtendData = {
+        interval,
+        isStock: stockMode,
+        tick: Date.now(),
+      };
+
+      const existing = chart.getOverlays({ id: LIVE_PRICE_OVERLAY_ID });
+      if (Array.isArray(existing) && existing.length > 0) {
+        chart.overrideOverlay({
+          id: LIVE_PRICE_OVERLAY_ID,
+          zLevel: LIVE_PRICE_OVERLAY_Z_LEVEL,
+          visible: !loadingBars && barCount > 0,
+          extendData: nextExtendData,
+        });
+      } else {
+        chart.createOverlay({
+          id: LIVE_PRICE_OVERLAY_ID,
+          name: 'livePriceTag',
+          groupId: LIVE_PRICE_OVERLAY_GROUP,
+          lock: true,
+          visible: !loadingBars && barCount > 0,
+          zLevel: LIVE_PRICE_OVERLAY_Z_LEVEL,
+          points: [{ value: 0 }],
+          extendData: nextExtendData,
+        });
+      }
+
+      if (stockMode || loadingBars || barCount === 0) {
+        return;
+      }
+
+      const timer = window.setInterval(() => {
+        if (chartRef.current !== chart) return;
+        chart.overrideOverlay({
+          id: LIVE_PRICE_OVERLAY_ID,
+          extendData: {
+            interval: intervalRef.current,
+            isStock: isStockSymbol(symbolRef.current),
+            tick: Date.now(),
+          },
+        });
+      }, 1000);
+
+      return () => {
+        window.clearInterval(timer);
+      };
+    }, [symbol, interval, barCount, loadingBars, pricePrecision, percentageScale]);
 
     const selectedChartAlert = selectedAlertId
       ? symbolAlerts.find((a) => a.id === selectedAlertId) ?? null

@@ -366,4 +366,109 @@ describe('Right-axis Y-axis price pill collision avoidance', () => {
     // Off-screen level stays untouched at its off-screen rawY (never clamped onto bottom edge)
     assert.equal(yOffscreen, convertToPixel(32500));
   });
+
+  it('protects the elevated 1.5px-bordered live price tag + countdown on compressed 1W charts and never displaces livePriceTag itself', () => {
+    assert.equal(Y_AXIS_PILL_OVERLAY_NAMES.has('livePriceTag'), false);
+
+    const elevatedPriceMarkStyle: PriceMarkStyleLike = {
+      show: true,
+      last: {
+        show: true,
+        text: {
+          show: true,
+          size: 12,
+          paddingTop: 4,
+          paddingBottom: 4,
+          borderSize: 1.5,
+        },
+        extendTexts: [
+          {
+            show: true,
+            position: 'below_price',
+            size: 10,
+            paddingTop: 1,
+            paddingBottom: 3,
+            borderSize: 0,
+          },
+        ],
+      },
+    };
+
+    const withCountdown = computeLivePriceExclusionBox({
+      priceY: 250,
+      lastPrice: 68500,
+      priceMarkStyle: elevatedPriceMarkStyle,
+      hasCountdownText: true,
+    });
+    assert.deepEqual(withCountdown, {
+      top: 238.5, // 250 - 6 - 4 - 1.5
+      bottom: 275.5, // 250 + 6 + 4 + 1.5 + 14
+      anchorPrice: 68500,
+    });
+
+    const withoutCountdown = computeLivePriceExclusionBox({
+      priceY: 250,
+      lastPrice: 68500,
+      priceMarkStyle: elevatedPriceMarkStyle,
+      hasCountdownText: false,
+    });
+    assert.deepEqual(withoutCountdown, {
+      top: 238.5,
+      bottom: 261.5,
+      anchorPrice: 68500,
+    });
+
+    // Simulate a compressed 1W chart with livePriceTag, drawing, alert, and Avg Entry all within a few pixels of spot
+    const nowMs = Date.UTC(2026, 0, 10, 12, 30, 0);
+    const barOpenMs = Date.UTC(2026, 0, 5, 0, 0, 0);
+    const toY = (price: number) => 250 + (68500 - price) * 0.005;
+    const overlays = [
+      { id: 'live_price_tag_overlay', name: 'livePriceTag', visible: true, points: [{ value: 0 }] },
+      { id: 'draw_above', name: 'horizontalStraightLine', visible: true, points: [{ value: 69200 }] },
+      { id: 'alert_below', name: 'priceAlertLine', visible: true, points: [{ value: 67800 }] },
+      { id: 'avg_entry', name: 'avgEntryLine', visible: true, points: [{ value: 66900 }] },
+    ];
+    const chart = {
+      getDataList: () => [{ close: 68500, timestamp: barOpenMs }],
+      getOverlays: () => overlays,
+      getStyles: () => ({ candle: { priceMark: elevatedPriceMarkStyle } }),
+      getSymbol: () => ({ ticker: 'BTCUSDT' }),
+      getPeriod: () => ({ span: 1, type: 'week' }),
+    };
+    const yAxis = { convertToPixel: toY, convertToNicePixel: toY };
+
+    const yDrawAbove = resolveChartYAxisPillY({
+      chart,
+      yAxis,
+      overlay: overlays[1],
+      rawY: toY(69200),
+      paneHeight: 500,
+      nowMs,
+    });
+    const yAlertBelow = resolveChartYAxisPillY({
+      chart,
+      yAxis,
+      overlay: overlays[2],
+      rawY: toY(67800),
+      paneHeight: 500,
+      nowMs,
+    });
+    const yAvgEntry = resolveChartYAxisPillY({
+      chart,
+      yAxis,
+      overlay: overlays[3],
+      rawY: toY(66900),
+      paneHeight: 500,
+      nowMs,
+    });
+
+    const half = DEFAULT_Y_AXIS_PILL_HEIGHT / 2; // 9.5
+    // Drawing above spot stays strictly clear of the 1.5px white top border of the live price badge
+    assert.ok(yDrawAbove + half <= withCountdown!.top - DEFAULT_Y_AXIS_PILL_GAP + 1e-6);
+    // Alert below spot stays strictly clear of the live price + countdown bottom border
+    assert.ok(yAlertBelow - half >= withCountdown!.bottom + DEFAULT_Y_AXIS_PILL_GAP - 1e-6);
+    // Avg Entry stacks cleanly below the displaced alert without colliding
+    assert.ok(yAvgEntry - yAlertBelow >= DEFAULT_Y_AXIS_PILL_HEIGHT + DEFAULT_Y_AXIS_PILL_GAP - 1e-6);
+  });
 });
+

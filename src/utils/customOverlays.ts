@@ -6,7 +6,7 @@ import type {
   PriceAlertCondition,
   TimeframeInterval,
 } from '../types/trading';
-import { isLightHexColor, resolveHorizontalLineLabel } from './chartChrome';
+import { computeCandleCloseCountdown, resolveHorizontalLineLabel } from './chartChrome';
 import {
   getChartMarkerCanvasImage,
   getChartMarkerIconDefinition,
@@ -14,9 +14,9 @@ import {
 } from './chartMarkerIcons';
 import { formatTimeframeBadge } from './cronAlerts';
 import { isDemoMode } from './demoMode';
-import { formatPrice, getCurrencySymbol } from './market';
+import { formatPrice, getCurrencySymbol, isStockSymbol } from './market';
 import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
-import { resolveChartYAxisPillY } from './yAxisPillLayout';
+import { periodToTimeframeInterval, resolveChartYAxisPillY } from './yAxisPillLayout';
 
 export interface AvgEntryOverlayData {
   avgBuyPrice: number;
@@ -426,6 +426,248 @@ function hexToRgba(hex: string, alpha: number): string {
   const g = parseInt(clean.slice(3, 5), 16);
   const b = parseInt(clean.slice(5, 7), 16);
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+export const SECONDARY_Y_AXIS_PILL_BG_BASE = '#131722';
+export const LIVE_PRICE_OVERLAY_Z_LEVEL = 1e20;
+export const LIVE_PRICE_TAG_BORDER_SIZE = 1.5;
+export const LIVE_PRICE_TAG_BORDER_COLOR = 'rgba(255, 255, 255, 0.95)';
+
+export interface SecondaryYAxisPillStyle {
+  style: 'stroke_fill';
+  color: string;
+  size: number;
+  weight: string;
+  family: string;
+  backgroundColor: string;
+  borderColor: string;
+  borderSize: number;
+  borderRadius: number;
+  paddingLeft: number;
+  paddingRight: number;
+  paddingTop: number;
+  paddingBottom: number;
+}
+
+export interface LivePriceTagExtendData {
+  interval?: TimeframeInterval;
+  isStock?: boolean;
+  tick?: number;
+}
+
+function normalizeSixDigitHex(hex: string, fallback = '#2962ff'): string {
+  const trimmed = typeof hex === 'string' ? hex.trim() : '';
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const r = trimmed[1];
+    const g = trimmed[2];
+    const b = trimmed[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return fallback;
+}
+
+/**
+ * Linearly blends `foregroundHex` over `backgroundHex` by `ratio` (0..1),
+ * returning an opaque `#rrggbb` hex string so Y-axis pills cleanly mask
+ * underlying axis tick numbers while maintaining a subtle color tint.
+ */
+export function blendHexColors(
+  foregroundHex: string,
+  backgroundHex: string,
+  ratio: number
+): string {
+  const fg = normalizeSixDigitHex(foregroundHex);
+  const bg = normalizeSixDigitHex(backgroundHex, SECONDARY_Y_AXIS_PILL_BG_BASE);
+  const t = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
+
+  const fgR = parseInt(fg.slice(1, 3), 16);
+  const fgG = parseInt(fg.slice(3, 5), 16);
+  const fgB = parseInt(fg.slice(5, 7), 16);
+
+  const bgR = parseInt(bg.slice(1, 3), 16);
+  const bgG = parseInt(bg.slice(3, 5), 16);
+  const bgB = parseInt(bg.slice(5, 7), 16);
+
+  const r = Math.round(bgR + (fgR - bgR) * t);
+  const g = Math.round(bgG + (fgG - bgG) * t);
+  const b = Math.round(bgB + (fgB - bgB) * t);
+
+  const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+/**
+ * Builds the demoted dark-themed outlined pill style used by all secondary
+ * right Y-axis level badges (horizontal drawings, price/EMA alerts, and
+ * Avg Entry) so the solid live current price tag remains the single primary
+ * focal anchor on the price scale.
+ */
+export function buildSecondaryYAxisPillStyle(
+  accentColor: string,
+  options?: { hovered?: boolean; muted?: boolean }
+): SecondaryYAxisPillStyle {
+  const hovered = Boolean(options?.hovered);
+  const muted = Boolean(options?.muted);
+  const accent = normalizeSixDigitHex(accentColor, '#64748b');
+
+  const backgroundColor = muted
+    ? blendHexColors('#64748b', SECONDARY_Y_AXIS_PILL_BG_BASE, hovered ? 0.24 : 0.12)
+    : blendHexColors(accent, SECONDARY_Y_AXIS_PILL_BG_BASE, hovered ? 0.3 : 0.18);
+
+  const borderColor = muted
+    ? hovered
+      ? '#94a3b8'
+      : '#475569'
+    : hovered
+      ? blendHexColors('#ffffff', accent, 0.22)
+      : accent;
+
+  const color = muted
+    ? hovered
+      ? '#f8fafc'
+      : '#cbd5e1'
+    : hovered
+      ? '#ffffff'
+      : blendHexColors('#ffffff', accent, 0.62);
+
+  return {
+    style: 'stroke_fill',
+    color,
+    size: 11,
+    weight: hovered ? '700' : '600',
+    family: 'JetBrains Mono, monospace',
+    backgroundColor,
+    borderColor,
+    borderSize: 1,
+    borderRadius: 2,
+    paddingLeft: 5,
+    paddingRight: 5,
+    paddingTop: 3,
+    paddingBottom: 3,
+  };
+}
+
+export function resolveLivePriceDirectionColor(
+  lastBar: { open: number; close: number },
+  prevBar?: { close: number } | null,
+  styles?: {
+    upColor?: string;
+    downColor?: string;
+    noChangeColor?: string;
+    compareRule?: string;
+  }
+): string {
+  const upColor = styles?.upColor || '#089981';
+  const downColor = styles?.downColor || '#f23645';
+  const noChangeColor = styles?.noChangeColor || '#787b86';
+  const compareRule = styles?.compareRule || 'current_open';
+  const comparePrice =
+    compareRule === 'current_open'
+      ? lastBar.open
+      : typeof prevBar?.close === 'number' && Number.isFinite(prevBar.close)
+        ? prevBar.close
+        : lastBar.close;
+
+  if (lastBar.close > comparePrice) return upColor;
+  if (lastBar.close < comparePrice) return downColor;
+  return noChangeColor;
+}
+
+export interface LivePriceTagGeometry {
+  top: number;
+  bottom: number;
+  bodyLeft: number;
+  bodyRight: number;
+  notchTipX: number;
+  notchBaseX: number;
+  notchHalfHeight: number;
+  priceCenterY: number;
+  countdownCenterY: number | null;
+  textX: number;
+  textAlign: 'left' | 'right';
+  radius: number;
+  borderSize: number;
+  outerTop: number;
+  outerBottom: number;
+}
+
+/**
+ * Computes the unified geometry for the elevated live current price tag
+ * (price row + optional candle countdown row + left-pointing notch) anchored
+ * at the exact live `priceY` coordinate.
+ */
+export function computeLivePriceTagGeometry(params: {
+  priceY: number;
+  axisWidth: number;
+  isFromZero: boolean;
+  hasCountdown: boolean;
+  borderSize?: number;
+  notchSize?: number;
+}): LivePriceTagGeometry {
+  const { priceY, axisWidth, isFromZero, hasCountdown } = params;
+  const borderSize =
+    typeof params.borderSize === 'number' && Number.isFinite(params.borderSize)
+      ? params.borderSize
+      : LIVE_PRICE_TAG_BORDER_SIZE;
+  const notchSize =
+    typeof params.notchSize === 'number' && Number.isFinite(params.notchSize)
+      ? params.notchSize
+      : 5;
+
+  // Matches CandleLastPriceLabelView vertical sizing (size 12 + padTop 4 + padBottom 4 = 20px;
+  // optional countdown row size 10 + padTop 1 + padBottom 3 = 14px)
+  const priceHalfSpan = 10;
+  const countdownRowHeight = hasCountdown ? 14 : 0;
+  const top = priceY - priceHalfSpan;
+  const bottom = priceY + priceHalfSpan + countdownRowHeight;
+  const safeAxisWidth = Math.max(44, Number.isFinite(axisWidth) ? axisWidth : 64);
+
+  if (isFromZero) {
+    const notchTipX = Math.max(0.75, borderSize / 2);
+    const notchBaseX = notchTipX + notchSize;
+    const bodyLeft = notchBaseX;
+    const bodyRight = Math.max(bodyLeft + 24, safeAxisWidth - 1);
+    return {
+      top,
+      bottom,
+      bodyLeft,
+      bodyRight,
+      notchTipX,
+      notchBaseX,
+      notchHalfHeight: 4.5,
+      priceCenterY: priceY,
+      countdownCenterY: hasCountdown ? priceY + priceHalfSpan + 1 + 5 : null,
+      textX: bodyLeft + 4,
+      textAlign: 'left',
+      radius: 3,
+      borderSize,
+      outerTop: top - borderSize,
+      outerBottom: bottom + borderSize,
+    };
+  }
+
+  const notchTipX = Math.max(24, safeAxisWidth - Math.max(0.75, borderSize / 2));
+  const notchBaseX = notchTipX - notchSize;
+  const bodyRight = notchBaseX;
+  const bodyLeft = Math.min(bodyRight - 24, 1);
+  return {
+    top,
+    bottom,
+    bodyLeft,
+    bodyRight,
+    notchTipX,
+    notchBaseX,
+    notchHalfHeight: 4.5,
+    priceCenterY: priceY,
+    countdownCenterY: hasCountdown ? priceY + priceHalfSpan + 1 + 5 : null,
+    textX: bodyRight - 4,
+    textAlign: 'right',
+    radius: 3,
+    borderSize,
+    outerTop: top - borderSize,
+    outerBottom: bottom + borderSize,
+  };
 }
 
 function resolveOverlayLineStyle(
@@ -1325,20 +1567,7 @@ export function registerCustomOverlays(): void {
             align,
             baseline: 'middle',
           },
-          styles: {
-            color: isLightHexColor(lineColor) ? '#0b0e11' : '#ffffff',
-            size: 11,
-            weight: '600',
-            family: 'JetBrains Mono, monospace',
-            backgroundColor: lineColor,
-            borderColor: lineColor,
-            borderSize: 1,
-            borderRadius: 2,
-            paddingLeft: 5,
-            paddingRight: 5,
-            paddingTop: 3,
-            paddingBottom: 3,
-          },
+          styles: buildSecondaryYAxisPillStyle(lineColor),
         },
       ];
     },
@@ -1437,20 +1666,7 @@ export function registerCustomOverlays(): void {
             align,
             baseline: 'middle',
           },
-          styles: {
-            color: isLightHexColor(lineColor) ? '#0b0e11' : '#ffffff',
-            size: 11,
-            weight: '600',
-            family: 'JetBrains Mono, monospace',
-            backgroundColor: lineColor,
-            borderColor: lineColor,
-            borderSize: 1,
-            borderRadius: 2,
-            paddingLeft: 5,
-            paddingRight: 5,
-            paddingTop: 3,
-            paddingBottom: 3,
-          },
+          styles: buildSecondaryYAxisPillStyle(lineColor),
         },
       ];
     },
@@ -1742,8 +1958,8 @@ export function registerCustomOverlays(): void {
       const rawData = overlay.extendData as PriceAlertOverlayData | undefined;
       const isEma = rawData?.alertType === 'ema';
       const isActive = rawData?.active !== false;
-      const bgColor = isActive ? (isEma ? '#0ea5e9' : '#f59e0b') : '#475569';
-      const textColor = isActive ? '#0b0e11' : '#e2e8f0';
+      const isHovered = Boolean(rawData?.hovered);
+      const accentColor = isActive ? (isEma ? '#0ea5e9' : '#f59e0b') : '#64748b';
       const precision = chart.getSymbol()?.pricePrecision ?? 2;
       const isFromZero = yAxis?.isFromZero() ?? true;
       const x = isFromZero ? 0 : bounding.width;
@@ -1779,20 +1995,10 @@ export function registerCustomOverlays(): void {
             align,
             baseline: 'middle',
           },
-          styles: {
-            color: textColor,
-            size: 11,
-            weight: '700',
-            family: 'JetBrains Mono, monospace',
-            backgroundColor: bgColor,
-            borderColor: bgColor,
-            borderSize: 1,
-            borderRadius: 2,
-            paddingLeft: 5,
-            paddingRight: 5,
-            paddingTop: 3,
-            paddingBottom: 3,
-          },
+          styles: buildSecondaryYAxisPillStyle(accentColor, {
+            hovered: isHovered,
+            muted: !isActive,
+          }),
         },
       ];
     },
@@ -1901,19 +2107,226 @@ export function registerCustomOverlays(): void {
             align,
             baseline: 'middle',
           },
-          styles: {
-            color: '#f0f9ff',
-            size: 11,
-            weight: '700',
-            family: 'JetBrains Mono, monospace',
-            backgroundColor: '#0284c7',
-            borderColor: '#38bdf8',
-            borderSize: 1,
-            borderRadius: 2,
-            paddingLeft: 5,
-            paddingRight: 5,
-            paddingTop: 3,
-            paddingBottom: 3,
+          styles: buildSecondaryYAxisPillStyle('#f59e0b'),
+        },
+      ];
+    },
+  });
+
+  interface LivePriceTagBadgeAttrs {
+    priceY: number;
+    axisWidth: number;
+    isFromZero: boolean;
+    priceText: string;
+    countdownText: string;
+    fillColor: string;
+    borderColor: string;
+    borderSize: number;
+  }
+
+  // Custom high-contrast solid live price tag with unified crisp white border & left-pointing notch
+  registerFigure<LivePriceTagBadgeAttrs | LivePriceTagBadgeAttrs[]>({
+    name: 'livePriceTagBadge',
+    checkEventOn: () => false,
+    draw: (ctx, rawAttrs) => {
+      const items = Array.isArray(rawAttrs) ? rawAttrs : [rawAttrs];
+      for (const item of items) {
+        if (!item || !Number.isFinite(item.priceY)) continue;
+
+        const hasCountdown = item.countdownText.length > 0;
+        const geom = computeLivePriceTagGeometry({
+          priceY: item.priceY,
+          axisWidth: item.axisWidth,
+          isFromZero: item.isFromZero,
+          hasCountdown,
+          borderSize: item.borderSize,
+        });
+
+        const {
+          top,
+          bottom,
+          bodyLeft,
+          bodyRight,
+          notchTipX,
+          notchBaseX,
+          notchHalfHeight,
+          priceCenterY,
+          countdownCenterY,
+          textX,
+          textAlign,
+          radius,
+          borderSize,
+        } = geom;
+
+        ctx.save();
+        ctx.beginPath();
+
+        if (item.isFromZero) {
+          // Right-side Y-axis: left-pointing notch at (notchTipX, priceCenterY) facing live price line
+          const notchTopY = Math.max(top + 1, priceCenterY - notchHalfHeight);
+          const notchBottomY = Math.min(bottom - 1, priceCenterY + notchHalfHeight);
+          const r = Math.min(radius, (bottom - top) / 2, (bodyRight - bodyLeft) / 2);
+
+          ctx.moveTo(notchTipX, priceCenterY);
+          ctx.lineTo(notchBaseX, notchTopY);
+          ctx.lineTo(bodyLeft, top + 1.5);
+          ctx.quadraticCurveTo(bodyLeft, top, bodyLeft + 1.5, top);
+          ctx.lineTo(bodyRight - r, top);
+          ctx.quadraticCurveTo(bodyRight, top, bodyRight, top + r);
+          ctx.lineTo(bodyRight, bottom - r);
+          ctx.quadraticCurveTo(bodyRight, bottom, bodyRight - r, bottom);
+          ctx.lineTo(bodyLeft + 1.5, bottom);
+          ctx.quadraticCurveTo(bodyLeft, bottom, bodyLeft, bottom - 1.5);
+          ctx.lineTo(notchBaseX, notchBottomY);
+          ctx.closePath();
+        } else {
+          // Left-side Y-axis mirror: right-pointing notch facing the live price line
+          const notchTopY = Math.max(top + 1, priceCenterY - notchHalfHeight);
+          const notchBottomY = Math.min(bottom - 1, priceCenterY + notchHalfHeight);
+          const r = Math.min(radius, (bottom - top) / 2, (bodyRight - bodyLeft) / 2);
+
+          ctx.moveTo(notchTipX, priceCenterY);
+          ctx.lineTo(notchBaseX, notchBottomY);
+          ctx.lineTo(bodyRight, bottom - 1.5);
+          ctx.quadraticCurveTo(bodyRight, bottom, bodyRight - 1.5, bottom);
+          ctx.lineTo(bodyLeft + r, bottom);
+          ctx.quadraticCurveTo(bodyLeft, bottom, bodyLeft, bottom - r);
+          ctx.lineTo(bodyLeft, top + r);
+          ctx.quadraticCurveTo(bodyLeft, top, bodyLeft + r, top);
+          ctx.lineTo(bodyRight - 1.5, top);
+          ctx.quadraticCurveTo(bodyRight, top, bodyRight, top + 1.5);
+          ctx.lineTo(notchBaseX, notchTopY);
+          ctx.closePath();
+        }
+
+        // Subtle elevation shadow so the live price badge stands cleanly off crowded scales
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+        ctx.shadowBlur = 4;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 1;
+        ctx.fillStyle = item.fillColor;
+        ctx.fill();
+
+        // Crisp 1.5px high-contrast border around the entire unified pill + notch
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.lineWidth = borderSize;
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = item.borderColor;
+        ctx.stroke();
+
+        // Prominent bold white live price text
+        ctx.textAlign = textAlign;
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '700 12px "JetBrains Mono", monospace';
+        ctx.fillText(item.priceText, textX, priceCenterY + 0.5);
+
+        // Cohesive candle countdown directly below inside the same solid pill
+        if (hasCountdown && countdownCenterY !== null) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+          ctx.font = '600 10px "JetBrains Mono", monospace';
+          ctx.fillText(item.countdownText, textX, countdownCenterY + 0.5);
+        }
+
+        ctx.restore();
+      }
+    },
+  });
+
+  // 13. Non-interactive top-z-order Live Current Price Tag (always renders above drawings/alerts/Avg Entry)
+  registerOverlay<LivePriceTagExtendData>({
+    name: 'livePriceTag',
+    totalStep: 2,
+    lock: true,
+    zLevel: LIVE_PRICE_OVERLAY_Z_LEVEL,
+    needDefaultPointFigure: false,
+    needDefaultXAxisFigure: false,
+    needDefaultYAxisFigure: false,
+    createPointFigures: () => [],
+    createYAxisFigures: ({ chart, bounding, yAxis, overlay }) => {
+      const styles = chart.getStyles();
+      const priceMark = styles?.candle?.priceMark;
+      const lastStyles = priceMark?.last;
+      if (priceMark?.show === false || lastStyles?.show === false || lastStyles?.text?.show === false) {
+        return [];
+      }
+
+      const dataList = chart.getDataList();
+      if (!Array.isArray(dataList) || dataList.length === 0) return [];
+      const lastBar = dataList[dataList.length - 1];
+      if (!lastBar || typeof lastBar.close !== 'number' || !Number.isFinite(lastBar.close)) {
+        return [];
+      }
+      const prevBar = dataList.length >= 2 ? dataList[dataList.length - 2] : null;
+
+      const priceY = yAxis?.convertToNicePixel
+        ? yAxis.convertToNicePixel(lastBar.close)
+        : yAxis?.convertToPixel
+          ? yAxis.convertToPixel(lastBar.close)
+          : Number.NaN;
+      if (!Number.isFinite(priceY)) return [];
+
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const yAxisType = (styles?.yAxis as { type?: string } | undefined)?.type;
+      let priceText = formatPrice(lastBar.close, precision);
+      if (yAxisType === 'percentage' && yAxis) {
+        const yAxisLike = yAxis as unknown as {
+          getRange?: () => unknown;
+          valueToRealValue?: (value: number, opts?: { range?: unknown }) => number;
+          realValueToDisplayValue?: (value: number, opts?: { range?: unknown }) => number;
+          displayValueToText?: (value: number, precision?: number) => string;
+        };
+        if (
+          yAxisLike.getRange &&
+          yAxisLike.valueToRealValue &&
+          yAxisLike.realValueToDisplayValue &&
+          yAxisLike.displayValueToText
+        ) {
+          const range = yAxisLike.getRange();
+          const realVal = yAxisLike.valueToRealValue(lastBar.close, { range });
+          const dispVal = yAxisLike.realValueToDisplayValue(realVal, { range });
+          const formatted = yAxisLike.displayValueToText(dispVal, precision);
+          if (typeof formatted === 'string' && formatted.length > 0) {
+            priceText = formatted;
+          }
+        }
+      }
+
+      const extendData = (overlay.extendData ?? {}) as LivePriceTagExtendData;
+      const ticker = chart.getSymbol()?.ticker ?? '';
+      const isStock =
+        typeof extendData.isStock === 'boolean' ? extendData.isStock : isStockSymbol(ticker);
+      const interval =
+        extendData.interval ?? periodToTimeframeInterval(chart.getPeriod?.());
+      const countdownText = computeCandleCloseCountdown(
+        lastBar.timestamp,
+        interval,
+        Date.now(),
+        isStock
+      );
+
+      const fillColor = resolveLivePriceDirectionColor(lastBar, prevBar, {
+        upColor: lastStyles?.upColor,
+        downColor: lastStyles?.downColor,
+        noChangeColor: lastStyles?.noChangeColor,
+        compareRule: (lastStyles as { compareRule?: string } | undefined)?.compareRule,
+      });
+
+      return [
+        {
+          type: 'livePriceTagBadge',
+          ignoreEvent: true,
+          attrs: {
+            priceY,
+            axisWidth: bounding.width,
+            isFromZero: yAxis?.isFromZero() ?? true,
+            priceText,
+            countdownText,
+            fillColor,
+            borderColor: LIVE_PRICE_TAG_BORDER_COLOR,
+            borderSize: LIVE_PRICE_TAG_BORDER_SIZE,
           },
         },
       ];
