@@ -4,6 +4,13 @@ All notable changes to **VinnieView** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3] - 2026-12-24
+
+### Changed
+- **Elevated Right Y-Axis Live Price Tag:** Rendered the live current price tag as the sole solid directional badge on the right Y-axis with a crisp `1.5px` white border, bolder price typography, a left-pointing notch aimed at the sharpened dashed live price line, and highest z-order above all drawing, alert, and Avg Entry pills.
+- **Demoted Secondary Y-Axis Level Pills:** Styled secondary horizontal drawing, alert, and Avg Entry Y-axis pills as dark-tinted outlined pills while preserving hover contrast, click/drag interactions, and collision displacement around the anchored live price tag.
+- **Test Coverage:** Updated overlay and Y-axis pill layout unit tests (`26/26` passing).
+
 ## [1.2.2] - 2026-12-22
 
 ### Fixed
