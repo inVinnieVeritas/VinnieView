@@ -1,10 +1,13 @@
 import type {
   AssetType,
+  MarketPair,
   PortfolioAssetMetrics,
   PortfolioHolding,
   PortfolioTransaction,
   PortfolioTransactionType,
+  StockSearchResult,
   TickerQuote,
+  WatchlistSectionKey,
 } from '../types/trading';
 import {
   extractBaseTicker,
@@ -15,7 +18,11 @@ import {
   getSymbolSourceLabel,
   isFuturesSymbol,
 } from './market';
-import { migrateLegacySymbol } from './storage';
+import {
+  appendWatchlistSymbol,
+  getWatchlistSectionKey,
+  migrateLegacySymbol,
+} from './storage';
 
 export const LOCAL_PORTFOLIO_KEY = 'vinnieview_portfolio_v1';
 export const MAX_PORTFOLIO_HOLDINGS = 200;
@@ -1500,3 +1507,66 @@ export function saveLocalPortfolio(
     // Ignore storage quota errors
   }
 }
+
+export interface PortfolioAutoWatchlistInput {
+  symbol: string;
+  assetType?: AssetType;
+  pairMeta?: MarketPair;
+  stockInfo?: StockSearchResult;
+}
+
+export interface PortfolioAutoWatchlistResult {
+  shouldAdd: boolean;
+  symbol: string | null;
+  watchlist: string[];
+  assetType: AssetType;
+  sourceLabel: ReturnType<typeof getSymbolSourceLabel>;
+  sectionKey: WatchlistSectionKey;
+  pairMeta?: MarketPair;
+  stockInfo?: StockSearchResult;
+}
+
+/**
+ * Pure one-way planner for automatically adding a newly logged portfolio asset
+ * to the Watchlist without duplicating existing entries (case-insensitive /
+ * canonical symbol matching) while preserving exchange and asset-category metadata.
+ */
+export function resolvePortfolioAutoWatchlistAdd(
+  currentWatchlist: readonly string[],
+  input: PortfolioAutoWatchlistInput
+): PortfolioAutoWatchlistResult {
+  const appended = appendWatchlistSymbol(currentWatchlist, input.symbol);
+  const normalized = appended.addedSymbol;
+  const resolvedAssetType: AssetType = normalized
+    ? getAssetType(normalized)
+    : input.assetType ?? 'crypto';
+  const sourceLabel = normalized ? getSymbolSourceLabel(normalized) : 'Binance';
+  const sectionKey: WatchlistSectionKey = normalized
+    ? getWatchlistSectionKey(normalized)
+    : resolvedAssetType === 'stock'
+      ? 'stocks'
+      : 'crypto';
+
+  if (!normalized || !appended.changed) {
+    return {
+      shouldAdd: false,
+      symbol: normalized,
+      watchlist: appended.watchlist,
+      assetType: resolvedAssetType,
+      sourceLabel,
+      sectionKey,
+    };
+  }
+
+  return {
+    shouldAdd: true,
+    symbol: normalized,
+    watchlist: appended.watchlist,
+    assetType: resolvedAssetType,
+    sourceLabel,
+    sectionKey,
+    ...(input.pairMeta ? { pairMeta: { ...input.pairMeta, symbol: normalized } } : {}),
+    ...(input.stockInfo ? { stockInfo: { ...input.stockInfo, symbol: normalized } } : {}),
+  };
+}
+

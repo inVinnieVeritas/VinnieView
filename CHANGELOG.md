@@ -4,6 +4,13 @@ All notable changes to **VinnieView** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.4] - 2026-12-25
+
+### Added
+- **Passive EUR Equivalent Reference Values (Portfolio Only):** Added subtle muted `≈ €...` reference equivalents to the right-sidebar **Portfolio** tab (**Total Value** and **total P&L**) and **Portfolio** page totals (**Header Total Value**, **24h change**, **All-time Profit**, and **Cost Basis**), plus hover tooltips exposing EUR equivalents on each row's **Holdings** and **Profit/Loss** dollar values in the Assets table (keeping `Price` and `Avg. Buy Price` strictly USD-only). Powered by a client-side Frankfurter v2 EUR/USD reference rate helper (`api.frankfurter.dev/v2/rate/eur/usd`) with 6-hour `localStorage` caching (`vinnieview_eur_usd_rate_v1`), automatic Binance `EURUSDT` public ticker fallback when Frankfurter is unavailable with no cached rate, silent omission on network/validation failure, hover tooltips showing the active spot rate and date, and unified Privacy mode masking across both Portfolio surfaces so masked values and tooltips never leak. USD remains the primary currency everywhere else (charts, top bar, Macro strip, Watchlist, Symbol Details, individual quotes, transaction modals, stored portfolio data, and CSV exports), with no currency toggle added.
+- **One-Way Portfolio-to-Watchlist Auto-Add:** Automatically adds newly logged portfolio holdings/transactions to the **Watchlist** on explicit portfolio add actions with case-insensitive deduplication and preserved exchange/asset category metadata (crypto and stocks/ETFs), without re-adding removed symbols on page load, removing watchlist entries on portfolio edits/deletes, or mutating Portfolio holdings from Watchlist actions.
+- **Unit Test Coverage:** Added offline unit tests covering USD→EUR conversion, Frankfurter/`EURUSDT` payload validation, 6-hour cache TTL/fallback behavior, Privacy masking, and one-way Portfolio-to-Watchlist auto-add (`263/263` total offline tests passing).
+
 ## [1.2.3] - 2026-12-24
 
 ### Changed

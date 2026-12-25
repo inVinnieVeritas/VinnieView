@@ -25,12 +25,19 @@ import {
   normalizeQuoteCurrencyGroup,
   recalculateFromTransactions,
   reconcileRemotePortfolioHoldings,
+  resolvePortfolioAutoWatchlistAdd,
   resolveWatchlistHoldingBadge,
   sanitizeHolding,
   sanitizeHoldingsList,
   updateTransactionInHolding,
 } from './portfolio';
-import { buildWorkspaceBackup, createDefaultWorkspace, validateWorkspaceBackup } from './storage';
+import {
+  appendWatchlistSymbol,
+  buildWorkspaceBackup,
+  createDefaultWorkspace,
+  removeWatchlistSymbol,
+  validateWorkspaceBackup,
+} from './storage';
 
 describe('Portfolio & Holdings utilities', () => {
   it('sanitizes valid crypto, stock, and DEX holdings and drops invalid entries', () => {
@@ -791,7 +798,141 @@ describe('Portfolio & Holdings utilities', () => {
     assert.equal(xrpMatch.avgBuyPrice, null);
     assert.equal(xrpMatch.executions.length, 0);
   });
+
+  it('auto-adds newly logged portfolio crypto and stock/ETF assets to the watchlist with preserved exchange and category metadata', () => {
+    const initialWatchlist = ['BTCUSDT', 'AAPL'];
+
+    // 1. Kraken spot crypto holding not yet in watchlist
+    const krakenPlan = resolvePortfolioAutoWatchlistAdd(initialWatchlist, {
+      symbol: 'kraken:sol-usd',
+      assetType: 'crypto',
+      pairMeta: {
+        symbol: 'KRAKEN:SOL-USD',
+        base: 'SOL',
+        quote: 'USD',
+        pricePrecision: 2,
+        volumePrecision: 2,
+        source: 'kraken',
+      },
+    });
+    assert.equal(krakenPlan.shouldAdd, true);
+    assert.equal(krakenPlan.symbol, 'KRAKEN:SOL-USD');
+    assert.equal(krakenPlan.assetType, 'crypto');
+    assert.equal(krakenPlan.sourceLabel, 'Kraken Spot');
+    assert.equal(krakenPlan.sectionKey, 'crypto');
+    assert.equal(krakenPlan.pairMeta?.source, 'kraken');
+    assert.equal(krakenPlan.pairMeta?.symbol, 'KRAKEN:SOL-USD');
+    assert.deepEqual(krakenPlan.watchlist, ['BTCUSDT', 'AAPL', 'KRAKEN:SOL-USD']);
+
+    // 2. Stock/ETF holding not yet in watchlist preserves stockInfo exchange + stocks section
+    const etfPlan = resolvePortfolioAutoWatchlistAdd(krakenPlan.watchlist, {
+      symbol: 'iwda.as',
+      assetType: 'stock',
+      stockInfo: {
+        symbol: 'IWDA.AS',
+        name: 'iShares Core MSCI World UCITS ETF',
+        exchange: 'AMS',
+        quoteType: 'ETF',
+        assetType: 'stock',
+      },
+    });
+    assert.equal(etfPlan.shouldAdd, true);
+    assert.equal(etfPlan.symbol, 'IWDA.AS');
+    assert.equal(etfPlan.assetType, 'stock');
+    assert.equal(etfPlan.sourceLabel, 'Stock');
+    assert.equal(etfPlan.sectionKey, 'stocks');
+    assert.equal(etfPlan.stockInfo?.exchange, 'AMS');
+    assert.equal(etfPlan.stockInfo?.quoteType, 'ETF');
+    assert.deepEqual(etfPlan.watchlist, ['BTCUSDT', 'AAPL', 'KRAKEN:SOL-USD', 'IWDA.AS']);
+
+    // 3. On-chain DEX holding preserves DEX prefix and pair metadata
+    const dexSym = 'DEX:solana:BONK:7qbRF6YsyGuLUVs6Y1q64bdVrfe4ZcUUz1JRdoVNUJnm';
+    const dexPlan = resolvePortfolioAutoWatchlistAdd(etfPlan.watchlist, {
+      symbol: dexSym,
+      assetType: 'crypto',
+      pairMeta: {
+        symbol: dexSym,
+        base: 'BONK',
+        quote: 'USD',
+        pricePrecision: 6,
+        volumePrecision: 0,
+        source: 'dex',
+        network: 'solana',
+        dexId: 'raydium',
+      },
+    });
+    assert.equal(dexPlan.shouldAdd, true);
+    assert.equal(dexPlan.symbol, dexSym);
+    assert.equal(dexPlan.sourceLabel, 'DEX');
+    assert.equal(dexPlan.sectionKey, 'crypto');
+    assert.equal(dexPlan.pairMeta?.dexId, 'raydium');
+  });
+
+  it('deduplicates portfolio auto-adds case-insensitively without modifying existing watchlist entries', () => {
+    const existingWatchlist = ['BTCUSDT', 'KRAKEN:ETH-USD', 'NVDA'];
+
+    // Case-insensitive Binance match
+    const dupBinance = resolvePortfolioAutoWatchlistAdd(existingWatchlist, {
+      symbol: 'btcusdt',
+      assetType: 'crypto',
+    });
+    assert.equal(dupBinance.shouldAdd, false);
+    assert.equal(dupBinance.symbol, 'BTCUSDT');
+    assert.deepEqual(dupBinance.watchlist, existingWatchlist);
+
+    // Legacy slash pair match resolves to existing BTCUSDT
+    const dupSlash = resolvePortfolioAutoWatchlistAdd(existingWatchlist, {
+      symbol: 'btc/usdt',
+      assetType: 'crypto',
+    });
+    assert.equal(dupSlash.shouldAdd, false);
+    assert.deepEqual(dupSlash.watchlist, existingWatchlist);
+
+    // Case-insensitive exchange-prefixed pair match
+    const dupKraken = resolvePortfolioAutoWatchlistAdd(existingWatchlist, {
+      symbol: 'kraken:eth-usd',
+      assetType: 'crypto',
+    });
+    assert.equal(dupKraken.shouldAdd, false);
+    assert.equal(dupKraken.symbol, 'KRAKEN:ETH-USD');
+    assert.deepEqual(dupKraken.watchlist, existingWatchlist);
+
+    // Case-insensitive stock ticker match
+    const dupStock = resolvePortfolioAutoWatchlistAdd(existingWatchlist, {
+      symbol: 'nvda',
+      assetType: 'stock',
+    });
+    assert.equal(dupStock.shouldAdd, false);
+    assert.deepEqual(dupStock.watchlist, existingWatchlist);
+  });
+
+  it('keeps sync strictly one-way so watchlist additions and removals never modify portfolio holdings', () => {
+    const initialHoldings: PortfolioHolding[] = [
+      {
+        id: 'h_btc',
+        symbol: 'BTCUSDT',
+        assetType: 'crypto',
+        quantity: 0.5,
+        avgBuyPrice: 60000,
+        currency: 'USD',
+      },
+    ];
+    const portfolioSnapshot = JSON.stringify(initialHoldings);
+    let watchlist = ['BTCUSDT'];
+
+    // Adding a new symbol manually to the watchlist does not mutate portfolio holdings
+    const manualAdd = appendWatchlistSymbol(watchlist, 'SPY');
+    watchlist = manualAdd.watchlist;
+    assert.deepEqual(watchlist, ['BTCUSDT', 'SPY']);
+    assert.equal(JSON.stringify(initialHoldings), portfolioSnapshot);
+
+    // Manually removing a held symbol from the watchlist keeps it removed and leaves portfolio intact
+    watchlist = removeWatchlistSymbol(watchlist, 'BTCUSDT');
+    assert.deepEqual(watchlist, ['SPY']);
+    assert.equal(JSON.stringify(initialHoldings), portfolioSnapshot);
+  });
 });
+
 
 
 

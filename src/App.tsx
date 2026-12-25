@@ -122,6 +122,7 @@ import {
   mergeHoldings,
   recalculateFromTransactions,
   reconcileRemotePortfolioHoldings,
+  resolvePortfolioAutoWatchlistAdd,
   sanitizeHolding,
   sanitizeHoldingsList,
   sanitizeTransaction,
@@ -287,6 +288,7 @@ function VinnieViewApp() {
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [portfolioOpen, setPortfolioOpen] = useState(false);
+  const [portfolioPrivacyMode, setPortfolioPrivacyMode] = useState(false);
   const [watchlistOpen, setWatchlistOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
@@ -2993,7 +2995,13 @@ function VinnieViewApp() {
   );
 
   const handleAddWatchlistSymbol = useCallback(
-    (symbol: string, pair?: MarketPair, stockInfo?: StockSearchResult) => {
+    (
+      symbol: string,
+      pair?: MarketPair,
+      stockInfo?: StockSearchResult,
+      options?: { activate?: boolean }
+    ) => {
+      const shouldActivate = options?.activate !== false;
       const appended = appendWatchlistSymbol(workspaceRef.current.watchlist, symbol);
       const normalized = appended.addedSymbol;
       if (!normalized) {
@@ -3010,11 +3018,13 @@ function VinnieViewApp() {
         // Never allow optional metadata registration to abort adding the symbol
       }
 
-      setPortfolioOpen(false);
-      setSymbolSearchOpen(false);
-      setMobileTab('chart');
+      if (shouldActivate) {
+        setPortfolioOpen(false);
+        setSymbolSearchOpen(false);
+        setMobileTab('chart');
+      }
 
-      const symbolChanged = normalized !== workspaceRef.current.activeSymbol;
+      const symbolChanged = shouldActivate && normalized !== workspaceRef.current.activeSymbol;
       if (symbolChanged) {
         setActiveBarsSummary(null);
       }
@@ -3028,9 +3038,10 @@ function VinnieViewApp() {
 
       explicitEmptyWatchlistRef.current = false;
       const now = Date.now();
+      const nextActiveSymbol = shouldActivate ? normalized : workspaceRef.current.activeSymbol;
       const next: WorkspaceState = {
         ...workspaceRef.current,
-        activeSymbol: normalized,
+        activeSymbol: nextActiveSymbol,
         watchlist: appended.watchlist,
         updatedAt: now,
       };
@@ -3042,7 +3053,7 @@ function VinnieViewApp() {
         const res = appendWatchlistSymbol(prev.watchlist, normalized);
         const updated: WorkspaceState = {
           ...prev,
-          activeSymbol: normalized,
+          activeSymbol: shouldActivate ? normalized : prev.activeSymbol,
           watchlist: res.watchlist,
           updatedAt: now,
         };
@@ -3055,7 +3066,7 @@ function VinnieViewApp() {
       pendingWatchlistRemovalsRef.current.delete(normalized);
 
       const currentUser = userRef.current;
-      if (!currentUser) {
+      if (demoMode || !currentUser) {
         setSaveStatus('local');
         return;
       }
@@ -3096,6 +3107,7 @@ function VinnieViewApp() {
         });
     },
     [
+      demoMode,
       registerAssetMeta,
       updateWorkspaceMeta,
       clearPendingWatchlistTimer,
@@ -3316,6 +3328,7 @@ function VinnieViewApp() {
       stockInfo?: StockSearchResult
     ) => {
       registerAssetMeta(pairMeta, stockInfo);
+      let loggedSymbol: string | null = null;
       updatePortfolio((prev) => {
         const targetIndex = params.holdingId
           ? prev.findIndex((h) => h.id === params.holdingId)
@@ -3324,6 +3337,8 @@ function VinnieViewApp() {
         if (targetIndex >= 0) {
           const existing = prev[targetIndex];
           const updated = addTransactionToHolding(existing, params.transaction);
+          if (updated === existing) return prev;
+          loggedSymbol = existing.symbol;
           const next = [...prev];
           if (updated) {
             next[targetIndex] = updated;
@@ -3355,10 +3370,27 @@ function VinnieViewApp() {
           ...(cleanTx.notes ? { notes: cleanTx.notes } : {}),
         });
         if (!cleanHolding) return prev;
+        loggedSymbol = cleanHolding.symbol;
         return [...prev, cleanHolding];
       });
+
+      // One-way action-triggered auto-add: add the newly logged portfolio asset to the
+      // Watchlist if not already present, without leaving Portfolio or switching activeSymbol.
+      if (loggedSymbol) {
+        const plan = resolvePortfolioAutoWatchlistAdd(workspaceRef.current.watchlist, {
+          symbol: loggedSymbol,
+          assetType: params.assetType,
+          pairMeta,
+          stockInfo,
+        });
+        if (plan.shouldAdd && plan.symbol) {
+          handleAddWatchlistSymbol(plan.symbol, plan.pairMeta, plan.stockInfo, {
+            activate: false,
+          });
+        }
+      }
     },
-    [registerAssetMeta, updatePortfolio]
+    [registerAssetMeta, updatePortfolio, handleAddWatchlistSymbol]
   );
 
   const handleUpdateTransaction = useCallback(
@@ -4219,6 +4251,8 @@ function VinnieViewApp() {
               onUpdateHolding={handleUpdateHolding}
               onDeleteHolding={handleDeleteHolding}
               onOpenChart={(sym) => handleSelectSymbol(sym)}
+              privacyMode={portfolioPrivacyMode}
+              onTogglePrivacyMode={() => setPortfolioPrivacyMode((prev) => !prev)}
               demoMode={demoMode}
               onExitDemo={isStaticDemo ? undefined : handleExitDemo}
               onClose={() => {
@@ -4254,6 +4288,7 @@ function VinnieViewApp() {
             onSetSymbolFlag={handleSetWatchlistFlag}
             onToggleSectionCollapsed={handleToggleWatchlistSection}
             onUtcDayOpenResolved={handleRegisterUtcDayOpen}
+            portfolioPrivacyMode={portfolioPrivacyMode}
             onOpenFullPortfolio={() => setMobileTab('portfolio')}
             onClose={() => setMobileTab('chart')}
           />
@@ -4313,6 +4348,7 @@ function VinnieViewApp() {
             onSetSymbolFlag={handleSetWatchlistFlag}
             onToggleSectionCollapsed={handleToggleWatchlistSection}
             onUtcDayOpenResolved={handleRegisterUtcDayOpen}
+            portfolioPrivacyMode={portfolioPrivacyMode}
             onOpenFullPortfolio={() => setPortfolioOpen(true)}
             onClose={() => setWatchlistOpen(false)}
           />

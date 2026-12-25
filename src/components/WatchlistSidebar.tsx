@@ -22,7 +22,9 @@ import type {
   WatchlistSectionKey,
 } from '../types/trading';
 import { useQuotesSnapshot, useSymbolQuote } from '../services/quoteStore';
+import { useEurUsdRate } from '../services/useEurUsdRate';
 import { isDemoMode, searchDemoStocks } from '../utils/demoMode';
+import { formatEurEquivalent, formatEurRateTooltip } from '../utils/eurRate';
 import {
   formatCurrencyAmount,
   formatPercent,
@@ -440,6 +442,7 @@ interface SidebarPortfolioTabProps {
   pairMap: Map<string, MarketPair>;
   mobileFullScreen: boolean;
   detailsExpanded: boolean;
+  privacyMode: boolean;
   onSelectSymbol: (symbol: string) => void;
   onOpenFullPortfolio: () => void;
   onClose: () => void;
@@ -451,15 +454,37 @@ const SidebarPortfolioTab = React.memo(function SidebarPortfolioTab({
   pairMap,
   mobileFullScreen,
   detailsExpanded,
+  privacyMode,
   onSelectSymbol,
   onOpenFullPortfolio,
   onClose,
 }: SidebarPortfolioTabProps) {
   const quotes = useQuotesSnapshot();
+  const eurRate = useEurUsdRate();
   const portfolioSummary = useMemo(
     () => computePortfolioSummary(holdings, quotes),
     [holdings, quotes]
   );
+
+  const mask = (value: string) => (privacyMode ? '••••' : value);
+  const canShowEur =
+    !privacyMode &&
+    eurRate !== null &&
+    holdings.length > 0 &&
+    portfolioSummary.primaryCurrency !== 'EUR';
+  const totalValueEur = canShowEur
+    ? formatEurEquivalent(portfolioSummary.totalValue, eurRate.rate, { privacyMode })
+    : null;
+  const totalPnlEur = canShowEur
+    ? formatEurEquivalent(portfolioSummary.totalPnl, eurRate.rate, {
+        signed: true,
+        privacyMode,
+      })
+    : null;
+  const spotTooltip = canShowEur ? formatEurRateTooltip(eurRate, { privacyMode }) : undefined;
+  const historicalTooltip = canShowEur
+    ? formatEurRateTooltip(eurRate, { historical: true, privacyMode })
+    : undefined;
 
   return (
     <div
@@ -476,8 +501,17 @@ const SidebarPortfolioTab = React.memo(function SidebarPortfolioTab({
       <div className="border-b border-[#2a2e39] bg-[#0b0e11]/70 px-3 py-2.5">
         <div className="text-[11px] text-[#787b86]">Total Value</div>
         <div className="mt-0.5 font-mono text-sm font-semibold text-white tabular-nums">
-          {formatCurrencyAmount(portfolioSummary.totalValue, portfolioSummary.primaryCurrency)}
+          {mask(formatCurrencyAmount(portfolioSummary.totalValue, portfolioSummary.primaryCurrency))}
         </div>
+        {totalValueEur && (
+          <div
+            data-testid="sidebar-portfolio-total-eur"
+            title={spotTooltip}
+            className="mt-0.5 font-mono text-[11px] text-[#787b86] tabular-nums"
+          >
+            {totalValueEur}
+          </div>
+        )}
         <div
           className={`mt-0.5 font-mono text-[11px] tabular-nums ${
             holdings.length === 0
@@ -487,14 +521,25 @@ const SidebarPortfolioTab = React.memo(function SidebarPortfolioTab({
                 : 'text-[#f23645]'
           }`}
         >
-          {formatCurrencyAmount(
-            portfolioSummary.totalPnl,
-            portfolioSummary.primaryCurrency,
-            2,
-            true
+          {mask(
+            formatCurrencyAmount(
+              portfolioSummary.totalPnl,
+              portfolioSummary.primaryCurrency,
+              2,
+              true
+            )
           )}{' '}
           ({formatPercent(portfolioSummary.totalPnlPct)})
         </div>
+        {totalPnlEur && (
+          <div
+            data-testid="sidebar-portfolio-pnl-eur"
+            title={historicalTooltip}
+            className="mt-0.5 font-mono text-[10px] text-[#787b86] tabular-nums"
+          >
+            {totalPnlEur}
+          </div>
+        )}
 
         <button
           type="button"
@@ -543,13 +588,13 @@ const SidebarPortfolioTab = React.memo(function SidebarPortfolioTab({
                           {displayLabel}
                         </div>
                         <div className="truncate font-mono text-[10px] text-[#787b86] tabular-nums">
-                          {formatQuantity(h.quantity)} · {getSymbolSourceLabel(h.symbol)}
+                          {mask(formatQuantity(h.quantity))} · {getSymbolSourceLabel(h.symbol)}
                         </div>
                       </div>
                     </div>
                     <div className="shrink-0 text-right font-mono tabular-nums">
                       <div className="font-medium leading-tight text-white text-[length:var(--vv-price-size)]">
-                        {formatCurrencyAmount(val.marketValue ?? val.costBasis, h.currency, 2)}
+                        {mask(formatCurrencyAmount(val.marketValue ?? val.costBasis, h.currency, 2))}
                       </div>
                       <div
                         className={`leading-tight text-[length:var(--vv-pct-size)] ${
@@ -597,6 +642,7 @@ interface WatchlistSidebarProps {
   onToggleSectionCollapsed: (section: WatchlistSectionKey) => void;
   onUtcDayOpenResolved?: (symbol: string, open: number, utcDayKey?: string) => void;
   mobileFullScreen?: boolean;
+  portfolioPrivacyMode?: boolean;
   onOpenFullPortfolio: () => void;
   onClose: () => void;
 }
@@ -624,6 +670,7 @@ export function WatchlistSidebar({
   onToggleSectionCollapsed,
   onUtcDayOpenResolved,
   mobileFullScreen = false,
+  portfolioPrivacyMode = false,
   onOpenFullPortfolio,
   onClose,
 }: WatchlistSidebarProps) {
@@ -1703,6 +1750,7 @@ export function WatchlistSidebar({
             pairMap={pairMap}
             mobileFullScreen={mobileFullScreen}
             detailsExpanded={detailsExpanded}
+            privacyMode={portfolioPrivacyMode}
             onSelectSymbol={onSelectSymbol}
             onOpenFullPortfolio={onOpenFullPortfolio}
             onClose={onClose}

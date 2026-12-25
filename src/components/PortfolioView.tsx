@@ -52,6 +52,12 @@ import { authFetch, useFirebaseAuthUser } from '../utils/authFetch';
 import { buildDemoPortfolioAnalytics } from '../utils/demoMode';
 import { PortfolioCharts } from './PortfolioCharts';
 import { useQuotesSnapshot } from '../services/quoteStore';
+import { useEurUsdRate } from '../services/useEurUsdRate';
+import {
+  formatEurEquivalent,
+  formatEurRateTooltip,
+  formatEurRowTooltip,
+} from '../utils/eurRate';
 import {
   PortfolioTransactionModal,
   type PortfolioModalState,
@@ -86,6 +92,8 @@ interface PortfolioViewProps {
   onDeleteHolding: (id: string) => void;
   onOpenChart: (symbol: string) => void;
   onClose: () => void;
+  privacyMode?: boolean;
+  onTogglePrivacyMode?: () => void;
   demoMode?: boolean;
   onExitDemo?: () => void;
 }
@@ -435,14 +443,26 @@ export function PortfolioView({
   onDeleteHolding,
   onOpenChart,
   onClose,
+  privacyMode: controlledPrivacyMode,
+  onTogglePrivacyMode,
   demoMode = false,
   onExitDemo,
 }: PortfolioViewProps) {
   const quotes = useQuotesSnapshot();
+  const eurRate = useEurUsdRate();
   const [range, setRange] = useState<PortfolioAnalyticsRange>('30d');
   const [activeTab, setActiveTab] = useState<'assets' | 'transactions'>('assets');
   const [filterType, setFilterType] = useState<'all' | AssetType>('all');
-  const [privacyMode, setPrivacyMode] = useState(false);
+  const [localPrivacyMode, setLocalPrivacyMode] = useState(false);
+  const privacyMode =
+    controlledPrivacyMode !== undefined ? controlledPrivacyMode : localPrivacyMode;
+  const togglePrivacyMode = useCallback(() => {
+    if (onTogglePrivacyMode) {
+      onTogglePrivacyMode();
+    } else {
+      setLocalPrivacyMode((prev) => !prev);
+    }
+  }, [onTogglePrivacyMode]);
   const [sortKey, setSortKey] = useState<SortKey>('holdings');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [modal, setModal] = useState<PortfolioModalState>({ kind: 'none' });
@@ -852,6 +872,23 @@ export function PortfolioView({
               >
                 {mask(formatCurrencyAmount(dashboard.totalValueUsd, 'USD', 2))}
               </span>
+              {holdings.length > 0 &&
+                !privacyMode &&
+                eurRate &&
+                (() => {
+                  const totalEur = formatEurEquivalent(dashboard.totalValueUsd, eurRate.rate, {
+                    privacyMode,
+                  });
+                  return totalEur ? (
+                    <span
+                      data-testid="portfolio-total-value-eur"
+                      title={formatEurRateTooltip(eurRate, { privacyMode })}
+                      className="font-mono text-xs text-[#787b86] tabular-nums"
+                    >
+                      {totalEur}
+                    </span>
+                  ) : null;
+                })()}
               {holdings.length > 0 && (
                 <span
                   data-testid="portfolio-24h-change"
@@ -861,6 +898,24 @@ export function PortfolioView({
                 >
                   {mask(formatCurrencyAmount(dashboard.change24hUsd, 'USD', 2, true))}{' '}
                   <span>({formatPercent(dashboard.change24hPct)})</span>
+                  {!privacyMode &&
+                    eurRate &&
+                    (() => {
+                      const change24hEur = formatEurEquivalent(
+                        dashboard.change24hUsd,
+                        eurRate.rate,
+                        { signed: true, privacyMode }
+                      );
+                      return change24hEur ? (
+                        <span
+                          data-testid="portfolio-24h-change-eur"
+                          title={formatEurRateTooltip(eurRate, { privacyMode })}
+                          className="ml-1.5 font-normal text-[11px] text-[#787b86]"
+                        >
+                          {change24hEur}
+                        </span>
+                      ) : null;
+                    })()}
                   <span className="ml-1 font-normal text-[#787b86]">24h</span>
                 </span>
               )}
@@ -872,7 +927,7 @@ export function PortfolioView({
           <button
             type="button"
             data-testid="privacy-toggle-btn"
-            onClick={() => setPrivacyMode((p) => !p)}
+            onClick={togglePrivacyMode}
             aria-label={privacyMode ? 'Show balances' : 'Hide balances'}
             title={privacyMode ? 'Show balances' : 'Hide balances'}
             className={`flex h-8 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
@@ -1006,6 +1061,24 @@ export function PortfolioView({
                 </span>
               )}
             </div>
+            {holdings.length > 0 &&
+              !privacyMode &&
+              eurRate &&
+              (() => {
+                const profitEur = formatEurEquivalent(dashboard.allTimeProfitUsd, eurRate.rate, {
+                  signed: true,
+                  privacyMode,
+                });
+                return profitEur ? (
+                  <div
+                    data-testid="portfolio-all-time-profit-eur"
+                    title={formatEurRateTooltip(eurRate, { historical: true, privacyMode })}
+                    className="mt-0.5 font-mono text-[11px] text-[#787b86] tabular-nums"
+                  >
+                    {profitEur}
+                  </div>
+                ) : null;
+              })()}
             <div className="mt-1 font-mono text-[11px] text-[#5d606b] tabular-nums">
               {dashboard.totalRealizedPnlUsd !== 0
                 ? `Unrealized ${mask(formatCurrencyAmount(dashboard.totalUnrealizedPnlUsd, 'USD', 2, true))} · Realized ${mask(formatCurrencyAmount(dashboard.totalRealizedPnlUsd, 'USD', 2, true))}`
@@ -1022,6 +1095,25 @@ export function PortfolioView({
             >
               {mask(formatCurrencyAmount(dashboard.totalCostBasisUsd, 'USD', 2))}
             </div>
+            {holdings.length > 0 &&
+              !privacyMode &&
+              eurRate &&
+              (() => {
+                const costBasisEur = formatEurEquivalent(
+                  dashboard.totalCostBasisUsd,
+                  eurRate.rate,
+                  { privacyMode }
+                );
+                return costBasisEur ? (
+                  <div
+                    data-testid="portfolio-cost-basis-eur"
+                    title={formatEurRateTooltip(eurRate, { historical: true, privacyMode })}
+                    className="mt-0.5 font-mono text-[11px] text-[#787b86] tabular-nums"
+                  >
+                    {costBasisEur}
+                  </div>
+                ) : null;
+              })()}
             <div className="mt-1 text-[11px] text-[#5d606b]">
               {dashboard.hasFxConvertedHoldings
                 ? 'Active invested capital (non-USD converted via live FX)'
@@ -1372,7 +1464,12 @@ export function PortfolioView({
                               </td>
 
                               <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono tabular-nums">
-                                <div className="font-semibold leading-tight text-white text-[length:var(--vv-price-size)]">
+                                <div
+                                  title={formatEurRowTooltip(row.valueUsd, eurRate, {
+                                    privacyMode,
+                                  })}
+                                  className="font-semibold leading-tight text-white text-[length:var(--vv-price-size)]"
+                                >
                                   {mask(formatCurrencyAmount(row.valueUsd, 'USD', 2))}
                                 </div>
                                 <div className="mt-0.5 text-[11px] text-[#787b86]">
@@ -1387,7 +1484,14 @@ export function PortfolioView({
                               <td className="px-3 py-[var(--vv-portfolio-table-py)] text-right font-mono tabular-nums">
                                 {val.totalPnlUsd !== null ? (
                                   <div className={pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}>
-                                    <div className="font-semibold leading-tight text-[length:var(--vv-price-size)]">
+                                    <div
+                                      title={formatEurRowTooltip(val.totalPnlUsd, eurRate, {
+                                        signed: true,
+                                        historical: true,
+                                        privacyMode,
+                                      })}
+                                      className="font-semibold leading-tight text-[length:var(--vv-price-size)]"
+                                    >
                                       {mask(formatCurrencyAmount(val.totalPnlUsd, 'USD', 2, true))}
                                     </div>
                                     {val.totalPnlPct !== null && (
@@ -1575,11 +1679,19 @@ export function PortfolioView({
                           </div>
 
                           <div className="shrink-0 text-right font-mono tabular-nums">
-                            <div className="font-semibold leading-tight text-white text-[length:var(--vv-price-size)]">
+                            <div
+                              title={formatEurRowTooltip(row.valueUsd, eurRate, { privacyMode })}
+                              className="font-semibold leading-tight text-white text-[length:var(--vv-price-size)]"
+                            >
                               {mask(formatCurrencyAmount(row.valueUsd, 'USD', 2))}
                             </div>
                             {val.totalPnlUsd !== null && (
                               <div
+                                title={formatEurRowTooltip(val.totalPnlUsd, eurRate, {
+                                  signed: true,
+                                  historical: true,
+                                  privacyMode,
+                                })}
                                 className={`mt-0.5 leading-tight text-[length:var(--vv-pct-size)] ${pnlUp ? 'text-[#089981]' : 'text-[#f23645]'}`}
                               >
                                 {mask(formatCurrencyAmount(val.totalPnlUsd, 'USD', 2, true))}
