@@ -4,6 +4,19 @@ All notable changes to **VinnieView** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.7] - 2027-01-01
+
+### Added
+- **Live `Avg Entry` Unrealized P&L (`%` before `$`):** Added color-coded live unrealized P&L next to both the yellow `Avg Entry` chart line label and the top-left `Avg` legend in `% ($)` order (e.g., `+51.2% (+$399.86)` or `-21.4% (-$228.95)`), with a percentage-only fallback when position quantity is missing or `<= 0` and smooth in-place live quote updates without flickering or recreating other overlays.
+
+### Changed
+- **Higher-Timeframe `Avg Entry` Readability Polish:** Elevated `Avg Entry` above standard horizontal drawings (`zLevel: 100`) with a tight canvas-matched knockout backdrop (`rgba(19, 23, 34, 0.92)`, `borderSize: 0`), upgraded unrealized P&L colors to bold high-contrast emerald (`#34d399`) and bright coral-red (`#f87171`), added smart below-line flipping when another horizontal line sits within `16px` above and the `16px` band below is clear, and expanded the `Avg Entry` 2D collision bounding box width so staggered AI labels never overlap the P&L suffix. Kept all other horizontal and resting AI labels strictly transparent.
+
+### Fixed
+- **Key Facts JSON Truncation Fix (`1D` & `1W`):** Increased Gemini output token headroom with reduced thinking overhead (`thinkingLevel: 'LOW'`) on `/api/ticker/key-facts`, added an automatic single retry on truncated or malformed JSON responses, and returned a strict `502` error instead of falling back to raw JSON fragments as plain text.
+- **Self-Healing Frontend Cache:** Added Key Facts `localStorage` cache, API response, and legacy plain-text render guards to ignore previously cached raw or truncated JSON strings, prevent broken JSON from being persisted or displayed, and prompt a clean Refresh (`↻`) to self-heal corrupted entries.
+- **Unit Test Coverage:** Added backend and frontend regression tests covering Gemini JSON truncation retries, `502` rejection, corrupted cache self-healing, live `Avg Entry` unrealized P&L formatting (`%` before `$`), high-contrast colors, knockout backdrop, smart vertical flipping, and expanded 2D collision bounds (`287` offline unit tests passing).
+
 ## [1.2.6] - 2027-01-01
 
 ### Added
