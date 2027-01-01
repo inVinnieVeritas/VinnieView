@@ -15,6 +15,7 @@ import {
 import type {
   MarketPair,
   PortfolioHolding,
+  SerializedDrawing,
   StockSearchResult,
   WatchlistCollapsedSections,
   WatchlistFlagColor,
@@ -60,8 +61,13 @@ import {
   parseRatioSearchExpression,
 } from '../utils/ratio';
 
+import type { AiTaLevel, KeyFactsTimeframe } from '../utils/tickerDetails';
 import { AssetIcon } from './AssetIcon';
-import { SymbolDetailsCard, type ActiveBarsSummary } from './SymbolDetailsCard';
+import {
+  SymbolDetailsCard,
+  type ActiveBarsSummary,
+  type PlottedAiLevelsState,
+} from './SymbolDetailsCard';
 
 const FLAG_COLOR_META: Record<WatchlistFlagColor, { label: string; hex: string }> = {
   red: { label: 'Red', hex: '#f23645' },
@@ -643,6 +649,15 @@ interface WatchlistSidebarProps {
   onUtcDayOpenResolved?: (symbol: string, open: number, utcDayKey?: string) => void;
   mobileFullScreen?: boolean;
   portfolioPrivacyMode?: boolean;
+  plottedAiLevels?: PlottedAiLevelsState | null;
+  onPlottedAiLevelsChange?: (next: PlottedAiLevelsState | null) => void;
+  activeSymbolDrawings?: SerializedDrawing[];
+  onPinAiLevel?: (
+    symbol: string,
+    timeframe: KeyFactsTimeframe,
+    level: AiTaLevel,
+    levelIndex: number
+  ) => void;
   onOpenFullPortfolio: () => void;
   onClose: () => void;
 }
@@ -671,6 +686,10 @@ export function WatchlistSidebar({
   onUtcDayOpenResolved,
   mobileFullScreen = false,
   portfolioPrivacyMode = false,
+  plottedAiLevels = null,
+  onPlottedAiLevelsChange,
+  activeSymbolDrawings = [],
+  onPinAiLevel,
   onOpenFullPortfolio,
   onClose,
 }: WatchlistSidebarProps) {
@@ -1766,6 +1785,10 @@ export function WatchlistSidebar({
           pricePrecision={activePricePrecision}
           expanded={detailsExpanded}
           mobileFullScreen={mobileFullScreen}
+          plottedAiLevels={plottedAiLevels}
+          onPlottedAiLevelsChange={onPlottedAiLevelsChange}
+          symbolDrawings={activeSymbolDrawings}
+          onPinAiLevel={onPinAiLevel}
           onToggleExpanded={() => setDetailsExpanded((prev) => !prev)}
           onUtcDayOpenResolved={onUtcDayOpenResolved}
         />

@@ -6,9 +6,10 @@ import {
   formatOverlayLegendValue,
   type OverlayLegendStore,
 } from '../utils/chartOverlayLegend';
+import { useSymbolQuote } from '../services/quoteStore';
 import { formatTimeframeBadge } from '../utils/cronAlerts';
 import { formatPrice, getCurrencySymbol } from '../utils/market';
-import type { ChartPositionMatch } from '../utils/portfolio';
+import { computeAvgEntryUnrealizedPnl, type ChartPositionMatch } from '../utils/portfolio';
 import {
   DEFAULT_EMA_COLORS,
   DEFAULT_SMA_COLORS,
@@ -26,6 +27,7 @@ const NOOP_SUBSCRIBE = () => () => {};
 const GET_EMPTY_OVERLAY_SNAPSHOT = () => EMPTY_OVERLAY_LEGEND_SNAPSHOT;
 
 interface ChartIndicatorLegendProps {
+  symbol?: string;
   indicators: IndicatorSettings;
   hiddenIndicators: Partial<Record<IndicatorKey, boolean>>;
   activeInterval?: TimeframeInterval;
@@ -54,6 +56,7 @@ interface LegendRow {
 }
 
 export function ChartIndicatorLegend({
+  symbol,
   indicators,
   hiddenIndicators,
   activeInterval,
@@ -162,6 +165,20 @@ export function ChartIndicatorLegend({
     chartPosition?.avgBuyPrice !== null &&
     chartPosition?.avgBuyPrice !== undefined &&
     chartPosition.avgBuyPrice > 0;
+  const liveQuote = useSymbolQuote(hasAvgEntry && !hiddenForCompareMode ? symbol : null);
+  const liveCurrentPrice =
+    typeof liveQuote?.price === 'number' && Number.isFinite(liveQuote.price) && liveQuote.price > 0
+      ? liveQuote.price
+      : overlayValues.latestClose ?? null;
+  const avgEntryPnl =
+    hasAvgEntry && chartPosition && chartPosition.avgBuyPrice !== null
+      ? computeAvgEntryUnrealizedPnl({
+          avgEntryPrice: chartPosition.avgBuyPrice,
+          currentPrice: liveCurrentPrice,
+          quantity: chartPosition.totalQuantity,
+          currency: chartPosition.currency,
+        })
+      : null;
   const executionCount = chartPosition?.executions.length ?? 0;
   const showPositionRow = Boolean(
     chartPosition?.hasMatchedHolding &&
@@ -436,6 +453,18 @@ export function ChartIndicatorLegend({
                 Avg {getCurrencySymbol(chartPosition.currency)}
                 {formatPrice(chartPosition.avgBuyPrice, pricePrecision)}
               </span>
+              {avgEntryPnl && (
+                <span
+                  data-testid="legend-avg-entry-pnl"
+                  style={{
+                    fontSize: `${badgeFontSize}px`,
+                    color: showAvgEntryLine ? avgEntryPnl.color : undefined,
+                  }}
+                  className={`tabular-nums ${showAvgEntryLine ? '' : 'opacity-65'}`}
+                >
+                  {avgEntryPnl.text}
+                </span>
+              )}
               {showAvgEntryLine ? (
                 <Eye className="h-3 w-3 shrink-0 text-[#fbbf24]" />
               ) : (

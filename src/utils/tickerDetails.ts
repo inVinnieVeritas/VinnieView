@@ -1,4 +1,47 @@
 import { isDemoMode } from './demoMode';
+import {
+  PINNED_AI_LEVEL_COLOR,
+  PINNED_AI_LEVEL_DUPLICATE_TOLERANCE,
+  PINNED_AI_LEVEL_LINE_WIDTH,
+  buildPinnedAiLevelDrawing,
+  formatPinnedAiLevelLabel,
+  getAiTaLevelKey,
+  getKeyFactsCacheKey,
+  hasMatchingHorizontalDrawing,
+  looksLikeRawKeyFactsJson,
+  parseKeyFactsTimeframe,
+  sanitizeStructuredKeyFacts,
+  synthesizeKeyFactsSummary,
+  type AiTaLevel,
+  type AiTaLevelType,
+  type CachedKeyFacts,
+  type KeyFactsBias,
+  type KeyFactsMetrics,
+  type KeyFactsTimeframe,
+  type StructuredKeyFacts,
+} from './keyFacts';
+
+export {
+  PINNED_AI_LEVEL_COLOR,
+  PINNED_AI_LEVEL_DUPLICATE_TOLERANCE,
+  PINNED_AI_LEVEL_LINE_WIDTH,
+  buildPinnedAiLevelDrawing,
+  formatPinnedAiLevelLabel,
+  getAiTaLevelKey,
+  getKeyFactsCacheKey,
+  hasMatchingHorizontalDrawing,
+  looksLikeRawKeyFactsJson,
+  parseKeyFactsTimeframe,
+  sanitizeStructuredKeyFacts,
+  synthesizeKeyFactsSummary,
+  type AiTaLevel,
+  type AiTaLevelType,
+  type CachedKeyFacts,
+  type KeyFactsBias,
+  type KeyFactsMetrics,
+  type KeyFactsTimeframe,
+  type StructuredKeyFacts,
+};
 
 export interface DailyCandle {
   timestamp: number; // ms epoch
@@ -72,16 +115,10 @@ export interface SupportResistanceContext {
   low52w: number | null;
 }
 
-export interface CachedKeyFacts {
-  symbol: string;
-  summary: string;
-  generatedAt: number;
-  model?: string;
-}
-
 const DAY_MS = 86_400_000;
-const KEY_FACTS_STORAGE_KEY = 'vinnieview_key_facts_v1';
-const MAX_CACHED_KEY_FACTS = 100;
+export const KEY_FACTS_STORAGE_KEY = 'vinnieview_key_facts_v1';
+export const KEY_FACTS_TIMEFRAME_PREF_KEY = 'vinnieview_key_facts_tf_v1';
+const MAX_CACHED_KEY_FACTS = 160;
 
 const SEASONAL_COLORS_OLDEST_TO_NEWEST = ['#787b86', '#f59e0b', '#2962ff'] as const;
 
@@ -746,59 +783,212 @@ export function computeSupportResistanceLevels(
   };
 }
 
-// --- Key Facts localStorage Cache (Zero Auto-Fetch) ---
+// --- Key Facts localStorage Cache (Zero Auto-Fetch, Keyed by SYMBOL:TIMEFRAME) ---
 
-function readKeyFactsStore(): Record<string, CachedKeyFacts> {
-  if (typeof window === 'undefined' || !window.localStorage) return {};
+interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function resolveKeyFactsStorage(storage?: StorageLike | null): StorageLike | null {
+  if (storage !== undefined) return storage;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    return window.localStorage;
+  }
+  return null;
+}
+
+export function loadKeyFactsTimeframePreference(storage?: StorageLike | null): KeyFactsTimeframe {
+  const store = resolveKeyFactsStorage(storage);
+  if (!store) return '1D';
   try {
-    const raw = window.localStorage.getItem(KEY_FACTS_STORAGE_KEY);
+    const raw = store.getItem(KEY_FACTS_TIMEFRAME_PREF_KEY);
+    const parsed = parseKeyFactsTimeframe(raw);
+    return parsed.ok ? parsed.timeframe : '1D';
+  } catch {
+    return '1D';
+  }
+}
+
+export function saveKeyFactsTimeframePreference(
+  timeframe: KeyFactsTimeframe,
+  storage?: StorageLike | null
+): void {
+  const store = resolveKeyFactsStorage(storage);
+  if (!store) return;
+  try {
+    store.setItem(KEY_FACTS_TIMEFRAME_PREF_KEY, timeframe);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function readKeyFactsStore(storage?: StorageLike | null): Record<string, Record<string, unknown>> {
+  const store = resolveKeyFactsStorage(storage);
+  if (!store) return {};
+  try {
+    const raw = store.getItem(KEY_FACTS_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return {};
-    return parsed as Record<string, CachedKeyFacts>;
+    return parsed as Record<string, Record<string, unknown>>;
   } catch {
     return {};
   }
 }
 
-export function loadCachedKeyFacts(symbol: string): CachedKeyFacts | null {
-  const key = symbol.trim().toUpperCase();
-  if (!key) return null;
-  const store = readKeyFactsStore();
-  const entry = store[key];
-  if (!entry || typeof entry.summary !== 'string' || !entry.summary.trim()) return null;
-  return entry;
+function normalizeCachedKeyFactsEntry(
+  rawEntry: unknown,
+  fallbackSymbol: string,
+  timeframe: KeyFactsTimeframe
+): CachedKeyFacts | null {
+  if (!rawEntry || typeof rawEntry !== 'object') return null;
+  const obj = rawEntry as Record<string, unknown>;
+  const symbol =
+    typeof obj.symbol === 'string' && obj.symbol.trim()
+      ? obj.symbol.trim().toUpperCase()
+      : fallbackSymbol;
+  const generatedAt =
+    typeof obj.generatedAt === 'number' && Number.isFinite(obj.generatedAt)
+      ? obj.generatedAt
+      : Date.now();
+  const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : undefined;
+
+  const structured = obj.structured
+    ? sanitizeStructuredKeyFacts(obj.structured, { timeframe })
+    : null;
+
+  const rawSummary = typeof obj.summary === 'string' ? obj.summary.trim() : '';
+  const summaryIsCorruptedJson = looksLikeRawKeyFactsJson(rawSummary);
+  if (!structured && summaryIsCorruptedJson) {
+    return null;
+  }
+
+  const summary =
+    (!summaryIsCorruptedJson ? rawSummary : '') ||
+    (structured ? synthesizeKeyFactsSummary(structured) : '');
+  if (!summary && !structured) return null;
+
+  return {
+    symbol,
+    timeframe,
+    summary,
+    ...(structured ? { structured } : {}),
+    generatedAt,
+    ...(model ? { model } : {}),
+  };
+}
+
+function isRawEntryCorruptedJson(rawEntry: unknown, timeframe: KeyFactsTimeframe): boolean {
+  if (!rawEntry || typeof rawEntry !== 'object') return false;
+  const obj = rawEntry as Record<string, unknown>;
+  const structured = obj.structured
+    ? sanitizeStructuredKeyFacts(obj.structured, { timeframe })
+    : null;
+  if (structured) return false;
+  const rawSummary = typeof obj.summary === 'string' ? obj.summary.trim() : '';
+  return looksLikeRawKeyFactsJson(rawSummary);
+}
+
+export function hasCorruptedCachedKeyFacts(
+  symbol: string,
+  timeframe: KeyFactsTimeframe = '1D',
+  storage?: StorageLike | null
+): boolean {
+  const normalizedSymbol = symbol.trim().toUpperCase();
+  if (!normalizedSymbol) return false;
+  const store = readKeyFactsStore(storage);
+  const tfKey = getKeyFactsCacheKey(normalizedSymbol, timeframe);
+  if (tfKey in store) {
+    return isRawEntryCorruptedJson(store[tfKey], timeframe);
+  }
+  if (timeframe === '1D' && normalizedSymbol in store) {
+    return isRawEntryCorruptedJson(store[normalizedSymbol], '1D');
+  }
+  return false;
+}
+
+export function loadCachedKeyFacts(
+  symbol: string,
+  timeframe: KeyFactsTimeframe = '1D',
+  storage?: StorageLike | null
+): CachedKeyFacts | null {
+  const normalizedSymbol = symbol.trim().toUpperCase();
+  if (!normalizedSymbol) return null;
+  const store = readKeyFactsStore(storage);
+  const tfKey = getKeyFactsCacheKey(normalizedSymbol, timeframe);
+  const direct = normalizeCachedKeyFactsEntry(store[tfKey], normalizedSymbol, timeframe);
+  if (direct) return direct;
+
+  // Backwards compatibility: legacy single-key plain-text entries map cleanly to 1D fallback
+  if (timeframe === '1D') {
+    return normalizeCachedKeyFactsEntry(store[normalizedSymbol], normalizedSymbol, '1D');
+  }
+  return null;
 }
 
 export function saveCachedKeyFacts(
   symbol: string,
-  summary: string,
+  summaryOrPayload:
+    | string
+    | {
+        summary?: string;
+        structured?: StructuredKeyFacts | null;
+        timeframe?: KeyFactsTimeframe;
+      },
   generatedAt = Date.now(),
-  model?: string
+  model?: string,
+  storage?: StorageLike | null
 ): CachedKeyFacts {
-  const key = symbol.trim().toUpperCase();
+  const normalizedSymbol = symbol.trim().toUpperCase();
+  const timeframe: KeyFactsTimeframe =
+    typeof summaryOrPayload === 'string'
+      ? '1D'
+      : summaryOrPayload.timeframe ?? summaryOrPayload.structured?.timeframe ?? '1D';
+  const structured =
+    typeof summaryOrPayload === 'string' ? undefined : (summaryOrPayload.structured ?? undefined);
+  const rawSummary =
+    typeof summaryOrPayload === 'string'
+      ? summaryOrPayload.trim()
+      : (summaryOrPayload.summary ?? '').trim();
+  const summaryIsCorruptedJson = looksLikeRawKeyFactsJson(rawSummary);
+  const summary =
+    (!summaryIsCorruptedJson ? rawSummary : '') ||
+    (structured ? synthesizeKeyFactsSummary(structured) : '');
+
   const entry: CachedKeyFacts = {
-    symbol: key,
-    summary: summary.trim(),
+    symbol: normalizedSymbol,
+    timeframe,
+    summary,
+    ...(structured ? { structured } : {}),
     generatedAt,
     ...(model ? { model } : {}),
   };
 
-  if (typeof window !== 'undefined' && window.localStorage) {
+  // Never persist corrupted raw/truncated JSON strings without a valid structured payload
+  if (!structured && summaryIsCorruptedJson) {
+    return entry;
+  }
+
+  const storeObj = resolveKeyFactsStorage(storage);
+  if (storeObj) {
     try {
-      const store = readKeyFactsStore();
-      store[key] = entry;
+      const store = readKeyFactsStore(storeObj);
+      const cacheKey = getKeyFactsCacheKey(normalizedSymbol, timeframe);
+      store[cacheKey] = entry as unknown as Record<string, unknown>;
       const keys = Object.keys(store);
       if (keys.length > MAX_CACHED_KEY_FACTS) {
-        const sorted = keys.sort(
-          (a, b) => (store[a]?.generatedAt ?? 0) - (store[b]?.generatedAt ?? 0)
-        );
+        const sorted = keys.sort((a, b) => {
+          const aTs = typeof store[a]?.generatedAt === 'number' ? (store[a].generatedAt as number) : 0;
+          const bTs = typeof store[b]?.generatedAt === 'number' ? (store[b].generatedAt as number) : 0;
+          return aTs - bTs;
+        });
         for (const oldKey of sorted.slice(0, keys.length - MAX_CACHED_KEY_FACTS)) {
           delete store[oldKey];
         }
       }
       if (!isDemoMode()) {
-        window.localStorage.setItem(KEY_FACTS_STORAGE_KEY, JSON.stringify(store));
+        storeObj.setItem(KEY_FACTS_STORAGE_KEY, JSON.stringify(store));
       }
     } catch {
       // Ignore storage quota errors

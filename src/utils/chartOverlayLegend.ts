@@ -21,6 +21,8 @@ export interface OverlayLegendValuesSnapshot {
   boll: OverlayBollValues | null;
   /** VWAP live value (null when VWAP is disabled or hidden). */
   vwap: number | null;
+  /** Latest candle close price (always reflects live bar, independent of crosshair hover). */
+  latestClose?: number | null;
 }
 
 export const EMPTY_OVERLAY_LEGEND_SNAPSHOT: OverlayLegendValuesSnapshot = Object.freeze({
@@ -28,6 +30,7 @@ export const EMPTY_OVERLAY_LEGEND_SNAPSHOT: OverlayLegendValuesSnapshot = Object
   sma: [],
   boll: null,
   vwap: null,
+  latestClose: null,
 });
 
 export interface EmptyCanvasTooltipDataSourceResult {
@@ -87,6 +90,7 @@ export interface ExtractOverlayLegendInput {
   smaResult?: ReadonlyArray<Record<string, unknown>> | null;
   bollResult?: ReadonlyArray<Record<string, unknown>> | null;
   vwapResult?: ReadonlyArray<Record<string, unknown>> | null;
+  latestClose?: number | null;
 }
 
 export function extractOverlayLegendSnapshot(
@@ -148,7 +152,14 @@ export function extractOverlayLegendSnapshot(
     vwap = readFiniteNumber(vwapResult?.[targetIndex], 'vwap');
   }
 
-  return { ema, sma, boll, vwap };
+  const latestClose =
+    typeof input.latestClose === 'number' &&
+    Number.isFinite(input.latestClose) &&
+    input.latestClose > 0
+      ? input.latestClose
+      : null;
+
+  return { ema, sma, boll, vwap, latestClose };
 }
 
 function areNumberArraysEqual(
@@ -168,6 +179,7 @@ export function areOverlayLegendSnapshotsEqual(
 ): boolean {
   if (a === b) return true;
   if (a.vwap !== b.vwap) return false;
+  if ((a.latestClose ?? null) !== (b.latestClose ?? null)) return false;
   if (!areNumberArraysEqual(a.ema, b.ema)) return false;
   if (!areNumberArraysEqual(a.sma, b.sma)) return false;
   if (a.boll === null || b.boll === null) {

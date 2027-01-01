@@ -1,8 +1,20 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Loader2, Lock, RefreshCw, Sparkles } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
+  Loader2,
+  Lock,
+  Plus,
+  RefreshCw,
+  Sparkles,
+} from 'lucide-react';
 import { authFetch, useFirebaseAuthUser } from '../utils/authFetch';
 import type {
   MarketPair,
+  SerializedDrawing,
   StockSearchResult,
   TickerQuote,
 } from '../types/trading';
@@ -34,10 +46,20 @@ import {
   computeVolumeVs30dAvg,
   formatCompactUsd,
   formatRelativeAge,
+  getAiTaLevelKey,
+  hasCorruptedCachedKeyFacts,
+  hasMatchingHorizontalDrawing,
   loadCachedKeyFacts,
+  loadKeyFactsTimeframePreference,
+  looksLikeRawKeyFactsJson,
+  sanitizeStructuredKeyFacts,
   saveCachedKeyFacts,
+  saveKeyFactsTimeframePreference,
+  type AiTaLevel,
   type CachedKeyFacts,
   type DailyCandle,
+  type KeyFactsBias,
+  type KeyFactsTimeframe,
 } from '../utils/tickerDetails';
 import { AssetIcon } from './AssetIcon';
 import { SeasonalsOverlayChart, TechnicalsGauge } from './TickerDetailsCharts';
@@ -62,6 +84,14 @@ interface TickerKeyStatsResponse {
   updatedAt: number;
 }
 
+export interface PlottedAiLevelsState {
+  symbol: string;
+  timeframe: KeyFactsTimeframe;
+  levels: AiTaLevel[];
+  hiddenLevelKeys?: string[];
+  currencySymbol?: string;
+}
+
 interface SymbolDetailsCardProps {
   symbol: string;
   pair?: MarketPair;
@@ -71,6 +101,15 @@ interface SymbolDetailsCardProps {
   pricePrecision?: number;
   expanded?: boolean;
   mobileFullScreen?: boolean;
+  plottedAiLevels?: PlottedAiLevelsState | null;
+  onPlottedAiLevelsChange?: (next: PlottedAiLevelsState | null) => void;
+  symbolDrawings?: SerializedDrawing[];
+  onPinAiLevel?: (
+    symbol: string,
+    timeframe: KeyFactsTimeframe,
+    level: AiTaLevel,
+    levelIndex: number
+  ) => void;
   onToggleExpanded?: () => void;
   onUtcDayOpenResolved?: (symbol: string, open: number, utcDayKey?: string) => void;
 }
@@ -124,6 +163,10 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
   pricePrecision = 2,
   expanded: controlledExpanded,
   mobileFullScreen = false,
+  plottedAiLevels = null,
+  onPlottedAiLevelsChange,
+  symbolDrawings = [],
+  onPinAiLevel,
   onToggleExpanded,
   onUtcDayOpenResolved,
 }) => {
@@ -144,21 +187,46 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
   const [stats, setStats] = useState<TickerKeyStatsResponse | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
 
-  // Strictly opt-in Key Facts state (NEVER auto-fetched!)
-  const [keyFacts, setKeyFacts] = useState<CachedKeyFacts | null>(() => loadCachedKeyFacts(symbol));
+  // Strictly opt-in Key Facts state with persisted 1D | 1W preference (NEVER auto-fetched!)
+  const [keyFactsTimeframe, setKeyFactsTimeframe] = useState<KeyFactsTimeframe>(() =>
+    loadKeyFactsTimeframePreference()
+  );
+  const [keyFacts, setKeyFacts] = useState<CachedKeyFacts | null>(() =>
+    loadCachedKeyFacts(symbol, loadKeyFactsTimeframePreference())
+  );
   const [keyFactsLoading, setKeyFactsLoading] = useState(false);
-  const [keyFactsError, setKeyFactsError] = useState<string | null>(null);
+  const [keyFactsError, setKeyFactsError] = useState<string | null>(() => {
+    const initialTf = loadKeyFactsTimeframePreference();
+    const initialEntry = loadCachedKeyFacts(symbol, initialTf);
+    return !initialEntry && hasCorruptedCachedKeyFacts(symbol, initialTf)
+      ? `Cached ${initialTf} Key Facts was incomplete. Click Refresh (↻) to reload.`
+      : null;
+  });
   const [relativeNow, setRelativeNow] = useState(() => Date.now());
 
   const cacheKey = symbol.trim().toUpperCase();
+  const activeSymbolRef = useRef(symbol);
+  activeSymbolRef.current = symbol;
+  const activeKfTimeframeRef = useRef<KeyFactsTimeframe>(keyFactsTimeframe);
+  activeKfTimeframeRef.current = keyFactsTimeframe;
+  const plottedAiLevelsRef = useRef<PlottedAiLevelsState | null>(plottedAiLevels);
+  plottedAiLevelsRef.current = plottedAiLevels;
+  const keyFactsRequestIdRef = useRef(0);
 
-  // Sync cached Key Facts from localStorage on ticker switch (0 API calls)
+  // Sync cached Key Facts from localStorage on ticker or 1D/1W switch (0 API calls)
+  // Incrementing keyFactsRequestIdRef also invalidates any stale in-flight request UI mutation.
   useEffect(() => {
-    setKeyFacts(loadCachedKeyFacts(symbol));
-    setKeyFactsError(null);
+    keyFactsRequestIdRef.current += 1;
+    const cachedEntry = loadCachedKeyFacts(symbol, keyFactsTimeframe);
+    setKeyFacts(cachedEntry);
+    setKeyFactsError(
+      !cachedEntry && hasCorruptedCachedKeyFacts(symbol, keyFactsTimeframe)
+        ? `Cached ${keyFactsTimeframe} Key Facts was incomplete. Click Refresh (↻) to reload.`
+        : null
+    );
     setKeyFactsLoading(false);
     setRelativeNow(Date.now());
-  }, [symbol]);
+  }, [symbol, keyFactsTimeframe]);
 
   // Periodically tick relative timestamp label while a cached Key Facts card is visible
   useEffect(() => {
@@ -428,6 +496,95 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
     }
   }, [authUser]);
 
+  const isAiLevelsPlottedForActive = Boolean(
+    plottedAiLevels &&
+      plottedAiLevels.symbol.trim().toUpperCase() === cacheKey &&
+      plottedAiLevels.timeframe === keyFactsTimeframe &&
+      plottedAiLevels.levels.length > 0
+  );
+
+  const hiddenAiLevelKeySet = useMemo(() => {
+    if (!isAiLevelsPlottedForActive || !plottedAiLevels?.hiddenLevelKeys?.length) {
+      return new Set<string>();
+    }
+    return new Set(plottedAiLevels.hiddenLevelKeys);
+  }, [isAiLevelsPlottedForActive, plottedAiLevels?.hiddenLevelKeys]);
+
+  const handleSelectKeyFactsTimeframe = useCallback(
+    (nextTf: KeyFactsTimeframe) => {
+      if (nextTf === keyFactsTimeframe) return;
+      saveKeyFactsTimeframePreference(nextTf);
+      setKeyFactsTimeframe(nextTf);
+
+      // If AI levels are currently plotted on this symbol, swap in the selected timeframe's
+      // cached levels with fresh (empty) per-level exclusions, or cleanly turn plotting OFF.
+      const currentPlot = plottedAiLevelsRef.current;
+      if (currentPlot && currentPlot.symbol.trim().toUpperCase() === cacheKey) {
+        const nextCached = loadCachedKeyFacts(symbol, nextTf);
+        const nextLevels = nextCached?.structured?.levels ?? [];
+        if (nextLevels.length > 0) {
+          onPlottedAiLevelsChange?.({
+            symbol,
+            timeframe: nextTf,
+            levels: nextLevels,
+            hiddenLevelKeys: [],
+            currencySymbol: currencyPrefix,
+          });
+        } else {
+          onPlottedAiLevelsChange?.(null);
+        }
+      }
+    },
+    [keyFactsTimeframe, cacheKey, symbol, currencyPrefix, onPlottedAiLevelsChange]
+  );
+
+  const handleTogglePlotAiLevels = useCallback(() => {
+    const levels = keyFacts?.structured?.levels ?? [];
+    if (isAiLevelsPlottedForActive) {
+      onPlottedAiLevelsChange?.(null);
+      return;
+    }
+    if (levels.length === 0) return;
+    onPlottedAiLevelsChange?.({
+      symbol,
+      timeframe: keyFactsTimeframe,
+      levels,
+      hiddenLevelKeys: [],
+      currencySymbol: currencyPrefix,
+    });
+  }, [
+    keyFacts,
+    isAiLevelsPlottedForActive,
+    symbol,
+    keyFactsTimeframe,
+    currencyPrefix,
+    onPlottedAiLevelsChange,
+  ]);
+
+  const handleToggleSingleAiLevel = useCallback(
+    (levelKey: string) => {
+      const currentPlot = plottedAiLevelsRef.current;
+      if (
+        !currentPlot ||
+        currentPlot.symbol.trim().toUpperCase() !== cacheKey ||
+        currentPlot.timeframe !== keyFactsTimeframe
+      ) {
+        return;
+      }
+      const nextHidden = new Set(currentPlot.hiddenLevelKeys ?? []);
+      if (nextHidden.has(levelKey)) {
+        nextHidden.delete(levelKey);
+      } else {
+        nextHidden.add(levelKey);
+      }
+      onPlottedAiLevelsChange?.({
+        ...currentPlot,
+        hiddenLevelKeys: Array.from(nextHidden),
+      });
+    },
+    [cacheKey, keyFactsTimeframe, onPlottedAiLevelsChange]
+  );
+
   // Strictly opt-in Gemini Key Facts trigger (button click ONLY)
   const handleGenerateKeyFacts = useCallback(async () => {
     if (isDemoMode()) {
@@ -442,9 +599,13 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
       setKeyFactsError('Waiting for live price data.');
       return;
     }
+    const reqId = ++keyFactsRequestIdRef.current;
+    const targetSymbol = symbol;
+    const targetTimeframe = keyFactsTimeframe;
+    const targetCurrencyPrefix = currencyPrefix;
+
     setKeyFactsLoading(true);
     setKeyFactsError(null);
-    const targetSymbol = symbol;
 
     try {
       const response = await authFetch('/api/ticker/key-facts', {
@@ -452,6 +613,7 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           symbol: targetSymbol,
+          timeframe: targetTimeframe,
           assetName,
           price: livePrice,
           changePct: changePct ?? 0,
@@ -465,19 +627,29 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
           volumeRatio: volumeComparison.ratio,
         }),
       });
+      if (reqId !== keyFactsRequestIdRef.current) return;
       if (!response) {
         setKeyFactsError('Sign in required to generate Key Facts.');
         return;
       }
       const data = (await response.json().catch(() => null)) as {
         ok?: boolean;
+        timeframe?: KeyFactsTimeframe;
         summary?: string;
+        structured?: unknown;
+        bias?: unknown;
+        regime?: unknown;
+        metrics?: unknown;
+        levels?: unknown;
+        trigger?: unknown;
         generatedAt?: number;
         model?: string;
         error?: string;
       } | null;
+      if (reqId !== keyFactsRequestIdRef.current) return;
 
-      if (!response.ok || !data?.ok || !data.summary) {
+      if (!response.ok || !data?.ok || (!data.summary && !data.structured && !data.trigger)) {
+        // Keep any currently plotted AI levels intact on network/rate-limit/API error
         if (response.status === 401) {
           setKeyFactsError('Sign in required to generate Key Facts.');
         } else if (response.status === 403) {
@@ -490,28 +662,96 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
         return;
       }
 
+      const structuredCandidate =
+        data.structured ??
+        (data.bias || data.levels || data.trigger
+          ? {
+              bias: data.bias,
+              regime: data.regime,
+              metrics: data.metrics,
+              levels: data.levels,
+              trigger: data.trigger,
+            }
+          : null);
+      const structured = structuredCandidate
+        ? sanitizeStructuredKeyFacts(structuredCandidate, {
+            timeframe: targetTimeframe,
+            spotPrice: livePrice,
+          })
+        : null;
+
+      // Guard against raw/truncated JSON strings ever overwriting a valid cache
+      if (!structured && (!data.summary || looksLikeRawKeyFactsJson(data.summary))) {
+        setKeyFactsError(
+          'AI returned an incomplete Key Facts response. Click Refresh (↻) to try again.'
+        );
+        return;
+      }
+
       const saved = saveCachedKeyFacts(
         targetSymbol,
-        data.summary,
+        {
+          summary: data.summary,
+          structured,
+          timeframe: targetTimeframe,
+        },
         data.generatedAt ?? Date.now(),
         data.model
       );
+
+      // Guard against stale response after switching symbol or 1D/1W timeframe
+      if (
+        reqId !== keyFactsRequestIdRef.current ||
+        activeSymbolRef.current.trim().toUpperCase() !== targetSymbol.trim().toUpperCase() ||
+        activeKfTimeframeRef.current !== targetTimeframe
+      ) {
+        return;
+      }
+
       setKeyFacts(saved);
       setRelativeNow(Date.now());
+
+      // Keep plotting ON and swap in updated levels (resetting per-level exclusions) if plotting was active
+      const currentPlot = plottedAiLevelsRef.current;
+      if (
+        currentPlot &&
+        currentPlot.symbol.trim().toUpperCase() === targetSymbol.trim().toUpperCase()
+      ) {
+        const updatedLevels = saved.structured?.levels ?? [];
+        if (updatedLevels.length > 0) {
+          onPlottedAiLevelsChange?.({
+            symbol: targetSymbol,
+            timeframe: targetTimeframe,
+            levels: updatedLevels,
+            hiddenLevelKeys: [],
+            currencySymbol: targetCurrencyPrefix,
+          });
+        } else {
+          onPlottedAiLevelsChange?.(null);
+        }
+      }
     } catch {
-      setKeyFactsError('Network error while generating Key Facts.');
+      if (reqId === keyFactsRequestIdRef.current) {
+        // Preserve currently plotted AI levels untouched on network errors
+        setKeyFactsError('Network error while generating Key Facts.');
+      }
     } finally {
-      setKeyFactsLoading(false);
+      if (reqId === keyFactsRequestIdRef.current) {
+        setKeyFactsLoading(false);
+      }
     }
   }, [
     authUser,
     symbol,
+    keyFactsTimeframe,
+    currencyPrefix,
     assetName,
     livePrice,
     changePct,
     supportResistance,
     technicalsSummary,
     volumeComparison.ratio,
+    onPlottedAiLevelsChange,
   ]);
 
   const volUnitSuffix =
@@ -801,47 +1041,359 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
             )}
           </div>
 
-          {/* 6. On-Demand "Key Facts" AI Card (Click-to-Load Only) */}
+          {/* 6. On-Demand "Key Facts" AI Card (Click-to-Load Only, 1D | 1W Scannable Layout) */}
           <div
             data-testid="ticker-key-facts-card"
             className="rounded border border-[#2a2e39] bg-[#0b0e11] p-2.5"
           >
-            <div className="mb-1.5 flex items-center justify-between gap-1">
-              <div className="flex items-center gap-1.5">
-                <Sparkles className="h-3 w-3 text-[#5b8cff]" />
-                <span className="text-[10.5px] font-semibold tracking-wide text-[#d1d4dc]">
+            {/* Header Row 1: Title + 1D | 1W segmented toggle + Refresh */}
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Sparkles className="h-3 w-3 shrink-0 text-[#a78bfa]" />
+                <span className="truncate text-[10.5px] font-semibold tracking-wide text-[#d1d4dc]">
                   Key Facts
                 </span>
               </div>
-              {keyFacts && (
-                <button
-                  type="button"
-                  onClick={handleGenerateKeyFacts}
-                  disabled={keyFactsLoading}
-                  aria-label="Refresh Key Facts"
-                  title="Refresh Key Facts"
-                  data-testid="key-facts-refresh-btn"
-                  className="rounded p-0.5 text-[#787b86] transition-colors hover:bg-[#1e222d] hover:text-white disabled:opacity-50"
+              <div className="flex shrink-0 items-center gap-1">
+                <div
+                  role="group"
+                  aria-label="Key Facts timeframe"
+                  data-testid="key-facts-timeframe-toggle"
+                  className="inline-flex items-center rounded border border-[#2a2e39] bg-[#131722] p-0.5"
                 >
-                  <RefreshCw
-                    className={`h-3 w-3 ${keyFactsLoading ? 'animate-spin text-[#5b8cff]' : ''}`}
-                  />
-                </button>
-              )}
+                  {(['1D', '1W'] as const).map((tf) => {
+                    const active = keyFactsTimeframe === tf;
+                    return (
+                      <button
+                        key={tf}
+                        type="button"
+                        onClick={() => handleSelectKeyFactsTimeframe(tf)}
+                        data-testid={`key-facts-tf-${tf.toLowerCase()}`}
+                        aria-pressed={active}
+                        className={`rounded-sm px-1.5 py-0.5 font-mono text-[9.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-[#2a2e39] text-white'
+                            : 'text-[#787b86] hover:text-[#d1d4dc]'
+                        }`}
+                      >
+                        {tf}
+                      </button>
+                    );
+                  })}
+                </div>
+                {(keyFacts || (keyFactsError && authUser)) && (
+                  <button
+                    type="button"
+                    onClick={handleGenerateKeyFacts}
+                    disabled={keyFactsLoading}
+                    aria-label="Refresh Key Facts"
+                    title={`Refresh ${keyFactsTimeframe} Key Facts`}
+                    data-testid="key-facts-refresh-btn"
+                    className="rounded p-1 text-[#787b86] transition-colors hover:bg-[#1e222d] hover:text-white disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${keyFactsLoading ? 'animate-spin text-[#a78bfa]' : ''}`}
+                    />
+                  </button>
+                )}
+              </div>
             </div>
 
             {keyFacts ? (
-              <div>
-                <p className="text-[11px] leading-[1.45] text-[#c7cad3]">{keyFacts.summary}</p>
-                <div className="mt-1.5 flex items-center justify-between font-mono text-[9.5px] text-[#787b86]">
-                  <span>{formatRelativeAge(keyFacts.generatedAt, relativeNow)}</span>
-                  {keyFactsLoading && <span className="text-[#5b8cff]">Refreshing...</span>}
+              keyFacts.structured ? (
+                (() => {
+                  const s = keyFacts.structured;
+                  const biasStyles: Record<
+                    KeyFactsBias,
+                    { label: string; className: string }
+                  > = {
+                    bullish: {
+                      label: 'Bullish',
+                      className: 'border-[#089981]/40 bg-[#089981]/12 text-[#26c6a8]',
+                    },
+                    neutral: {
+                      label: 'Neutral',
+                      className: 'border-[#475569]/50 bg-[#1e222d] text-[#cbd5e1]',
+                    },
+                    bearish: {
+                      label: 'Bearish',
+                      className: 'border-[#f23645]/40 bg-[#f23645]/12 text-[#ff6b78]',
+                    },
+                  };
+                  const biasMeta = biasStyles[s.bias];
+                  const volLabel = keyFactsTimeframe === '1W' ? 'Vol 12w' : 'Vol 30d';
+                  const hasMetrics =
+                    s.metrics.rsi !== null ||
+                    s.metrics.volumeRatio !== null ||
+                    Boolean(s.metrics.rating);
+                  const levelCount = s.levels.length;
+
+                  return (
+                    <div className="mt-2 space-y-2">
+                      {/* Header Row 2: Bias/Regime + Updated Xm ago */}
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span
+                          data-testid="key-facts-bias-pill"
+                          className={`inline-flex max-w-[138px] items-center truncate rounded border px-1.5 py-0.5 text-[9.5px] font-semibold leading-tight ${biasMeta.className}`}
+                          title={`${biasMeta.label} · ${s.regime}`}
+                        >
+                          <span className="truncate">
+                            {biasMeta.label} · {s.regime}
+                          </span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[9px] tabular-nums text-[#787b86]">
+                          {keyFactsLoading
+                            ? 'Refreshing…'
+                            : formatRelativeAge(keyFacts.generatedAt, relativeNow)}
+                        </span>
+                      </div>
+
+                      {/* Compact Metric Chips Row */}
+                      {hasMetrics && (
+                        <div
+                          data-testid="key-facts-metrics-row"
+                          className="flex flex-wrap items-center gap-1 border-t border-[#1e222d] pt-1.5"
+                        >
+                          {s.metrics.rsi !== null && (
+                            <span className="inline-flex items-center gap-1 rounded bg-[#131722] px-1.5 py-0.5 font-mono text-[9.5px] tabular-nums text-[#c7cad3]">
+                              <span className="text-[#787b86]">RSI</span>
+                              <span className="font-semibold text-[#e5e7eb]">
+                                {s.metrics.rsi.toFixed(1)}
+                              </span>
+                            </span>
+                          )}
+                          {s.metrics.volumeRatio !== null && (
+                            <span className="inline-flex items-center gap-1 rounded bg-[#131722] px-1.5 py-0.5 font-mono text-[9.5px] tabular-nums text-[#c7cad3]">
+                              <span className="text-[#787b86]">{volLabel}</span>
+                              <span className="font-semibold text-[#e5e7eb]">
+                                {s.metrics.volumeRatio.toFixed(2)}x
+                              </span>
+                            </span>
+                          )}
+                          {s.metrics.rating && (
+                            <span
+                              className={`inline-flex items-center rounded bg-[#131722] px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                                s.metrics.rating.toLowerCase().includes('buy')
+                                  ? 'text-[#26c6a8]'
+                                  : s.metrics.rating.toLowerCase().includes('sell')
+                                    ? 'text-[#ff6b78]'
+                                    : 'text-[#cbd5e1]'
+                              }`}
+                            >
+                              {s.metrics.rating}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Scannable Key Levels Rows (display-only with full hover tooltip + per-level eye toggle while plotted) */}
+                      {levelCount > 0 && (
+                        <div
+                          data-testid="key-facts-levels-list"
+                          className="space-y-1 border-t border-[#1e222d] pt-1.5"
+                        >
+                          <div className="flex items-center justify-between text-[9.5px] font-medium text-[#787b86]">
+                            <span>Key Levels ({keyFactsTimeframe})</span>
+                            <span className="font-mono text-[9px] text-[#64748b]">Price</span>
+                          </div>
+                          <div className="divide-y divide-[#1e222d]/80">
+                            {s.levels.map((lvl, idx) => {
+                              const levelKey = getAiTaLevelKey(lvl, idx);
+                              const isHiddenOnChart =
+                                isAiLevelsPlottedForActive && hiddenAiLevelKeySet.has(levelKey);
+                              const isPinned = hasMatchingHorizontalDrawing(
+                                symbolDrawings,
+                                lvl.price
+                              );
+                              const typeLabel =
+                                lvl.type === 'target'
+                                  ? 'Target'
+                                  : lvl.type === 'resistance'
+                                    ? 'Res'
+                                    : 'Sup';
+                              const typeColor =
+                                lvl.type === 'target'
+                                  ? 'text-[#c084fc]'
+                                  : lvl.type === 'resistance'
+                                    ? 'text-[#f87171]'
+                                    : 'text-[#34d399]';
+                              const formattedPrice = `${currencyPrefix}${formatPrice(
+                                lvl.price,
+                                pricePrecision
+                              )}`;
+                              const tooltipText = lvl.note
+                                ? `${lvl.label} (${formattedPrice}) — ${lvl.note}`
+                                : `${lvl.label} (${formattedPrice})`;
+
+                              return (
+                                <div
+                                  key={`${lvl.type}-${lvl.price}-${idx}`}
+                                  title={tooltipText}
+                                  className={`py-1.5 first:pt-1 last:pb-0 transition-opacity ${
+                                    isHiddenOnChart ? 'opacity-50' : ''
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <div className="flex min-w-0 items-baseline gap-1.5">
+                                      <span
+                                        className={`shrink-0 text-[10px] font-semibold ${typeColor}`}
+                                      >
+                                        {typeLabel}
+                                      </span>
+                                      <span className="truncate text-[10.5px] font-medium text-[#e2e8f0]">
+                                        {lvl.label}
+                                      </span>
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      <span className="font-mono text-[11px] font-semibold tabular-nums text-white">
+                                        {formattedPrice}
+                                      </span>
+                                      {isAiLevelsPlottedForActive && onPlottedAiLevelsChange && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleToggleSingleAiLevel(levelKey)}
+                                          data-testid={`ai-level-eye-toggle-${idx}`}
+                                          aria-pressed={!isHiddenOnChart}
+                                          aria-label={
+                                            isHiddenOnChart
+                                              ? `Show ${lvl.label} on chart`
+                                              : `Hide ${lvl.label} on chart`
+                                          }
+                                          title={
+                                            isHiddenOnChart
+                                              ? `Show ${lvl.label} on chart`
+                                              : `Hide ${lvl.label} on chart`
+                                          }
+                                          className={`rounded p-0.5 transition-colors ${
+                                            isHiddenOnChart
+                                              ? 'text-[#64748b] hover:bg-[#1e222d] hover:text-[#cbd5e1]'
+                                              : 'text-[#c084fc] hover:bg-[#2e1065]/70 hover:text-white'
+                                          }`}
+                                        >
+                                          {isHiddenOnChart ? (
+                                            <EyeOff className="h-3.5 w-3.5" />
+                                          ) : (
+                                            <Eye className="h-3.5 w-3.5" />
+                                          )}
+                                        </button>
+                                      )}
+                                      {onPinAiLevel &&
+                                        (isPinned ? (
+                                          <button
+                                            type="button"
+                                            disabled
+                                            data-testid={`ai-level-pin-btn-${idx}`}
+                                            data-pinned="true"
+                                            aria-label="Saved to chart drawings"
+                                            title="Saved to chart drawings"
+                                            className="cursor-default rounded p-0.5 text-[#089981]"
+                                          >
+                                            <Check className="h-3.5 w-3.5" />
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              onPinAiLevel(symbol, keyFactsTimeframe, lvl, idx)
+                                            }
+                                            data-testid={`ai-level-pin-btn-${idx}`}
+                                            data-pinned="false"
+                                            aria-label={`Pin ${lvl.label} to chart drawings`}
+                                            title={`Pin ${lvl.label} to chart drawings`}
+                                            className="rounded p-0.5 text-[#94a3b8] transition-colors hover:bg-[#2e1065]/70 hover:text-[#c084fc]"
+                                          >
+                                            <Plus className="h-3.5 w-3.5" />
+                                          </button>
+                                        ))}
+                                    </div>
+                                  </div>
+                                  {lvl.note && (
+                                    <p className="mt-1 line-clamp-2 text-[12px] leading-[1.35] text-[#cbd5e1]">
+                                      {lvl.note}
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Highlighted 1-Sentence Trigger Callout */}
+                      <div
+                        data-testid="key-facts-trigger-callout"
+                        className="rounded border border-[#2a2e39] bg-[#131722] px-2 py-1.5"
+                      >
+                        <div className="mb-0.5 text-[9.5px] font-semibold tracking-wide text-[#c084fc]">
+                          Trigger
+                        </div>
+                        <p className="text-[11px] leading-[1.4] text-[#e2e8f0]">{s.trigger}</p>
+                      </div>
+
+                      {/* Opt-in Ephemeral Chart Plot Toggle */}
+                      {levelCount > 0 && onPlottedAiLevelsChange && (
+                        <button
+                          type="button"
+                          onClick={handleTogglePlotAiLevels}
+                          data-testid="plot-ai-levels-btn"
+                          aria-pressed={isAiLevelsPlottedForActive}
+                          className={`flex w-full items-center justify-center gap-1.5 rounded border px-2 py-1.5 text-[10.5px] font-medium transition-colors whitespace-nowrap ${
+                            isAiLevelsPlottedForActive
+                              ? 'border-[#c084fc] bg-[#2e1065] text-white hover:bg-[#3b0764]'
+                              : 'border-[#c084fc]/50 bg-[#2e1065]/60 text-[#e9d5ff] hover:bg-[#2e1065] hover:text-white'
+                          }`}
+                        >
+                          {isAiLevelsPlottedForActive ? (
+                            <>
+                              <EyeOff className="h-3 w-3 shrink-0" />
+                              <span>Hide AI {keyFactsTimeframe} Levels</span>
+                            </>
+                          ) : (
+                            <>
+                              <Eye className="h-3 w-3 shrink-0" />
+                              <span>
+                                Plot AI {keyFactsTimeframe} Levels ({levelCount})
+                              </span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : !looksLikeRawKeyFactsJson(keyFacts.summary) ? (
+                /* Graceful Legacy Plain-Text Cache Fallback */
+                <div className="mt-2">
+                  <p className="text-[11px] leading-[1.45] text-[#c7cad3]">{keyFacts.summary}</p>
+                  <div className="mt-1.5 flex items-center justify-between font-mono text-[9.5px] text-[#787b86]">
+                    <span>{formatRelativeAge(keyFacts.generatedAt, relativeNow)}</span>
+                    {keyFactsLoading && <span className="text-[#a78bfa]">Refreshing…</span>}
+                  </div>
                 </div>
-              </div>
+              ) : (
+                /* Recovery Prompt when Legacy Cache Contains Raw/Truncated JSON */
+                <div
+                  data-testid="key-facts-corrupted-fallback"
+                  className="mt-2 space-y-2 rounded border border-[#f23645]/35 bg-[#131722]/70 p-2"
+                >
+                  <p className="text-[10.5px] leading-snug text-[#cbd5e1]">
+                    Cached {keyFactsTimeframe} Key Facts was incomplete. Click Refresh (↻) to reload.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleGenerateKeyFacts}
+                    disabled={keyFactsLoading}
+                    className="flex w-full items-center justify-center gap-1.5 rounded border border-[#a78bfa]/45 bg-[#a78bfa]/12 px-2 py-1 text-[10.5px] font-medium text-[#c4b5fd] transition-colors hover:bg-[#a78bfa]/22 hover:text-white disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${keyFactsLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh {keyFactsTimeframe} Key Facts</span>
+                  </button>
+                </div>
+              )
             ) : authReady && !authUser ? (
               <div
                 data-testid="key-facts-signin-required"
-                className="space-y-2 rounded border border-[#1e222d] bg-[#131722]/70 p-2"
+                className="mt-2 space-y-2 rounded border border-[#1e222d] bg-[#131722]/70 p-2"
               >
                 <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-[#d1d4dc]">
                   <Lock className="h-3 w-3 text-[#787b86]" />
@@ -863,26 +1415,27 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
                 )}
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="mt-2 space-y-2">
                 <p className="text-[10.5px] leading-snug text-[#787b86]">
-                  On-demand 3-sentence brief on S/R zones, momentum, and near-term risk.
+                  On-demand structured {keyFactsTimeframe} brief with bias, key TA levels, and
+                  actionable trigger.
                 </p>
                 <button
                   type="button"
                   onClick={handleGenerateKeyFacts}
                   disabled={keyFactsLoading}
                   data-testid="generate-key-facts-btn"
-                  className="flex w-full items-center justify-center gap-1.5 rounded border border-[#2962ff]/50 bg-[#2962ff]/15 px-2.5 py-1.5 text-[11px] font-medium text-[#5b8cff] transition-colors hover:bg-[#2962ff]/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+                  className="flex w-full items-center justify-center gap-1.5 rounded border border-[#a78bfa]/45 bg-[#a78bfa]/12 px-2.5 py-1.5 text-[11px] font-medium text-[#c4b5fd] transition-colors hover:bg-[#a78bfa]/22 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {keyFactsLoading ? (
                     <>
                       <Loader2 className="h-3 w-3 animate-spin" />
-                      <span>Generating...</span>
+                      <span>Generating {keyFactsTimeframe}…</span>
                     </>
                   ) : (
                     <>
                       <Sparkles className="h-3 w-3" />
-                      <span>Generate Key Facts</span>
+                      <span>Generate {keyFactsTimeframe} Key Facts</span>
                     </>
                   )}
                 </button>

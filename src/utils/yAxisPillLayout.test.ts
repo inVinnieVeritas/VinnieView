@@ -63,7 +63,7 @@ describe('Right-axis Y-axis price pill collision avoidance', () => {
     assert.equal(computeYAxisPillHeight(10, 1, 3, 0), 14);
     assert.deepEqual(
       Array.from(Y_AXIS_PILL_OVERLAY_NAMES).sort(),
-      ['avgEntryLine', 'horizontalRayLine', 'horizontalStraightLine', 'priceAlertLine']
+      ['aiTaLevelLine', 'avgEntryLine', 'horizontalRayLine', 'horizontalStraightLine', 'priceAlertLine']
     );
   });
 
@@ -469,6 +469,61 @@ describe('Right-axis Y-axis price pill collision avoidance', () => {
     assert.ok(yAlertBelow - half >= withCountdown!.bottom + DEFAULT_Y_AXIS_PILL_GAP - 1e-6);
     // Avg Entry stacks cleanly below the displaced alert without colliding
     assert.ok(yAvgEntry - yAlertBelow >= DEFAULT_Y_AXIS_PILL_HEIGHT + DEFAULT_Y_AXIS_PILL_GAP - 1e-6);
+  });
+
+  it('displaces aiTaLevelLine right-axis pills cleanly around the elevated live price tag and sibling pills', () => {
+    const nowMs = Date.UTC(2026, 0, 10, 12, 30, 0);
+    const barOpenMs = Date.UTC(2026, 0, 10, 12, 0, 0);
+    const toY = (price: number) => 250 + (700 - price) * 1.4;
+    const overlays = [
+      { id: 'ai_ta_level_1W_resistance_0', name: 'aiTaLevelLine', visible: true, points: [{ value: 704 }] },
+      { id: 'ai_ta_level_1W_support_1', name: 'aiTaLevelLine', visible: true, points: [{ value: 694 }] },
+      { id: 'alert_near', name: 'priceAlertLine', visible: true, points: [{ value: 692 }] },
+    ];
+    const chart = {
+      getDataList: () => [{ close: 700, timestamp: barOpenMs }],
+      getOverlays: () => overlays,
+      getStyles: () => ({ candle: { priceMark: DEFAULT_PRICE_MARK_STYLE } }),
+      getSymbol: () => ({ ticker: 'ZECUSDT' }),
+      getPeriod: () => ({ span: 1, type: 'hour' }),
+    };
+    const yAxis = { convertToPixel: toY, convertToNicePixel: toY };
+    const exclusion = computeLivePriceExclusionBox({
+      priceY: 250,
+      lastPrice: 700,
+      priceMarkStyle: DEFAULT_PRICE_MARK_STYLE,
+      hasCountdownText: true,
+    })!;
+
+    const yAiRes = resolveChartYAxisPillY({
+      chart,
+      yAxis,
+      overlay: overlays[0],
+      rawY: toY(704),
+      paneHeight: 500,
+      nowMs,
+    });
+    const yAiSup = resolveChartYAxisPillY({
+      chart,
+      yAxis,
+      overlay: overlays[1],
+      rawY: toY(694),
+      paneHeight: 500,
+      nowMs,
+    });
+    const yAlert = resolveChartYAxisPillY({
+      chart,
+      yAxis,
+      overlay: overlays[2],
+      rawY: toY(692),
+      paneHeight: 500,
+      nowMs,
+    });
+
+    const half = DEFAULT_Y_AXIS_PILL_HEIGHT / 2;
+    assert.ok(yAiRes + half <= exclusion.top - DEFAULT_Y_AXIS_PILL_GAP + 1e-6);
+    assert.ok(yAiSup - half >= exclusion.bottom + DEFAULT_Y_AXIS_PILL_GAP - 1e-6);
+    assert.ok(yAlert - yAiSup >= DEFAULT_Y_AXIS_PILL_HEIGHT + DEFAULT_Y_AXIS_PILL_GAP - 1e-6);
   });
 });
 

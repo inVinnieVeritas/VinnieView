@@ -4,6 +4,31 @@ All notable changes to **VinnieView** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.6] - 2027-01-01
+
+### Added
+- **Live `Avg Entry` Unrealized P&L (`%` before `$`):** Added color-coded live unrealized P&L next to both the yellow `Avg Entry` chart line label and the top-left `Avg` legend in `% ($)` order (e.g., `+51.2% (+$399.86)` or `-21.4% (-$228.95)`), with a percentage-only fallback when position quantity is missing or `<= 0` and smooth in-place live quote updates without flickering or recreating other overlays.
+
+### Changed
+- **Higher-Timeframe `Avg Entry` Readability Polish:** Elevated `Avg Entry` above standard horizontal drawings (`zLevel: 100`) with a tight canvas-matched knockout backdrop (`rgba(19, 23, 34, 0.92)`, `borderSize: 0`), upgraded unrealized P&L colors to bold high-contrast emerald (`#34d399`) and bright coral-red (`#f87171`), added smart below-line flipping when another horizontal line sits within `16px` above and the `16px` band below is clear, and expanded the `Avg Entry` 2D collision bounding box width so staggered AI labels never overlap the P&L suffix. Kept all other horizontal and resting AI labels strictly transparent.
+
+### Fixed
+- **Key Facts JSON Truncation Fix (`1D` & `1W`):** Increased Gemini output token headroom with reduced thinking overhead (`thinkingLevel: 'LOW'`) on `/api/ticker/key-facts`, added an automatic single retry on truncated or malformed JSON responses, and returned a strict `502` error instead of falling back to raw JSON fragments as plain text.
+- **Self-Healing Frontend Cache:** Added Key Facts `localStorage` cache, API response, and legacy plain-text render guards to ignore previously cached raw or truncated JSON strings, prevent broken JSON from being persisted or displayed, and prompt a clean Refresh (`↻`) to self-heal corrupted entries.
+- **Unit Test Coverage:** Added backend and frontend regression tests covering Gemini JSON truncation retries, `502` rejection, corrupted cache self-healing, live `Avg Entry` unrealized P&L formatting (`%` before `$`), high-contrast colors, knockout backdrop, smart vertical flipping, and expanded 2D collision bounds (`287` offline unit tests passing).
+
+## [1.2.5] - 2026-12-30
+
+### Added
+- **Scannable `1D | 1W` AI Key Facts Card:** Redesigned the right-sidebar **Key Facts** panel with a compact two-row header, an independent `1D | 1W` timeframe toggle (persisted locally and decoupled from the main chart interval), a bias/regime pill, a key metric strip, readable `12px` 2-line level notes with full hover tooltips, and an evergreen trigger callout. Keyed both server and `localStorage` caches by `symbol:timeframe` (keeping legacy single-key plain-text entries readable as `1D` fallbacks), guarded against stale in-flight responses when switching symbols or timeframes, and preserved last-known facts safely on refresh errors.
+- **Real `1W` Grounding & Moving-Average Technical Context:** Extended `/api/ticker/key-facts` to compute and ground `1W` analysis on real UTC-aligned weekly candles, weekly swing highs/lows, pivots, weekly RSI(14), completed-week volume ratios, and weekly technical ratings, with `0.25x`–`3.0x` server-side price bounds, concise level notes, and bias/rating alignment rules. Added `EMA 21/50/200` (SMA-seeded) and `SMA 20/50/200` computation with price, percentage distance from spot, and stack alignment summary (omitting unavailable long periods cleanly while keeping fast MAs out of standalone horizontal levels and `200 SMA/EMA` eligible as a major macro barrier).
+- **Ephemeral AI TA Chart Overlays:** Added an opt-in `Plot AI 1D/1W Levels (N)` toggle rendering `AI_TA_LEVELS_GROUP` as crisp `1px` `[6, 4]` bright violet (`#c084fc`) dashed lines with transparent resting left `AI 1D/1W` labels, a light translucent hover-only pill for expanded notes, outlined right Y-axis price pills below the live price tag, per-level eye visibility toggles, and automatic hiding during `% Compare` mode.
+- **Per-Level Pin (`+`) to Permanent Drawings:** Added a per-level `+` button on each Key Level row that silently promotes an AI level into a permanent, editable, Firestore-synced `1px` solid violet (`#c084fc`) horizontal line with undo/redo and Demo Mode local-only support. Automatically unhides hidden chart drawings, detects existing lines within `0.05%` (flipping the button to `✓`), hides overlapping ephemeral dashed lines, and falls back cleanly when triggered from the **Portfolio** view while the chart is unmounted.
+- **Unit Test Coverage:** Expanded offline test coverage for `1D | 1W` Key Facts parsing/caching, weekly candle aggregation, `EMA/SMA` computation and prompt rules, ephemeral overlay and pin helpers, and left-aligned label collision layouts (`282` offline unit tests passing).
+
+### Changed
+- **Left-Aligned, Transparent Chart-Pane Line Labels:** Moved `horizontalStraightLine` text labels to the left edge of the candle pane (`12px` left margin) with left-zone collision avoidance and removed opaque background boxes behind `horizontalStraightLine`, `horizontalRayLine`, `Avg Entry`, and resting AI TA line labels (`backgroundColor: 'transparent'`, `borderSize: 0`), keeping candles, Bollinger Bands, and grid lines unobstructed while preserving double-click text editing and right Y-axis price pills.
+
 ## [1.2.4] - 2026-12-25
 
 ### Added

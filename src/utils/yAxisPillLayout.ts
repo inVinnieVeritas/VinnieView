@@ -11,6 +11,7 @@ export const Y_AXIS_PILL_OVERLAY_NAMES = new Set<string>([
   'horizontalRayLine',
   'priceAlertLine',
   'avgEntryLine',
+  'aiTaLevelLine',
 ]);
 
 export const DEFAULT_Y_AXIS_PILL_GAP = 2;
@@ -479,7 +480,11 @@ export function resolveChartYAxisPillY(params: {
     if (ov.visible === false) continue;
     const val = ov.points?.[0]?.value;
     if (typeof val !== 'number' || !Number.isFinite(val)) continue;
-    if (ov.name === 'priceAlertLine' || ov.name === 'avgEntryLine') {
+    if (
+      ov.name === 'priceAlertLine' ||
+      ov.name === 'avgEntryLine' ||
+      ov.name === 'aiTaLevelLine'
+    ) {
       if (val <= 0) continue;
     }
 

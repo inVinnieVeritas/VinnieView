@@ -14,6 +14,7 @@ import {
   formatCurrencyAmount,
   formatSymbolDisplay,
   getAssetType,
+  getCurrencySymbol,
   getDefaultCurrencyForSymbol,
   getSymbolSourceLabel,
   isFuturesSymbol,
@@ -1569,4 +1570,118 @@ export function resolvePortfolioAutoWatchlistAdd(
     ...(input.stockInfo ? { stockInfo: { ...input.stockInfo, symbol: normalized } } : {}),
   };
 }
+
+export const AVG_ENTRY_PNL_POSITIVE_COLOR = '#34d399';
+export const AVG_ENTRY_PNL_NEGATIVE_COLOR = '#f87171';
+
+export interface AvgEntryUnrealizedPnl {
+  pctPnl: number;
+  dollarPnl: number | null;
+  isPositive: boolean;
+  color: string;
+  text: string;
+}
+
+/**
+ * Formats a signed currency delta cleanly for compact chart labels:
+ * - Explicit `+` / `-` sign (`+$399.86`, `-$42.10`, `+$0.00`)
+ * - Compact `K` / `M` / `B` shorthand for large amounts (`>= 100,000`)
+ * - Extra precision for tiny non-zero amounts (`< 0.01`)
+ */
+export function formatCompactSignedCurrency(amount: number, currency = 'USD'): string {
+  const normalized = Math.abs(amount) < 1e-12 ? 0 : amount;
+  const sign = normalized < 0 ? '-' : '+';
+  const sym = getCurrencySymbol(currency);
+  const abs = Math.abs(normalized);
+
+  if (abs >= 1_000_000_000) {
+    return `${sign}${sym}${(abs / 1_000_000_000).toFixed(2)}B`;
+  }
+  if (abs >= 1_000_000) {
+    return `${sign}${sym}${(abs / 1_000_000).toFixed(2)}M`;
+  }
+  if (abs >= 100_000) {
+    return `${sign}${sym}${(abs / 1_000).toFixed(1)}K`;
+  }
+  if (abs > 0 && abs < 0.01) {
+    const decimals = abs >= 0.0001 ? 4 : 6;
+    return `${sign}${sym}${abs.toLocaleString('en-US', {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    })}`;
+  }
+  return `${sign}${sym}${abs.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+/**
+ * Computes and formats live unrealized P&L for a position's `Avg Entry` label.
+ * Returns `null` when `avgEntryPrice` or `currentPrice` is missing/invalid (`<= 0` or non-finite).
+ * When `quantity` is unavailable or `<= 0`, returns percentage-only formatting (e.g. `+51.2%`).
+ */
+export function computeAvgEntryUnrealizedPnl(params: {
+  avgEntryPrice: number | null | undefined;
+  currentPrice: number | null | undefined;
+  quantity?: number | null;
+  currency?: string;
+}): AvgEntryUnrealizedPnl | null {
+  const { avgEntryPrice, currentPrice, quantity, currency = 'USD' } = params;
+  if (
+    typeof avgEntryPrice !== 'number' ||
+    !Number.isFinite(avgEntryPrice) ||
+    avgEntryPrice <= 0 ||
+    typeof currentPrice !== 'number' ||
+    !Number.isFinite(currentPrice) ||
+    currentPrice <= 0
+  ) {
+    return null;
+  }
+
+  const rawDiff = currentPrice - avgEntryPrice;
+  const rawPct = (rawDiff / avgEntryPrice) * 100;
+  if (!Number.isFinite(rawPct)) return null;
+
+  const pctPnl = Math.abs(rawPct) < 1e-12 ? 0 : rawPct;
+  const isPositive = pctPnl >= 0;
+  const color = isPositive ? AVG_ENTRY_PNL_POSITIVE_COLOR : AVG_ENTRY_PNL_NEGATIVE_COLOR;
+  const pctSign = pctPnl < 0 ? '-' : '+';
+  const pctText = `${pctSign}${Math.abs(pctPnl).toFixed(1)}%`;
+
+  const hasValidQty =
+    typeof quantity === 'number' && Number.isFinite(quantity) && quantity > ZERO_QTY_EPSILON;
+  if (!hasValidQty) {
+    return {
+      pctPnl,
+      dollarPnl: null,
+      isPositive,
+      color,
+      text: pctText,
+    };
+  }
+
+  const rawDollar = rawDiff * quantity;
+  if (!Number.isFinite(rawDollar)) {
+    return {
+      pctPnl,
+      dollarPnl: null,
+      isPositive,
+      color,
+      text: pctText,
+    };
+  }
+
+  const dollarPnl = Math.abs(rawDollar) < 1e-12 ? 0 : rawDollar;
+  const dollarText = formatCompactSignedCurrency(dollarPnl, currency);
+
+  return {
+    pctPnl,
+    dollarPnl,
+    isPositive,
+    color,
+    text: `${pctText} (${dollarText})`,
+  };
+}
+
 

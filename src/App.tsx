@@ -171,6 +171,13 @@ import {
   isRatioSymbol,
   MAX_COMPARE_OVERLAYS,
 } from './utils/ratio';
+import {
+  buildPinnedAiLevelDrawing,
+  getAiTaLevelKey,
+  hasMatchingHorizontalDrawing,
+  type AiTaLevel,
+  type KeyFactsTimeframe,
+} from './utils/tickerDetails';
 import type { CreateAlertInput } from './components/AlertsPanel';
 import type { ChartAlertEditPatch } from './components/ChartAlertPopover';
 import { ChartCanvas, type ChartCanvasHandle } from './components/ChartCanvas';
@@ -180,7 +187,7 @@ import { IndicatorMenu } from './components/IndicatorMenu';
 import { MacroContextStrip } from './components/MacroContextStrip';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OfflineIndicator } from './components/PWAInstallButton';
-import type { ActiveBarsSummary } from './components/SymbolDetailsCard';
+import type { ActiveBarsSummary, PlottedAiLevelsState } from './components/SymbolDetailsCard';
 import { TopBar } from './components/TopBar';
 import { WatchlistSidebar } from './components/WatchlistSidebar';
 
@@ -289,6 +296,7 @@ function VinnieViewApp() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [portfolioOpen, setPortfolioOpen] = useState(false);
   const [portfolioPrivacyMode, setPortfolioPrivacyMode] = useState(false);
+  const [plottedAiLevels, setPlottedAiLevels] = useState<PlottedAiLevelsState | null>(null);
   const [watchlistOpen, setWatchlistOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
@@ -310,6 +318,12 @@ function VinnieViewApp() {
       // Ignore storage quota / private-browsing errors
     }
   }, [macroStripOpen]);
+
+  // Ephemeral AI TA levels auto-clear on symbol switch (never persisted to drawings/Firestore,
+  // and intentionally retained across chart interval changes so 1W levels stay visible on 4h/15m).
+  useEffect(() => {
+    setPlottedAiLevels(null);
+  }, [workspace.activeSymbol]);
 
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -3480,6 +3494,62 @@ function VinnieViewApp() {
     });
   }, []);
 
+  const handlePinAiLevel = useCallback(
+    (
+      targetSymbol: string,
+      timeframe: KeyFactsTimeframe,
+      level: AiTaLevel,
+      levelIndex: number
+    ) => {
+      const existing = workspaceRef.current.drawingsBySymbol[targetSymbol] ?? [];
+      if (hasMatchingHorizontalDrawing(existing, level.price)) {
+        return;
+      }
+
+      const pinnedDrawing = buildPinnedAiLevelDrawing({
+        timeframe,
+        level,
+        anchorTimestamp: Date.now(),
+      });
+      if (!pinnedDrawing) return;
+
+      // Automatically unhide drawings so the newly pinned line is immediately visible
+      setDrawingsHidden(false);
+
+      // Prefer live ChartCanvas creation so the pinned line joins undo/redo history immediately;
+      // fall back cleanly to workspace state + drawingsRevision sync if ChartCanvas is unmounted
+      // (e.g. Portfolio view or mobile Watchlist tab) or still loading bars.
+      const pinnedLive =
+        targetSymbol === workspaceRef.current.activeSymbol &&
+        chartHandleRef.current?.pinHorizontalLevel(pinnedDrawing, targetSymbol) === true;
+
+      if (!pinnedLive) {
+        handleDrawingsChange(targetSymbol, [...existing, pinnedDrawing]);
+        setDrawingsRevision((prev) => prev + 1);
+      }
+
+      // Avoid visual stacking: if ephemeral AI levels are plotted for this symbol + timeframe,
+      // hide that individual ephemeral level now that a permanent solid drawing exists.
+      const levelKey = getAiTaLevelKey(level, levelIndex);
+      setPlottedAiLevels((prev) => {
+        if (
+          !prev ||
+          prev.symbol.trim().toUpperCase() !== targetSymbol.trim().toUpperCase() ||
+          prev.timeframe !== timeframe
+        ) {
+          return prev;
+        }
+        const currentHidden = prev.hiddenLevelKeys ?? [];
+        if (currentHidden.includes(levelKey)) return prev;
+        return {
+          ...prev,
+          hiddenLevelKeys: [...currentHidden, levelKey],
+        };
+      });
+    },
+    [handleDrawingsChange]
+  );
+
   const handleLaunchDemo = useCallback(() => {
     if (typeof window === 'undefined') return;
     window.location.assign(buildEnterDemoUrl(window.location.href));
@@ -4224,6 +4294,7 @@ function VinnieViewApp() {
             onClearCompareOverlays={handleClearCompareOverlays}
             onOpenRatioFromCompare={(ratioSym) => handleSelectSymbol(ratioSym)}
             chartPosition={activeChartPosition}
+            aiTaLevels={plottedAiLevels}
             onToggleTradeMarkers={handleToggleTradeMarkers}
             onToggleAvgEntryLine={handleToggleAvgEntryLine}
           />
@@ -4289,6 +4360,10 @@ function VinnieViewApp() {
             onToggleSectionCollapsed={handleToggleWatchlistSection}
             onUtcDayOpenResolved={handleRegisterUtcDayOpen}
             portfolioPrivacyMode={portfolioPrivacyMode}
+            plottedAiLevels={plottedAiLevels}
+            onPlottedAiLevelsChange={setPlottedAiLevels}
+            activeSymbolDrawings={activeSymbolDrawings}
+            onPinAiLevel={handlePinAiLevel}
             onOpenFullPortfolio={() => setMobileTab('portfolio')}
             onClose={() => setMobileTab('chart')}
           />
@@ -4349,6 +4424,10 @@ function VinnieViewApp() {
             onToggleSectionCollapsed={handleToggleWatchlistSection}
             onUtcDayOpenResolved={handleRegisterUtcDayOpen}
             portfolioPrivacyMode={portfolioPrivacyMode}
+            plottedAiLevels={plottedAiLevels}
+            onPlottedAiLevelsChange={setPlottedAiLevels}
+            activeSymbolDrawings={activeSymbolDrawings}
+            onPinAiLevel={handlePinAiLevel}
             onOpenFullPortfolio={() => setPortfolioOpen(true)}
             onClose={() => setWatchlistOpen(false)}
           />

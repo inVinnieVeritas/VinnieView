@@ -15,6 +15,7 @@ import {
 } from 'klinecharts';
 import { binanceWs } from '../services/binanceWs';
 import { okxWs } from '../services/okxWs';
+import { getQuote, subscribeQuote } from '../services/quoteStore';
 import type {
   ChartDisplaySettings,
   CompareOverlayItem,
@@ -52,14 +53,18 @@ import {
 } from '../utils/emaHitTest';
 import { registerCustomIndicators } from '../utils/customIndicators';
 import {
+  AVG_ENTRY_OVERLAY_Z_LEVEL,
   LIVE_PRICE_OVERLAY_Z_LEVEL,
   LIVE_PRICE_TAG_BORDER_SIZE,
   registerCustomOverlays,
+  buildAiTaLevelOverlayDescriptors,
   createPriceAlertOverlayExtendData,
+  type AiTaLevelOverlayData,
   type AvgEntryOverlayData,
   type LivePriceTagExtendData,
   type PriceAlertOverlayData,
 } from '../utils/customOverlays';
+import type { AiTaLevel, KeyFactsTimeframe } from '../utils/keyFacts';
 import type { ChartPositionMatch } from '../utils/portfolio';
 import { getChartMarkerLabel } from '../utils/chartMarkerIcons';
 import { buildDemoCandles, isDemoMode } from '../utils/demoMode';
@@ -162,6 +167,7 @@ const USER_DRAWINGS_GROUP = 'user_drawings';
 const MEASURE_GROUP = 'temporary_measure';
 const PRICE_ALERTS_GROUP = 'price_alerts';
 const POSITION_OVERLAY_GROUP = 'portfolio_position';
+export const AI_TA_LEVELS_GROUP = 'ai_ta_levels';
 const LIVE_PRICE_OVERLAY_GROUP = 'live_price_tag';
 const LIVE_PRICE_OVERLAY_ID = 'live_price_tag_overlay';
 const BINANCE_PAGE_LIMIT = 1000;
@@ -207,6 +213,7 @@ export interface ChartCanvasHandle {
   resetView: () => void;
   undo: () => void;
   redo: () => void;
+  pinHorizontalLevel: (drawing: SerializedDrawing, expectedSymbol?: string) => boolean;
 }
 
 interface ChartCanvasProps {
@@ -254,6 +261,13 @@ interface ChartCanvasProps {
   onClearCompareOverlays?: () => void;
   onOpenRatioFromCompare?: (ratioSymbol: string) => void;
   chartPosition?: ChartPositionMatch | null;
+  aiTaLevels?: {
+    symbol: string;
+    timeframe: KeyFactsTimeframe;
+    levels: AiTaLevel[];
+    hiddenLevelKeys?: string[];
+    currencySymbol?: string;
+  } | null;
   onToggleTradeMarkers?: () => void;
   onToggleAvgEntryLine?: () => void;
 }
@@ -758,6 +772,7 @@ export const ChartCanvas = React.memo(
       onClearCompareOverlays,
       onOpenRatioFromCompare,
       chartPosition = null,
+      aiTaLevels = null,
       onToggleTradeMarkers,
       onToggleAvgEntryLine,
     },
@@ -838,6 +853,10 @@ export const ChartCanvas = React.memo(
         ?.result as ReadonlyArray<Record<string, unknown>> | undefined;
       const vwapResult = chart.getIndicators({ id: 'ind_vwap', paneId: 'candle_pane' })[0]
         ?.result as ReadonlyArray<Record<string, unknown>> | undefined;
+      const lastClose =
+        dataList.length > 0 && Number.isFinite(dataList[dataList.length - 1]?.close)
+          ? dataList[dataList.length - 1].close
+          : null;
       const snapshot = extractOverlayLegendSnapshot({
         dataLength: dataList.length,
         crosshairDataIndex: overlayCrosshairIndexRef.current,
@@ -847,6 +866,7 @@ export const ChartCanvas = React.memo(
         smaResult,
         bollResult,
         vwapResult,
+        latestClose: lastClose,
       });
       store.publish(snapshot);
     }, []);
@@ -912,6 +932,7 @@ export const ChartCanvas = React.memo(
     pricePrecisionRef.current = pricePrecision;
     const draggingAlertIdRef = useRef<string | null>(null);
     const hoveredAlertOverlayIdRef = useRef<string | null>(null);
+    const hoveredAiLevelOverlayIdRef = useRef<string | null>(null);
     const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
     const lastOverlayInteractionAtRef = useRef<number>(0);
     const isResizingRef = useRef(false);
@@ -2180,6 +2201,49 @@ export const ChartCanvas = React.memo(
       [selectedEmaLine, indicators, onIndicatorsChange]
     );
 
+    const pinHorizontalLevel = useCallback(
+      (drawing: SerializedDrawing, expectedSymbol?: string): boolean => {
+        const chart = chartRef.current;
+        if (!chart || isRestoringRef.current) return false;
+        if (expectedSymbol && symbolRef.current !== expectedSymbol) return false;
+
+        const bars = chart.getDataList();
+        if (!Array.isArray(bars) || bars.length === 0) return false;
+
+        const price = drawing.points?.[0]?.value;
+        if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) {
+          return false;
+        }
+
+        if (pendingOverlayIdRef.current) {
+          cancelPendingOverlay();
+        }
+        if (activeToolRef.current !== 'cursor') {
+          onActiveToolChangeRef.current('cursor');
+        }
+
+        const anchorTimestamp = bars[bars.length - 1].timestamp;
+        const callbacks = buildOverlayCallbacks();
+
+        chart.createOverlay({
+          id: drawing.id || generateDrawingId(),
+          name: 'horizontalStraightLine',
+          groupId: USER_DRAWINGS_GROUP,
+          mode: magnetModeRef.current,
+          lock: drawing.lock === true,
+          visible: true,
+          points: [{ timestamp: anchorTimestamp, value: price }],
+          styles: toKLineOverlayStyles(drawing.styles),
+          ...(drawing.extendData !== undefined ? { extendData: drawing.extendData } : {}),
+          ...callbacks,
+        });
+
+        commitCurrentOverlays();
+        return true;
+      },
+      [buildOverlayCallbacks, cancelPendingOverlay, commitCurrentOverlays]
+    );
+
     useImperativeHandle(
       ref,
       () => ({
@@ -2195,6 +2259,7 @@ export const ChartCanvas = React.memo(
         resetView: resetChartView,
         undo: handleUndo,
         redo: handleRedo,
+        pinHorizontalLevel,
       }),
       [
         deleteSelectedDrawing,
@@ -2204,6 +2269,7 @@ export const ChartCanvas = React.memo(
         resetChartView,
         handleUndo,
         handleRedo,
+        pinHorizontalLevel,
       ]
     );
 
@@ -2283,6 +2349,21 @@ export const ChartCanvas = React.memo(
             if (prevData.hovered) {
               chart.overrideOverlay({
                 id: hoveredId,
+                extendData: { ...prevData, hovered: false },
+              });
+            }
+          }
+        }
+        const hoveredAiId = hoveredAiLevelOverlayIdRef.current;
+        if (hoveredAiId) {
+          hoveredAiLevelOverlayIdRef.current = null;
+          const matches = chart.getOverlays({ id: hoveredAiId });
+          const target = Array.isArray(matches) ? matches[0] : null;
+          if (target && target.name === 'aiTaLevelLine') {
+            const prevData = (target.extendData ?? {}) as AiTaLevelOverlayData;
+            if (prevData.hovered) {
+              chart.overrideOverlay({
+                id: hoveredAiId,
                 extendData: { ...prevData, hovered: false },
               });
             }
@@ -3578,11 +3659,13 @@ export const ChartCanvas = React.memo(
       setSelectedEmaLine(null);
       draggingAlertIdRef.current = null;
       hoveredAlertOverlayIdRef.current = null;
+      hoveredAiLevelOverlayIdRef.current = null;
     }, [symbol]);
 
     useEffect(() => {
       setSelectedEmaLine(null);
       hoveredAlertOverlayIdRef.current = null;
+      hoveredAiLevelOverlayIdRef.current = null;
     }, [interval]);
 
     useEffect(() => {
@@ -3762,11 +3845,18 @@ export const ChartCanvas = React.memo(
         return;
       }
 
+      const liveQuotePrice = getQuote(symbol)?.price;
+      const initialCurrentPrice =
+        typeof liveQuotePrice === 'number' && Number.isFinite(liveQuotePrice) && liveQuotePrice > 0
+          ? liveQuotePrice
+          : null;
+
       const extendData: AvgEntryOverlayData = {
         avgBuyPrice: avgPrice,
         totalQuantity: chartPosition?.totalQuantity ?? 0,
         currency: chartPosition?.currency ?? 'USD',
         symbol,
+        currentPrice: initialCurrentPrice,
       };
 
       chart.createOverlay({
@@ -3775,6 +3865,7 @@ export const ChartCanvas = React.memo(
         groupId: POSITION_OVERLAY_GROUP,
         lock: true,
         visible: true,
+        zLevel: AVG_ENTRY_OVERLAY_Z_LEVEL,
         points: [{ value: avgPrice }],
         extendData,
       });
@@ -3794,6 +3885,127 @@ export const ChartCanvas = React.memo(
       loadingBars,
       pricePrecision,
     ]);
+
+    // Smoothly update live unrealized P&L on the Avg Entry overlay when live quotes tick
+    // without removing or recreating any chart overlays/drawings.
+    useEffect(() => {
+      const chart = chartRef.current;
+      const avgPrice = chartPosition?.avgBuyPrice ?? null;
+      if (
+        !chart ||
+        loadingBars ||
+        barCount === 0 ||
+        percentageScale ||
+        !showAvgEntryLine ||
+        typeof avgPrice !== 'number' ||
+        !Number.isFinite(avgPrice) ||
+        avgPrice <= 0
+      ) {
+        return;
+      }
+
+      const syncAvgEntryLivePrice = () => {
+        if (chartRef.current !== chart) return;
+        const quotePrice = getQuote(symbol)?.price;
+        if (typeof quotePrice !== 'number' || !Number.isFinite(quotePrice) || quotePrice <= 0) {
+          return;
+        }
+        const existing = chart.getOverlays({ id: 'portfolio_avg_entry_line' });
+        const target = Array.isArray(existing) ? existing[0] : null;
+        if (!target || target.name !== 'avgEntryLine') return;
+        const prevData = (target.extendData ?? {}) as AvgEntryOverlayData;
+        if (prevData.currentPrice === quotePrice) return;
+        chart.overrideOverlay({
+          id: 'portfolio_avg_entry_line',
+          extendData: {
+            ...prevData,
+            currentPrice: quotePrice,
+          },
+        });
+      };
+
+      syncAvgEntryLivePrice();
+      return subscribeQuote(symbol, syncAvgEntryLivePrice);
+    }, [
+      chartPosition?.avgBuyPrice,
+      showAvgEntryLine,
+      percentageScale,
+      symbol,
+      barCount,
+      loadingBars,
+    ]);
+
+    // Render ephemeral read-only AI Technical Analysis levels in isolated AI_TA_LEVELS_GROUP
+    // (never saved to drawingsBySymbol, undo history, or Firestore; stays visible across chart interval changes)
+    useEffect(() => {
+      const chart = chartRef.current;
+      if (!chart) return;
+
+      hoveredAiLevelOverlayIdRef.current = null;
+      chart.removeOverlay({ groupId: AI_TA_LEVELS_GROUP });
+
+      if (
+        loadingBars ||
+        barCount === 0 ||
+        percentageScale ||
+        !aiTaLevels ||
+        aiTaLevels.levels.length === 0 ||
+        aiTaLevels.symbol.trim().toUpperCase() !== symbol.trim().toUpperCase()
+      ) {
+        return;
+      }
+
+      const descriptors = buildAiTaLevelOverlayDescriptors({
+        symbol,
+        timeframe: aiTaLevels.timeframe,
+        levels: aiTaLevels.levels,
+        hiddenLevelKeys: aiTaLevels.hiddenLevelKeys,
+        currencySymbol: aiTaLevels.currencySymbol ?? '$',
+      });
+
+      const setAiOverlayHovered = (targetChart: Chart, targetId: string, hovered: boolean) => {
+        const matches = targetChart.getOverlays({ id: targetId });
+        const target = Array.isArray(matches) ? matches[0] : null;
+        if (!target || target.name !== 'aiTaLevelLine') return;
+        const prevData = (target.extendData ?? {}) as AiTaLevelOverlayData;
+        if (Boolean(prevData.hovered) === hovered) return;
+        targetChart.overrideOverlay({
+          id: targetId,
+          extendData: { ...prevData, hovered },
+        });
+      };
+
+      for (const desc of descriptors) {
+        chart.createOverlay({
+          id: desc.id,
+          name: desc.name,
+          groupId: AI_TA_LEVELS_GROUP,
+          lock: true,
+          visible: true,
+          points: desc.points,
+          extendData: desc.extendData,
+          onMouseEnter: (event: OverlayEvent<unknown>) => {
+            const prevHoveredId = hoveredAiLevelOverlayIdRef.current;
+            if (prevHoveredId && prevHoveredId !== event.overlay.id) {
+              setAiOverlayHovered(event.chart, prevHoveredId, false);
+            }
+            hoveredAiLevelOverlayIdRef.current = event.overlay.id;
+            setAiOverlayHovered(event.chart, event.overlay.id, true);
+          },
+          onMouseLeave: (event: OverlayEvent<unknown>) => {
+            if (hoveredAiLevelOverlayIdRef.current === event.overlay.id) {
+              hoveredAiLevelOverlayIdRef.current = null;
+            }
+            setAiOverlayHovered(event.chart, event.overlay.id, false);
+          },
+        });
+      }
+
+      return () => {
+        hoveredAiLevelOverlayIdRef.current = null;
+        chart.removeOverlay({ groupId: AI_TA_LEVELS_GROUP });
+      };
+    }, [aiTaLevels, symbol, interval, barCount, loadingBars, percentageScale, pricePrecision]);
 
     // Render top-z-order Live Current Price Tag in isolated LIVE_PRICE_OVERLAY_GROUP so it
     // always sits above horizontal drawing, alert, and Avg Entry pills on the right Y-axis.
@@ -3899,6 +4111,7 @@ export const ChartCanvas = React.memo(
 
           {/* Interactive Top-Left Active Indicator Legend */}
           <ChartIndicatorLegend
+            symbol={symbol}
             indicators={indicators}
             hiddenIndicators={hiddenIndicators}
             activeInterval={interval}

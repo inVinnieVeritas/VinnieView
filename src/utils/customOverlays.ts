@@ -15,14 +15,155 @@ import {
 import { formatTimeframeBadge } from './cronAlerts';
 import { isDemoMode } from './demoMode';
 import { formatPrice, getCurrencySymbol, isStockSymbol } from './market';
+import { getAiTaLevelKey, type AiTaLevel, type AiTaLevelType, type KeyFactsTimeframe } from './keyFacts';
+export { getAiTaLevelKey };
+import {
+  AVG_ENTRY_PNL_NEGATIVE_COLOR,
+  AVG_ENTRY_PNL_POSITIVE_COLOR,
+  computeAvgEntryUnrealizedPnl,
+  type AvgEntryUnrealizedPnl,
+} from './portfolio';
+export {
+  AVG_ENTRY_PNL_NEGATIVE_COLOR,
+  AVG_ENTRY_PNL_POSITIVE_COLOR,
+  computeAvgEntryUnrealizedPnl,
+  type AvgEntryUnrealizedPnl,
+};
 import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
 import { periodToTimeframeInterval, resolveChartYAxisPillY } from './yAxisPillLayout';
+
+export const AI_TA_LEVEL_COLOR = '#c084fc';
+export const AI_TA_LEVEL_BG_COLOR = '#2e1065';
+export const AI_TA_LEVEL_HOVER_BG_COLOR = '#3b0764';
+export const AI_TA_LEVEL_HOVER_BORDER_COLOR = '#e9d5ff';
+export const AI_TA_LEVEL_DASHED_VALUE: [number, number] = [6, 4];
+export const AI_TA_LEVEL_LINE_WIDTH = 1;
+export const AI_TA_LEVEL_HOVER_LINE_WIDTH = 1.5;
+
+export interface AiTaLevelOverlayData {
+  levelId: string;
+  timeframe: KeyFactsTimeframe;
+  type: AiTaLevelType;
+  price: number;
+  label: string;
+  note: string;
+  currencySymbol?: string;
+  hovered?: boolean;
+}
+
+export function createAiTaLevelOverlayExtendData(
+  data: Omit<AiTaLevelOverlayData, 'hovered'>
+): AiTaLevelOverlayData {
+  return {
+    ...data,
+    hovered: false,
+  };
+}
+
+export function formatAiTaLevelBadgeText(params: {
+  timeframe: KeyFactsTimeframe;
+  type: AiTaLevelType;
+  price: number;
+  precision?: number;
+  currencySymbol?: string;
+  note?: string;
+  hovered?: boolean;
+}): string {
+  const typeTag =
+    params.type === 'resistance' ? 'Res' : params.type === 'support' ? 'Sup' : 'Target';
+  const currency = params.currencySymbol ?? '$';
+  const formattedPrice = formatPrice(params.price, params.precision ?? 2);
+  const base = `AI ${params.timeframe} ${typeTag} · ${currency}${formattedPrice}`;
+  const cleanNote = typeof params.note === 'string' ? params.note.trim() : '';
+  if (params.hovered && cleanNote) {
+    const truncated = cleanNote.length > 76 ? `${cleanNote.slice(0, 75).trimEnd()}…` : cleanNote;
+    return `${base} — ${truncated}`;
+  }
+  return base;
+}
+
+export interface AiTaLevelOverlayDescriptor {
+  id: string;
+  levelKey: string;
+  name: 'aiTaLevelLine';
+  points: Array<{ value: number }>;
+  extendData: AiTaLevelOverlayData;
+}
+
+export function buildAiTaLevelOverlayDescriptors(params: {
+  symbol: string;
+  timeframe: KeyFactsTimeframe;
+  levels: readonly AiTaLevel[];
+  hiddenLevelKeys?: readonly string[];
+  currencySymbol?: string;
+}): AiTaLevelOverlayDescriptor[] {
+  const sym = params.symbol.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '_');
+  const currencySymbol = params.currencySymbol ?? '$';
+  const hiddenSet = new Set(params.hiddenLevelKeys ?? []);
+  const result: AiTaLevelOverlayDescriptor[] = [];
+
+  params.levels.forEach((lvl, idx) => {
+    if (!lvl || typeof lvl.price !== 'number' || !Number.isFinite(lvl.price) || lvl.price <= 0) {
+      return;
+    }
+    const levelKey = getAiTaLevelKey(lvl, idx);
+    if (hiddenSet.has(levelKey)) return;
+    const levelId = `ai_ta_${sym}_${params.timeframe}_${idx}_${lvl.type}`;
+    result.push({
+      id: levelId,
+      levelKey,
+      name: 'aiTaLevelLine',
+      points: [{ value: lvl.price }],
+      extendData: createAiTaLevelOverlayExtendData({
+        levelId,
+        timeframe: params.timeframe,
+        type: lvl.type,
+        price: lvl.price,
+        label: lvl.label,
+        note: lvl.note,
+        currencySymbol,
+      }),
+    });
+  });
+
+  return result;
+}
 
 export interface AvgEntryOverlayData {
   avgBuyPrice: number;
   totalQuantity: number;
   currency: string;
   symbol: string;
+  currentPrice?: number | null;
+}
+
+export const AVG_ENTRY_PNL_GAP_PX = 6;
+export const AVG_ENTRY_OVERLAY_Z_LEVEL = 100;
+export const AVG_ENTRY_LABEL_BACKDROP_COLOR = 'rgba(19, 23, 34, 0.92)';
+export const AVG_ENTRY_CROWD_BAND_PX = 16;
+
+let cachedAvgEntryMeasureCtx: CanvasRenderingContext2D | null | undefined;
+
+export function measureAvgEntryTextWidth(text: string): number {
+  const clean = typeof text === 'string' ? text : '';
+  if (!clean) return 0;
+  if (typeof document !== 'undefined') {
+    if (cachedAvgEntryMeasureCtx === undefined) {
+      try {
+        cachedAvgEntryMeasureCtx = document.createElement('canvas').getContext('2d');
+      } catch {
+        cachedAvgEntryMeasureCtx = null;
+      }
+    }
+    if (cachedAvgEntryMeasureCtx) {
+      cachedAvgEntryMeasureCtx.font = '700 11px "JetBrains Mono", monospace';
+      const measured = cachedAvgEntryMeasureCtx.measureText(clean).width;
+      if (Number.isFinite(measured) && measured > 0) {
+        return Math.ceil(measured);
+      }
+    }
+  }
+  return Math.ceil(clean.length * 6.8);
 }
 
 /**
@@ -30,12 +171,22 @@ export interface AvgEntryOverlayData {
  * anchored left-of-center (~26% of pane width) away from right-side live candles
  * and price-axis badges, and clamped cleanly inside narrow viewports.
  */
-export function computeAvgEntryBadgeX(paneWidth: number, labelText: string): number {
+export function computeAvgEntryBadgeX(
+  paneWidth: number,
+  labelText: string,
+  pnlText?: string | null
+): number {
   const MIN_LEFT_MARGIN = 12;
   const RIGHT_MARGIN = 12;
   if (!Number.isFinite(paneWidth) || paneWidth <= 0) return MIN_LEFT_MARGIN;
-  // 11px JetBrains Mono (~6.8px/char) + 6px left/right padding + 2px border
-  const estimatedBadgeWidth = Math.ceil(labelText.length * 6.8) + 14;
+  const cleanPnl = typeof pnlText === 'string' ? pnlText.trim() : '';
+  // 11px JetBrains Mono (~6.8px/char); when P&L suffix is present, reserve combined width + 6px gap + knockout padding
+  const estimatedBadgeWidth = cleanPnl
+    ? measureAvgEntryTextWidth(labelText) +
+      AVG_ENTRY_PNL_GAP_PX +
+      measureAvgEntryTextWidth(cleanPnl) +
+      6
+    : Math.ceil(labelText.length * 6.8) + 14;
   const preferredX = Math.round(paneWidth * 0.26);
   const maxAllowedX = Math.max(
     MIN_LEFT_MARGIN,
@@ -44,9 +195,276 @@ export function computeAvgEntryBadgeX(paneWidth: number, labelText: string): num
   return Math.min(Math.max(MIN_LEFT_MARGIN, preferredX), maxAllowedX);
 }
 
+export interface AvgEntryLabelLayout {
+  baseText: string;
+  baseX: number;
+  baseWidth: number;
+  pnl: AvgEntryUnrealizedPnl | null;
+  pnlX: number | null;
+  pnlWidth: number;
+  totalWidth: number;
+}
+
+/**
+ * Computes exact layout geometry for the `Avg Entry $...` label plus optional live
+ * unrealized P&L suffix so both the overlay figures and 2D peer-overlay collision checks
+ * share identical horizontal bounds.
+ */
+export function computeAvgEntryLabelLayout(params: {
+  paneWidth: number;
+  avgBuyPrice: number;
+  currentPrice?: number | null;
+  totalQuantity?: number | null;
+  currency?: string;
+  precision?: number;
+}): AvgEntryLabelLayout {
+  const currency = params.currency || 'USD';
+  const precision = params.precision ?? 2;
+  const currencySym = getCurrencySymbol(currency);
+  const baseText = `Avg Entry ${currencySym}${formatPrice(params.avgBuyPrice, precision)}`;
+  const pnl = computeAvgEntryUnrealizedPnl({
+    avgEntryPrice: params.avgBuyPrice,
+    currentPrice: params.currentPrice,
+    quantity: params.totalQuantity,
+    currency,
+  });
+  const baseWidth = measureAvgEntryTextWidth(baseText);
+  const baseX = computeAvgEntryBadgeX(params.paneWidth, baseText, pnl?.text ?? null);
+
+  if (!pnl) {
+    return {
+      baseText,
+      baseX,
+      baseWidth,
+      pnl: null,
+      pnlX: null,
+      pnlWidth: 0,
+      totalWidth: baseWidth + 6,
+    };
+  }
+
+  const pnlWidth = measureAvgEntryTextWidth(pnl.text);
+  const pnlX = baseX + baseWidth + AVG_ENTRY_PNL_GAP_PX;
+  return {
+    baseText,
+    baseX,
+    baseWidth,
+    pnl,
+    pnlX,
+    pnlWidth,
+    totalWidth: baseWidth + AVG_ENTRY_PNL_GAP_PX + pnlWidth + 6,
+  };
+}
+
+export interface AvgEntryVerticalPlacement {
+  drawBelow: boolean;
+  y: number;
+  baseline: 'top' | 'bottom';
+}
+
+/**
+ * Smart vertical placement for the `Avg Entry` label: defaults to just above the yellow line,
+ * but flips cleanly below when another visible horizontal line crowds within ~16px above and
+ * the 16px band below is clear (or when near the top edge of the pane). Stays above if space
+ * is clear or if both above and below bands are crowded.
+ */
+export function resolveAvgEntryVerticalPlacement(params: {
+  lineY: number;
+  peerLineYs?: readonly number[];
+  paneHeight?: number | null;
+  crowdBandPx?: number;
+  lineOffsetPx?: number;
+}): AvgEntryVerticalPlacement {
+  const { lineY } = params;
+  const crowdBand =
+    typeof params.crowdBandPx === 'number' &&
+    Number.isFinite(params.crowdBandPx) &&
+    params.crowdBandPx > 0
+      ? params.crowdBandPx
+      : AVG_ENTRY_CROWD_BAND_PX;
+  const offset =
+    typeof params.lineOffsetPx === 'number' && Number.isFinite(params.lineOffsetPx)
+      ? params.lineOffsetPx
+      : 4;
+  const paneHeight =
+    typeof params.paneHeight === 'number' &&
+    Number.isFinite(params.paneHeight) &&
+    params.paneHeight > 0
+      ? params.paneHeight
+      : null;
+
+  const canDrawAbove = lineY >= 26;
+  const canDrawBelow =
+    paneHeight === null || lineY + offset + AI_TA_LABEL_HEIGHT_PX <= paneHeight - 2;
+
+  if (!canDrawAbove) {
+    return {
+      drawBelow: true,
+      y: lineY + offset,
+      baseline: 'top',
+    };
+  }
+
+  let crowdedAbove = false;
+  let crowdedBelow = false;
+  if (params.peerLineYs && params.peerLineYs.length > 0) {
+    for (const peerY of params.peerLineYs) {
+      if (typeof peerY !== 'number' || !Number.isFinite(peerY)) continue;
+      const dy = peerY - lineY;
+      if (dy < 0 && dy >= -crowdBand) {
+        crowdedAbove = true;
+      } else if (dy > 0 && dy <= crowdBand) {
+        crowdedBelow = true;
+      }
+    }
+  }
+
+  const drawBelow = crowdedAbove && !crowdedBelow && canDrawBelow;
+  return {
+    drawBelow,
+    y: drawBelow ? lineY + offset : lineY - offset,
+    baseline: drawBelow ? 'top' : 'bottom',
+  };
+}
+
+function resolveAvgEntryLivePrice(
+  chart: { getDataList?: () => ReadonlyArray<{ close?: number }> },
+  data?: AvgEntryOverlayData
+): number | null {
+  if (
+    typeof data?.currentPrice === 'number' &&
+    Number.isFinite(data.currentPrice) &&
+    data.currentPrice > 0
+  ) {
+    return data.currentPrice;
+  }
+  const dataList = chart.getDataList?.();
+  const lastClose =
+    Array.isArray(dataList) && dataList.length > 0
+      ? dataList[dataList.length - 1]?.close
+      : undefined;
+  return typeof lastClose === 'number' && Number.isFinite(lastClose) && lastClose > 0
+    ? lastClose
+    : null;
+}
+
+const AVG_ENTRY_HORIZONTAL_PEER_NAMES = new Set([
+  'horizontalStraightLine',
+  'horizontalRayLine',
+  'priceAlertLine',
+  'aiTaLevelLine',
+]);
+
+function collectAvgEntryPeerLineYs(
+  chart: {
+    getOverlays?: (filter?: { paneId?: string }) => Array<{
+      id: string;
+      name: string;
+      visible?: boolean;
+      points?: Array<{ value?: number }>;
+    }>;
+    convertToPixel?: (
+      points: Array<{ value: number }>,
+      finder: { paneId: string }
+    ) => Array<{ y?: number }> | { y?: number };
+  },
+  yAxis: { convertToPixel?: (value: number) => number } | null | undefined,
+  paneId: string,
+  selfOverlayId: string
+): number[] {
+  const peerOverlays = chart.getOverlays?.({ paneId }) ?? [];
+  const ys: number[] = [];
+  for (const ov of peerOverlays) {
+    if (!ov || ov.visible === false || ov.id === selfOverlayId) continue;
+    if (!AVG_ENTRY_HORIZONTAL_PEER_NAMES.has(ov.name)) continue;
+    const ovVal = ov.points?.[0]?.value;
+    if (typeof ovVal !== 'number' || !Number.isFinite(ovVal)) continue;
+    let px: number | null = null;
+    if (yAxis?.convertToPixel) {
+      const converted = yAxis.convertToPixel(ovVal);
+      if (Number.isFinite(converted)) px = converted;
+    } else if (chart.convertToPixel) {
+      const converted = chart.convertToPixel([{ value: ovVal }], { paneId });
+      const pt = Array.isArray(converted) ? converted[0] : converted;
+      if (typeof pt?.y === 'number' && Number.isFinite(pt.y)) px = pt.y;
+    }
+    if (px !== null) ys.push(px);
+  }
+  return ys;
+}
+
 export const ALERT_LABEL_LEFT_MARGIN_PX = 12;
 export const ALERT_LABEL_MIN_VERTICAL_GAP_PX = 20;
 export const ALERT_LABEL_LEFT_ZONE_WIDTH_PX = 180;
+
+export const AI_TA_LABEL_LEFT_MARGIN_PX = ALERT_LABEL_LEFT_MARGIN_PX;
+export const AI_TA_LABEL_HEIGHT_PX = 16;
+export const AI_TA_LABEL_LINE_OFFSET_PX = 5;
+export const AI_TA_LABEL_STAGGER_GAP_PX = 10;
+export const AI_TA_LABEL_HORIZONTAL_GAP_PX = 6;
+export const AI_TA_LABEL_VERTICAL_GAP_PX = 2;
+export const AI_TA_LABEL_MAX_RIGHT_RATIO = 0.55;
+
+export interface ChartLabelRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export function estimateChartLabelWidth(
+  text: string,
+  options?: { charWidthPx?: number; extraPaddingPx?: number }
+): number {
+  const clean = typeof text === 'string' ? text : '';
+  const charWidth =
+    typeof options?.charWidthPx === 'number' && Number.isFinite(options.charWidthPx)
+      ? options.charWidthPx
+      : 6.8;
+  const extraPadding =
+    typeof options?.extraPaddingPx === 'number' && Number.isFinite(options.extraPaddingPx)
+      ? options.extraPaddingPx
+      : 4;
+  return Math.max(0, Math.ceil(clean.length * charWidth) + extraPadding);
+}
+
+export function buildLineLabelRect(params: {
+  x: number;
+  lineY: number;
+  width: number;
+  height?: number;
+  lineOffsetPx?: number;
+  align?: 'left' | 'right';
+  baseline?: 'top' | 'bottom';
+}): ChartLabelRect {
+  const height = params.height ?? AI_TA_LABEL_HEIGHT_PX;
+  const offset = params.lineOffsetPx ?? AI_TA_LABEL_LINE_OFFSET_PX;
+  const width = Math.max(0, params.width);
+  const baseline = params.baseline ?? (params.lineY < 26 ? 'top' : 'bottom');
+  const align = params.align ?? 'left';
+
+  const left = align === 'right' ? params.x - width : params.x;
+  const right = align === 'right' ? params.x : params.x + width;
+  const top = baseline === 'top' ? params.lineY + offset : params.lineY - offset - height;
+  const bottom = baseline === 'top' ? params.lineY + offset + height : params.lineY - offset;
+
+  return { left, right, top, bottom };
+}
+
+export function doLabelRectsOverlap(
+  a: ChartLabelRect,
+  b: ChartLabelRect,
+  padding?: { x?: number; y?: number }
+): boolean {
+  const padX = padding?.x ?? AI_TA_LABEL_HORIZONTAL_GAP_PX;
+  const padY = padding?.y ?? AI_TA_LABEL_VERTICAL_GAP_PX;
+  return (
+    a.left < b.right + padX &&
+    a.right + padX > b.left &&
+    a.top < b.bottom + padY &&
+    a.bottom + padY > b.top
+  );
+}
 
 export interface AlertLabelLayoutCandidate {
   id: string;
@@ -58,6 +476,7 @@ export interface LeftEdgeDrawingLabelObstacle {
   id?: string;
   x: number;
   y: number;
+  width?: number;
 }
 
 /**
@@ -66,9 +485,9 @@ export interface LeftEdgeDrawingLabelObstacle {
  *   revealing the full text cleanly on top.
  * - Hides the label when any other visible on-screen alert line is within
  *   `minVerticalGapPx` (default 20px) vertically on the current Y-axis scale,
- *   OR when any visible user drawing/text overlay label sits near the left edge
- *   (within `leftZoneWidthPx`, default 180px) and within `minVerticalGapPx` vertically,
- *   keeping the horizontal dashed line and right Y-axis price pill intact.
+ *   OR when any visible higher-priority drawing/Avg Entry label overlaps it
+ *   horizontally and vertically, keeping the horizontal dashed line and right
+ *   Y-axis price pill intact.
  */
 export function shouldShowAlertOverlayLabel(
   targetId: string,
@@ -78,6 +497,7 @@ export function shouldShowAlertOverlayLabel(
     paneHeight?: number;
     drawingLabels?: readonly LeftEdgeDrawingLabelObstacle[];
     leftZoneWidthPx?: number;
+    targetWidth?: number;
   } = {}
 ): boolean {
   const minGap =
@@ -97,6 +517,12 @@ export function shouldShowAlertOverlayLabel(
     Number.isFinite(options.paneHeight) &&
     options.paneHeight > 0
       ? options.paneHeight
+      : null;
+  const targetWidth =
+    typeof options.targetWidth === 'number' &&
+    Number.isFinite(options.targetWidth) &&
+    options.targetWidth > 0
+      ? options.targetWidth
       : null;
 
   const visible = candidates.filter((c) => {
@@ -124,7 +550,26 @@ export function shouldShowAlertOverlayLabel(
       if (paneHeight !== null && (obstacle.y < -minGap || obstacle.y > paneHeight + minGap)) {
         continue;
       }
-      if (obstacle.x < -120 || obstacle.x > leftZoneWidth) continue;
+      if (targetWidth !== null) {
+        const targetLeft = ALERT_LABEL_LEFT_MARGIN_PX;
+        const targetRight = targetLeft + targetWidth;
+        const obsLeft = obstacle.x;
+        const obsWidth =
+          typeof obstacle.width === 'number' &&
+          Number.isFinite(obstacle.width) &&
+          obstacle.width > 0
+            ? obstacle.width
+            : 120;
+        const obsRight = obsLeft + obsWidth;
+        if (
+          targetRight + AI_TA_LABEL_HORIZONTAL_GAP_PX <= obsLeft ||
+          targetLeft >= obsRight + AI_TA_LABEL_HORIZONTAL_GAP_PX
+        ) {
+          continue;
+        }
+      } else if (obstacle.x < -120 || obstacle.x > leftZoneWidth) {
+        continue;
+      }
       if (Math.abs(obstacle.y - target.y) < minGap) {
         return false;
       }
@@ -132,6 +577,414 @@ export function shouldShowAlertOverlayLabel(
   }
 
   return true;
+}
+
+export const HORIZONTAL_LINE_LABEL_LEFT_MARGIN_PX = ALERT_LABEL_LEFT_MARGIN_PX;
+export const HORIZONTAL_LINE_LABEL_HEIGHT_PX = 18;
+export const HORIZONTAL_LINE_LABEL_LINE_OFFSET_PX = 5;
+export const HORIZONTAL_LINE_LABEL_MIN_GAP_PX = 2;
+
+export interface HorizontalLineLabelCandidate {
+  id: string;
+  y: number;
+  text?: string;
+  width?: number;
+}
+
+export interface HorizontalLineLabelLayout {
+  show: boolean;
+  x: number;
+  y: number;
+  align: 'left';
+  baseline: 'top' | 'bottom';
+}
+
+/**
+ * Resolves left-aligned label placement for `horizontalStraightLine` overlays so labels sit
+ * cleanly near the left edge of the candle pane (never covering live right-side candles) and
+ * avoid overlapping sibling horizontal lines or horizontally intersecting `Avg Entry` badges.
+ */
+export function resolveHorizontalStraightLineLabelLayout(
+  targetId: string,
+  candidates: readonly HorizontalLineLabelCandidate[],
+  options: {
+    paneHeight?: number;
+    leftZoneObstacles?: readonly LeftEdgeDrawingLabelObstacle[];
+    leftZoneWidthPx?: number;
+    leftMarginPx?: number;
+  } = {}
+): HorizontalLineLabelLayout {
+  const x =
+    typeof options.leftMarginPx === 'number' && Number.isFinite(options.leftMarginPx)
+      ? Math.max(0, options.leftMarginPx)
+      : HORIZONTAL_LINE_LABEL_LEFT_MARGIN_PX;
+  const paneHeight =
+    typeof options.paneHeight === 'number' &&
+    Number.isFinite(options.paneHeight) &&
+    options.paneHeight > 0
+      ? options.paneHeight
+      : null;
+  const leftZoneWidth =
+    typeof options.leftZoneWidthPx === 'number' &&
+    Number.isFinite(options.leftZoneWidthPx) &&
+    options.leftZoneWidthPx >= 0
+      ? options.leftZoneWidthPx
+      : ALERT_LABEL_LEFT_ZONE_WIDTH_PX;
+
+  const visibleCandidates = candidates
+    .filter((c) => {
+      if (!Number.isFinite(c.y)) return false;
+      if (
+        paneHeight !== null &&
+        (c.y < -HORIZONTAL_LINE_LABEL_HEIGHT_PX ||
+          c.y > paneHeight + HORIZONTAL_LINE_LABEL_HEIGHT_PX)
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => (a.y !== b.y ? a.y - b.y : a.id.localeCompare(b.id)));
+
+  const occupied: ChartLabelRect[] = [];
+  if (options.leftZoneObstacles && options.leftZoneObstacles.length > 0) {
+    for (const obs of options.leftZoneObstacles) {
+      if (!Number.isFinite(obs.x) || !Number.isFinite(obs.y)) continue;
+      if (
+        paneHeight !== null &&
+        (obs.y < -HORIZONTAL_LINE_LABEL_HEIGHT_PX ||
+          obs.y > paneHeight + HORIZONTAL_LINE_LABEL_HEIGHT_PX)
+      ) {
+        continue;
+      }
+      const obsWidth =
+        typeof obs.width === 'number' && Number.isFinite(obs.width) && obs.width > 0
+          ? obs.width
+          : 120;
+      const obsBelow = obs.y < 26;
+      const obsTop = obsBelow ? obs.y + 4 : obs.y - 4 - HORIZONTAL_LINE_LABEL_HEIGHT_PX;
+      const obsBottom = obsBelow ? obs.y + 4 + HORIZONTAL_LINE_LABEL_HEIGHT_PX : obs.y - 4;
+      occupied.push({
+        left: obs.x,
+        right: obs.x + obsWidth,
+        top: obsTop,
+        bottom: obsBottom,
+      });
+    }
+  }
+
+  const overlaps = (rect: ChartLabelRect): boolean =>
+    occupied.some((slot) =>
+      doLabelRectsOverlap(rect, slot, {
+        x: AI_TA_LABEL_HORIZONTAL_GAP_PX,
+        y: HORIZONTAL_LINE_LABEL_MIN_GAP_PX,
+      })
+    );
+
+  const trySlot = (
+    lineY: number,
+    width: number,
+    placement: 'above' | 'below'
+  ): { y: number; baseline: 'top' | 'bottom'; rect: ChartLabelRect } | null => {
+    if (placement === 'above') {
+      const bottom = lineY - HORIZONTAL_LINE_LABEL_LINE_OFFSET_PX;
+      const top = bottom - HORIZONTAL_LINE_LABEL_HEIGHT_PX;
+      if (top < 2) return null;
+      const rect: ChartLabelRect = { left: x, right: x + width, top, bottom };
+      if (overlaps(rect)) return null;
+      return { y: bottom, baseline: 'bottom', rect };
+    }
+    const top = lineY + HORIZONTAL_LINE_LABEL_LINE_OFFSET_PX;
+    const bottom = top + HORIZONTAL_LINE_LABEL_HEIGHT_PX;
+    if (paneHeight !== null && bottom > paneHeight - 2) return null;
+    const rect: ChartLabelRect = { left: x, right: x + width, top, bottom };
+    if (overlaps(rect)) return null;
+    return { y: top, baseline: 'top', rect };
+  };
+
+  for (const candidate of visibleCandidates) {
+    const candidateWidth =
+      typeof candidate.width === 'number' &&
+      Number.isFinite(candidate.width) &&
+      candidate.width > 0
+        ? candidate.width
+        : candidate.text
+          ? estimateChartLabelWidth(candidate.text, { charWidthPx: 6.4 })
+          : leftZoneWidth;
+    const preferBelow = candidate.y < 26;
+    const first = trySlot(candidate.y, candidateWidth, preferBelow ? 'below' : 'above');
+    const chosen =
+      first ?? trySlot(candidate.y, candidateWidth, preferBelow ? 'above' : 'below');
+    if (chosen) {
+      occupied.push(chosen.rect);
+      if (candidate.id === targetId) {
+        return {
+          show: true,
+          x,
+          y: chosen.y,
+          align: 'left',
+          baseline: chosen.baseline,
+        };
+      }
+    } else if (candidate.id === targetId) {
+      return {
+        show: false,
+        x,
+        y: candidate.y - HORIZONTAL_LINE_LABEL_LINE_OFFSET_PX,
+        align: 'left',
+        baseline: 'bottom',
+      };
+    }
+  }
+
+  return {
+    show: false,
+    x,
+    y: 0,
+    align: 'left',
+    baseline: 'bottom',
+  };
+}
+
+export interface AiTaLevelLabelCandidate {
+  id: string;
+  y: number;
+  type?: AiTaLevelType;
+  text?: string;
+  width?: number;
+  hovered?: boolean;
+}
+
+export interface AiTaLevelLabelLayout {
+  show: boolean;
+  x: number;
+  y: number;
+  align: 'left';
+  baseline: 'top' | 'bottom';
+  staggered: boolean;
+}
+
+const AI_TA_LEVEL_TYPE_PRIORITY: Record<AiTaLevelType, number> = {
+  target: 0,
+  resistance: 1,
+  support: 2,
+};
+
+/**
+ * Greedy deterministic 2D layout resolver for ephemeral AI TA level labels:
+ * 1. Higher-priority obstacles (manual drawings, rendered alerts, Avg Entry) are
+ *    seeded as already-placed 2D rects first so lower-priority AI levels never
+ *    suppress them.
+ * 2. AI levels are evaluated deterministically top-to-bottom (breaking exact-pixel
+ *    ties by Target -> Res -> Sup -> id) against already-placed rects only,
+ *    preventing mutual suppression.
+ * 3. When a resting AI label collides in 2D (both X and Y) with an already-placed
+ *    rect, it staggers horizontally to the right along its own line (`right + 10px`),
+ *    skipping past any other intersecting obstacles such as `Avg Entry`, and only
+ *    suppresses if staggering would push its right edge past ~55% of pane width.
+ * 4. Hovered AI levels are always forced visible at the left margin on top with
+ *    their expanded translucent hover pill.
+ */
+export function resolveAiTaLevelLabelLayout(
+  targetId: string,
+  candidates: readonly AiTaLevelLabelCandidate[],
+  options: {
+    paneWidth?: number;
+    paneHeight?: number;
+    obstacles?: readonly ChartLabelRect[];
+    leftMarginPx?: number;
+    staggerGapPx?: number;
+    maxRightRatio?: number;
+  } = {}
+): AiTaLevelLabelLayout {
+  const leftMargin =
+    typeof options.leftMarginPx === 'number' && Number.isFinite(options.leftMarginPx)
+      ? Math.max(0, options.leftMarginPx)
+      : AI_TA_LABEL_LEFT_MARGIN_PX;
+  const staggerGap =
+    typeof options.staggerGapPx === 'number' && Number.isFinite(options.staggerGapPx)
+      ? Math.max(0, options.staggerGapPx)
+      : AI_TA_LABEL_STAGGER_GAP_PX;
+  const maxRightRatio =
+    typeof options.maxRightRatio === 'number' &&
+    Number.isFinite(options.maxRightRatio) &&
+    options.maxRightRatio > 0
+      ? options.maxRightRatio
+      : AI_TA_LABEL_MAX_RIGHT_RATIO;
+  const paneWidth =
+    typeof options.paneWidth === 'number' &&
+    Number.isFinite(options.paneWidth) &&
+    options.paneWidth > 0
+      ? options.paneWidth
+      : null;
+  const paneHeight =
+    typeof options.paneHeight === 'number' &&
+    Number.isFinite(options.paneHeight) &&
+    options.paneHeight > 0
+      ? options.paneHeight
+      : null;
+  const maxRightX = paneWidth !== null ? paneWidth * maxRightRatio : null;
+
+  const visibleCandidates = candidates
+    .filter((c) => {
+      if (!Number.isFinite(c.y)) return false;
+      if (
+        paneHeight !== null &&
+        (c.y < -AI_TA_LABEL_HEIGHT_PX || c.y > paneHeight + AI_TA_LABEL_HEIGHT_PX)
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const ay = Math.round(a.y);
+      const by = Math.round(b.y);
+      if (ay !== by) return ay - by;
+      const typeDiff =
+        (AI_TA_LEVEL_TYPE_PRIORITY[a.type ?? 'support'] ?? 2) -
+        (AI_TA_LEVEL_TYPE_PRIORITY[b.type ?? 'support'] ?? 2);
+      if (typeDiff !== 0) return typeDiff;
+      return a.id.localeCompare(b.id);
+    });
+
+  const target = visibleCandidates.find((c) => c.id === targetId);
+  if (!target) {
+    return {
+      show: false,
+      x: leftMargin,
+      y: 0,
+      align: 'left',
+      baseline: 'bottom',
+      staggered: false,
+    };
+  }
+
+  // Hovered AI level always reveals on top at the left margin with its expanded note pill
+  if (target.hovered) {
+    const drawBelow = target.y < 26;
+    return {
+      show: true,
+      x: leftMargin,
+      y: drawBelow
+        ? target.y + AI_TA_LABEL_LINE_OFFSET_PX
+        : target.y - AI_TA_LABEL_LINE_OFFSET_PX,
+      align: 'left',
+      baseline: drawBelow ? 'top' : 'bottom',
+      staggered: false,
+    };
+  }
+
+  const placedRects: ChartLabelRect[] = [];
+  if (options.obstacles && options.obstacles.length > 0) {
+    for (const obs of options.obstacles) {
+      if (
+        !Number.isFinite(obs.left) ||
+        !Number.isFinite(obs.right) ||
+        !Number.isFinite(obs.top) ||
+        !Number.isFinite(obs.bottom)
+      ) {
+        continue;
+      }
+      if (
+        paneHeight !== null &&
+        (obs.bottom < -AI_TA_LABEL_HEIGHT_PX || obs.top > paneHeight + AI_TA_LABEL_HEIGHT_PX)
+      ) {
+        continue;
+      }
+      placedRects.push(obs);
+    }
+  }
+
+  for (const candidate of visibleCandidates) {
+    const drawBelow = candidate.y < 26;
+    const baseline: 'top' | 'bottom' = drawBelow ? 'top' : 'bottom';
+    const labelY = drawBelow
+      ? candidate.y + AI_TA_LABEL_LINE_OFFSET_PX
+      : candidate.y - AI_TA_LABEL_LINE_OFFSET_PX;
+    const width =
+      typeof candidate.width === 'number' &&
+      Number.isFinite(candidate.width) &&
+      candidate.width > 0
+        ? candidate.width
+        : candidate.text
+          ? estimateChartLabelWidth(candidate.text)
+          : 140;
+
+    let candidateX = leftMargin;
+    let placedRect: ChartLabelRect | null = null;
+
+    for (let attempt = 0; attempt <= placedRects.length; attempt++) {
+      const trialRect = buildLineLabelRect({
+        x: candidateX,
+        lineY: candidate.y,
+        width,
+        height: AI_TA_LABEL_HEIGHT_PX,
+        lineOffsetPx: AI_TA_LABEL_LINE_OFFSET_PX,
+        align: 'left',
+        baseline,
+      });
+
+      let maxBlockerRight = -Infinity;
+      for (const obstacle of placedRects) {
+        if (doLabelRectsOverlap(trialRect, obstacle)) {
+          if (obstacle.right > maxBlockerRight) {
+            maxBlockerRight = obstacle.right;
+          }
+        }
+      }
+
+      if (maxBlockerRight === -Infinity) {
+        if (candidateX > leftMargin && maxRightX !== null && trialRect.right > maxRightX) {
+          placedRect = null;
+        } else {
+          placedRect = trialRect;
+        }
+        break;
+      }
+
+      const nextX = Math.ceil(maxBlockerRight + staggerGap);
+      if (nextX <= candidateX) {
+        placedRect = null;
+        break;
+      }
+      if (maxRightX !== null && nextX + width > maxRightX) {
+        placedRect = null;
+        break;
+      }
+      candidateX = nextX;
+    }
+
+    if (placedRect) {
+      placedRects.push(placedRect);
+      if (candidate.id === targetId) {
+        return {
+          show: true,
+          x: candidateX,
+          y: labelY,
+          align: 'left',
+          baseline,
+          staggered: candidateX > leftMargin,
+        };
+      }
+    } else if (candidate.id === targetId) {
+      return {
+        show: false,
+        x: leftMargin,
+        y: labelY,
+        align: 'left',
+        baseline,
+        staggered: false,
+      };
+    }
+  }
+
+  return {
+    show: false,
+    x: leftMargin,
+    y: 0,
+    align: 'left',
+    baseline: 'bottom',
+    staggered: false,
+  };
 }
 
 export interface PriceAlertOverlayData {
@@ -545,6 +1398,159 @@ export function buildSecondaryYAxisPillStyle(
     paddingRight: 5,
     paddingTop: 3,
     paddingBottom: 3,
+  };
+}
+
+/**
+ * Builds the high-contrast dark-violet outlined pill style for ephemeral AI TA
+ * levels on the right Y-axis, staying subordinate to the elevated solid live
+ * current price tag while remaining crisp over busy price scales.
+ */
+export function buildAiTaYAxisPillStyle(options?: {
+  hovered?: boolean;
+}): SecondaryYAxisPillStyle {
+  const hovered = Boolean(options?.hovered);
+  return {
+    style: 'stroke_fill',
+    color: '#ffffff',
+    size: 11,
+    weight: '700',
+    family: 'JetBrains Mono, monospace',
+    backgroundColor: hovered ? AI_TA_LEVEL_HOVER_BG_COLOR : AI_TA_LEVEL_BG_COLOR,
+    borderColor: hovered ? AI_TA_LEVEL_HOVER_BORDER_COLOR : AI_TA_LEVEL_COLOR,
+    borderSize: 1.5,
+    borderRadius: 3,
+    paddingLeft: 5,
+    paddingRight: 5,
+    paddingTop: 3,
+    paddingBottom: 3,
+  };
+}
+
+export interface TransparentChartLabelStyle {
+  color: string;
+  size: number;
+  weight: string;
+  family: string;
+  backgroundColor: string;
+  borderColor: string;
+  borderSize: number;
+  borderRadius: number;
+  paddingLeft: number;
+  paddingRight: number;
+  paddingTop: number;
+  paddingBottom: number;
+  style?: 'fill' | 'stroke_fill';
+}
+
+/**
+ * Transparent chart-pane text style for horizontal line and ray labels so text
+ * floats cleanly above the line without masking candles, Bollinger Bands, or grid lines.
+ */
+export function buildTransparentChartLabelStyle(
+  lineColor: string
+): TransparentChartLabelStyle {
+  return {
+    color: lineColor,
+    size: 11,
+    weight: '600',
+    family: 'Inter, system-ui, -apple-system, sans-serif',
+    backgroundColor: 'transparent',
+    borderColor: 'transparent',
+    borderSize: 0,
+    borderRadius: 0,
+    paddingLeft: 0,
+    paddingRight: 0,
+    paddingTop: 1,
+    paddingBottom: 1,
+  };
+}
+
+/**
+ * Canvas-matched `#131722` knockout backdrop style for the read-only Avg Entry label
+ * so crossing horizontal lines on compressed 1W/1M charts never obscure the text while
+ * blending seamlessly into empty chart background space.
+ */
+export function buildAvgEntryChartLabelStyle(): TransparentChartLabelStyle {
+  return {
+    style: 'fill',
+    color: '#fde68a',
+    size: 11,
+    weight: '700',
+    family: 'JetBrains Mono, monospace',
+    backgroundColor: AVG_ENTRY_LABEL_BACKDROP_COLOR,
+    borderColor: 'transparent',
+    borderSize: 0,
+    borderRadius: 2,
+    paddingLeft: 3,
+    paddingRight: 3,
+    paddingTop: 1,
+    paddingBottom: 1,
+  };
+}
+
+/**
+ * Canvas-matched `#131722` knockout backdrop style for the live unrealized P&L suffix
+ * rendered immediately to the right of the yellow Avg Entry label.
+ */
+export function buildAvgEntryPnlChartLabelStyle(color: string): TransparentChartLabelStyle {
+  return {
+    style: 'fill',
+    color,
+    size: 11,
+    weight: '700',
+    family: 'JetBrains Mono, monospace',
+    backgroundColor: AVG_ENTRY_LABEL_BACKDROP_COLOR,
+    borderColor: 'transparent',
+    borderSize: 0,
+    borderRadius: 2,
+    paddingLeft: 3,
+    paddingRight: 3,
+    paddingTop: 1,
+    paddingBottom: 1,
+  };
+}
+
+/**
+ * Chart-pane text style for ephemeral AI TA level labels: transparent at rest so
+ * candles and indicators remain unobstructed, with a light translucent pill only on
+ * hover when revealing the expanded AI note.
+ */
+export function buildAiTaChartLabelStyle(options?: {
+  hovered?: boolean;
+}): TransparentChartLabelStyle {
+  const hovered = Boolean(options?.hovered);
+  if (hovered) {
+    return {
+      style: 'stroke_fill',
+      color: '#ffffff',
+      size: 12,
+      weight: '700',
+      family: 'JetBrains Mono, monospace',
+      backgroundColor: 'rgba(46, 16, 101, 0.78)',
+      borderColor: AI_TA_LEVEL_COLOR,
+      borderSize: 1,
+      borderRadius: 4,
+      paddingLeft: 6,
+      paddingRight: 6,
+      paddingTop: 2,
+      paddingBottom: 2,
+    };
+  }
+  return {
+    style: 'fill',
+    color: '#d8b4fe',
+    size: 11,
+    weight: '700',
+    family: 'JetBrains Mono, monospace',
+    backgroundColor: 'transparent',
+    borderColor: 'transparent',
+    borderSize: 0,
+    borderRadius: 0,
+    paddingLeft: 0,
+    paddingRight: 0,
+    paddingTop: 1,
+    paddingBottom: 1,
   };
 }
 
@@ -1482,7 +2488,7 @@ export function registerCustomOverlays(): void {
     needDefaultPointFigure: true,
     needDefaultXAxisFigure: true,
     needDefaultYAxisFigure: false,
-    createPointFigures: ({ coordinates, bounding, overlay }) => {
+    createPointFigures: ({ chart, coordinates, bounding, overlay, yAxis }) => {
       if (coordinates.length === 0) return [];
       const c0 = coordinates[0];
       const { lineColor, lineSize, lineStyle, dashedValue } = resolveOverlayLineStyle(
@@ -1509,32 +2515,81 @@ export function registerCustomOverlays(): void {
 
       const labelText = resolveHorizontalLineLabel(overlay.extendData);
       if (labelText) {
-        const anchorX = Math.max(12, Math.min(bounding.width - 12, c0.x));
-        const alignRight = anchorX > bounding.width * 0.7;
-        figures.push({
-          type: 'text',
-          attrs: {
-            x: anchorX,
-            y: c0.y - 6,
-            text: labelText,
-            align: alignRight ? 'right' : 'left',
-            baseline: 'bottom',
-          },
-          styles: {
-            color: lineColor,
-            size: 11,
-            weight: '600',
-            family: 'Inter, system-ui, -apple-system, sans-serif',
-            backgroundColor: 'rgba(19, 23, 34, 0.82)',
-            borderColor: 'transparent',
-            borderSize: 0,
-            borderRadius: 3,
-            paddingLeft: 5,
-            paddingRight: 5,
-            paddingTop: 2,
-            paddingBottom: 2,
-          },
+        const resolveOverlayValueY = (value: number | undefined): number | null => {
+          if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+          if (yAxis?.convertToPixel) {
+            const px = yAxis.convertToPixel(value);
+            return Number.isFinite(px) ? px : null;
+          }
+          const converted = chart.convertToPixel([{ value }], { paneId: 'candle_pane' });
+          const pt = Array.isArray(converted) ? converted[0] : converted;
+          return typeof pt?.y === 'number' && Number.isFinite(pt.y) ? pt.y : null;
+        };
+
+        const peerOverlays = chart.getOverlays?.({ paneId: 'candle_pane' }) ?? [];
+        const lineCandidates: HorizontalLineLabelCandidate[] = [];
+        const leftZoneObstacles: LeftEdgeDrawingLabelObstacle[] = [];
+        const precision = chart.getSymbol()?.pricePrecision ?? 2;
+        let includedSelf = false;
+
+        for (const ov of peerOverlays) {
+          if (!ov || ov.visible === false) continue;
+          if (ov.name === 'horizontalStraightLine') {
+            const lbl = ov.id === overlay.id ? labelText : resolveHorizontalLineLabel(ov.extendData);
+            if (!lbl) continue;
+            const isSelf = ov.id === overlay.id;
+            const ovY = isSelf ? c0.y : resolveOverlayValueY(ov.points?.[0]?.value);
+            if (ovY === null) continue;
+            if (isSelf) includedSelf = true;
+            lineCandidates.push({ id: ov.id, y: ovY, text: lbl });
+            continue;
+          }
+          if (ov.name === 'avgEntryLine') {
+            const ovVal = ov.points?.[0]?.value;
+            const ovY = resolveOverlayValueY(ovVal);
+            if (ovY !== null && typeof ovVal === 'number' && ovVal > 0) {
+              const avgData = ov.extendData as AvgEntryOverlayData | undefined;
+              const avgLayout = computeAvgEntryLabelLayout({
+                paneWidth: bounding.width,
+                avgBuyPrice: ovVal,
+                currentPrice: resolveAvgEntryLivePrice(chart, avgData),
+                totalQuantity: avgData?.totalQuantity,
+                currency: avgData?.currency || 'USD',
+                precision,
+              });
+              leftZoneObstacles.push({
+                id: ov.id,
+                x: avgLayout.baseX,
+                y: ovY,
+                width: avgLayout.totalWidth,
+              });
+            }
+          }
+        }
+        if (!includedSelf) {
+          lineCandidates.push({ id: overlay.id, y: c0.y, text: labelText });
+        }
+
+        const layout = resolveHorizontalStraightLineLabelLayout(overlay.id, lineCandidates, {
+          paneHeight: bounding.height,
+          leftZoneObstacles,
+          leftZoneWidthPx: ALERT_LABEL_LEFT_ZONE_WIDTH_PX,
+          leftMarginPx: HORIZONTAL_LINE_LABEL_LEFT_MARGIN_PX,
         });
+
+        if (layout.show) {
+          figures.push({
+            type: 'text',
+            attrs: {
+              x: layout.x,
+              y: layout.y,
+              text: labelText,
+              align: layout.align,
+              baseline: layout.baseline,
+            },
+            styles: buildTransparentChartLabelStyle(lineColor) as unknown as Record<string, unknown>,
+          });
+        }
       }
 
       return figures as never;
@@ -1619,20 +2674,7 @@ export function registerCustomOverlays(): void {
             align: extendsRight ? 'left' : 'right',
             baseline: 'bottom',
           },
-          styles: {
-            color: lineColor,
-            size: 11,
-            weight: '600',
-            family: 'Inter, system-ui, -apple-system, sans-serif',
-            backgroundColor: 'rgba(19, 23, 34, 0.82)',
-            borderColor: 'transparent',
-            borderSize: 0,
-            borderRadius: 3,
-            paddingLeft: 5,
-            paddingRight: 5,
-            paddingTop: 2,
-            paddingBottom: 2,
-          },
+          styles: buildTransparentChartLabelStyle(lineColor) as unknown as Record<string, unknown>,
         });
       }
 
@@ -1777,10 +2819,12 @@ export function registerCustomOverlays(): void {
           const p0 = ov.points?.[0];
           const ovY = resolveOverlayValueY(p0?.value);
           if (ovY === null) continue;
-          const rawX = resolveOverlayPointX(p0);
-          const anchorX =
-            rawX !== null ? Math.max(12, Math.min(bounding.width - 12, rawX)) : 12;
-          drawingLabels.push({ id: ov.id, x: anchorX, y: ovY });
+          drawingLabels.push({
+            id: ov.id,
+            x: HORIZONTAL_LINE_LABEL_LEFT_MARGIN_PX,
+            y: ovY,
+            width: estimateChartLabelWidth(labelText, { charWidthPx: 6.4 }),
+          });
           continue;
         }
 
@@ -1793,13 +2837,14 @@ export function registerCustomOverlays(): void {
           const rawX0 = resolveOverlayPointX(p0);
           const rawX1 = resolveOverlayPointX(ov.points?.[1]);
           const extendsRight = rawX0 === null || rawX1 === null || rawX0 <= rawX1;
+          const labelWidth = estimateChartLabelWidth(labelText, { charWidthPx: 6.4 });
           const labelX =
             rawX0 === null
               ? 8
               : extendsRight
                 ? Math.max(8, Math.min(bounding.width - 12, rawX0 + 8))
-                : Math.max(12, Math.min(bounding.width - 8, rawX0 - 8));
-          drawingLabels.push({ id: ov.id, x: labelX, y: ovY });
+                : Math.max(12, Math.min(bounding.width - 8, rawX0 - 8)) - labelWidth;
+          drawingLabels.push({ id: ov.id, x: labelX, y: ovY, width: labelWidth });
           continue;
         }
 
@@ -1808,7 +2853,13 @@ export function registerCustomOverlays(): void {
           const ovY = resolveOverlayValueY(p0?.value);
           const ovX = resolveOverlayPointX(p0);
           if (ovY !== null && ovX !== null) {
-            drawingLabels.push({ id: ov.id, x: ovX, y: ovY });
+            const annText = resolveHorizontalLineLabel(ov.extendData);
+            drawingLabels.push({
+              id: ov.id,
+              x: ovX,
+              y: ovY,
+              width: annText ? estimateChartLabelWidth(annText, { charWidthPx: 6.4 }) : 90,
+            });
           }
           continue;
         }
@@ -1834,6 +2885,7 @@ export function registerCustomOverlays(): void {
                       id: `${ov.id}_${level.ratio}`,
                       x: leftX,
                       y: lvlY,
+                      width: 96,
                     });
                   }
                 }
@@ -1848,13 +2900,27 @@ export function registerCustomOverlays(): void {
           const ovY = resolveOverlayValueY(ovVal);
           if (ovY !== null && typeof ovVal === 'number' && ovVal > 0) {
             const avgData = ov.extendData as AvgEntryOverlayData | undefined;
-            const avgText = `Avg Entry ${getCurrencySymbol(avgData?.currency || 'USD')}${formatPrice(ovVal, precision)}`;
+            const avgLayout = computeAvgEntryLabelLayout({
+              paneWidth: bounding.width,
+              avgBuyPrice: ovVal,
+              currentPrice: resolveAvgEntryLivePrice(chart, avgData),
+              totalQuantity: avgData?.totalQuantity,
+              currency: avgData?.currency || 'USD',
+              precision,
+            });
             drawingLabels.push({
               id: ov.id,
-              x: computeAvgEntryBadgeX(bounding.width, avgText),
+              x: avgLayout.baseX,
               y: ovY,
+              width: avgLayout.totalWidth,
             });
           }
+          continue;
+        }
+
+        // Ephemeral AI TA levels have lower priority than alerts and stagger around alerts,
+        // so alerts must never treat aiTaLevelLine as an obstacle (preventing mutual suppression).
+        if (ov.name === 'aiTaLevelLine') {
           continue;
         }
 
@@ -1878,6 +2944,7 @@ export function registerCustomOverlays(): void {
               id: ov.id,
               x: minX !== null ? Math.max(0, minX) : 12,
               y: labelY,
+              width: estimateChartLabelWidth(genericLabel, { charWidthPx: 6.4 }),
             });
           }
         }
@@ -1891,6 +2958,7 @@ export function registerCustomOverlays(): void {
         paneHeight: bounding.height,
         drawingLabels,
         leftZoneWidthPx: ALERT_LABEL_LEFT_ZONE_WIDTH_PX,
+        targetWidth: estimateChartLabelWidth(badgeText, { extraPaddingPx: 14 }),
       });
 
       const figures: Array<{
@@ -2019,10 +3087,11 @@ export function registerCustomOverlays(): void {
     name: 'avgEntryLine',
     totalStep: 2,
     lock: true,
+    zLevel: AVG_ENTRY_OVERLAY_Z_LEVEL,
     needDefaultPointFigure: false,
     needDefaultXAxisFigure: false,
     needDefaultYAxisFigure: false,
-    createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
+    createPointFigures: ({ chart, coordinates, bounding, overlay, yAxis }) => {
       if (coordinates.length === 0) return [];
       const c0 = coordinates[0];
       const val = overlay.points?.[0]?.value;
@@ -2030,12 +3099,31 @@ export function registerCustomOverlays(): void {
 
       const data = overlay.extendData as AvgEntryOverlayData | undefined;
       const precision = chart.getSymbol()?.pricePrecision ?? 2;
-      const currencySym = getCurrencySymbol(data?.currency || 'USD');
-      const labelText = `Avg Entry ${currencySym}${formatPrice(val, precision)}`;
-      const badgeX = computeAvgEntryBadgeX(bounding.width, labelText);
-      const drawBadgeBelow = c0.y < 26;
+      const livePrice = resolveAvgEntryLivePrice(chart, data);
+      const layout = computeAvgEntryLabelLayout({
+        paneWidth: bounding.width,
+        avgBuyPrice: val,
+        currentPrice: livePrice,
+        totalQuantity: data?.totalQuantity,
+        currency: data?.currency || 'USD',
+        precision,
+      });
+      const paneId = overlay.paneId || 'candle_pane';
+      const peerLineYs = collectAvgEntryPeerLineYs(chart, yAxis, paneId, overlay.id);
+      const vertical = resolveAvgEntryVerticalPlacement({
+        lineY: c0.y,
+        peerLineYs,
+        paneHeight: bounding.height,
+      });
+      const labelY = vertical.y;
+      const labelBaseline = vertical.baseline;
 
-      return [
+      const figures: Array<{
+        type: string;
+        ignoreEvent: boolean;
+        attrs: Record<string, unknown>;
+        styles: Record<string, unknown>;
+      }> = [
         {
           type: 'line',
           ignoreEvent: true,
@@ -2056,28 +3144,34 @@ export function registerCustomOverlays(): void {
           type: 'text',
           ignoreEvent: true,
           attrs: {
-            x: badgeX,
-            y: drawBadgeBelow ? c0.y + 4 : c0.y - 4,
-            text: labelText,
+            x: layout.baseX,
+            y: labelY,
+            text: layout.baseText,
             align: 'left',
-            baseline: drawBadgeBelow ? 'top' : 'bottom',
+            baseline: labelBaseline,
           },
-          styles: {
-            color: '#fde68a',
-            size: 11,
-            weight: '600',
-            family: 'JetBrains Mono, monospace',
-            backgroundColor: 'rgba(15, 23, 42, 0.92)',
-            borderColor: 'rgba(245, 158, 11, 0.65)',
-            borderSize: 1,
-            borderRadius: 3,
-            paddingLeft: 6,
-            paddingRight: 6,
-            paddingTop: 2,
-            paddingBottom: 2,
-          },
+          styles: buildAvgEntryChartLabelStyle() as unknown as Record<string, unknown>,
         },
       ];
+
+      if (layout.pnl && layout.pnlX !== null) {
+        figures.push({
+          type: 'text',
+          ignoreEvent: true,
+          attrs: {
+            x: layout.pnlX,
+            y: labelY,
+            text: layout.pnl.text,
+            align: 'left',
+            baseline: labelBaseline,
+          },
+          styles: buildAvgEntryPnlChartLabelStyle(
+            layout.pnl.color
+          ) as unknown as Record<string, unknown>,
+        });
+      }
+
+      return figures;
     },
     createYAxisFigures: ({ chart, overlay, coordinates, bounding, yAxis }) => {
       if (coordinates.length === 0) return [];
@@ -2108,6 +3202,429 @@ export function registerCustomOverlays(): void {
             baseline: 'middle',
           },
           styles: buildSecondaryYAxisPillStyle('#f59e0b'),
+        },
+      ];
+    },
+  });
+
+  // 12b. Ephemeral Read-only AI Technical Analysis Level (Violet dotted line + left AI tag + Y-axis pill)
+  registerOverlay<AiTaLevelOverlayData>({
+    name: 'aiTaLevelLine',
+    totalStep: 2,
+    lock: true,
+    needDefaultPointFigure: false,
+    needDefaultXAxisFigure: false,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ chart, coordinates, bounding, overlay, yAxis }) => {
+      if (coordinates.length === 0) return [];
+      const c0 = coordinates[0];
+      const val = overlay.points?.[0]?.value;
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return [];
+
+      const rawData = overlay.extendData as AiTaLevelOverlayData | undefined;
+      const timeframe: KeyFactsTimeframe = rawData?.timeframe === '1W' ? '1W' : '1D';
+      const levelType: AiTaLevelType =
+        rawData?.type === 'resistance' || rawData?.type === 'support' || rawData?.type === 'target'
+          ? rawData.type
+          : 'support';
+      const isHovered = Boolean(rawData?.hovered);
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const restingBadgeText = formatAiTaLevelBadgeText({
+        timeframe,
+        type: levelType,
+        price: val,
+        precision,
+        currencySymbol: rawData?.currencySymbol ?? '$',
+        note: rawData?.note,
+        hovered: false,
+      });
+      const badgeText = isHovered
+        ? formatAiTaLevelBadgeText({
+            timeframe,
+            type: levelType,
+            price: val,
+            precision,
+            currencySymbol: rawData?.currencySymbol ?? '$',
+            note: rawData?.note,
+            hovered: true,
+          })
+        : restingBadgeText;
+
+      const paneId = overlay.paneId || 'candle_pane';
+      const resolveOverlayValueY = (value: number | undefined): number | null => {
+        if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+        if (yAxis?.convertToPixel) {
+          const px = yAxis.convertToPixel(value);
+          return Number.isFinite(px) ? px : null;
+        }
+        const converted = chart.convertToPixel([{ value }], { paneId });
+        const pt = Array.isArray(converted) ? converted[0] : converted;
+        return typeof pt?.y === 'number' && Number.isFinite(pt.y) ? pt.y : null;
+      };
+      const resolveOverlayPointX = (
+        pt: { timestamp?: number; dataIndex?: number; value?: number } | undefined
+      ): number | null => {
+        if (!pt || typeof chart.convertToPixel !== 'function') return null;
+        if (typeof pt.timestamp !== 'number' && typeof pt.dataIndex !== 'number') return null;
+        const converted = chart.convertToPixel(pt, { paneId });
+        const coord = Array.isArray(converted) ? converted[0] : converted;
+        return typeof coord?.x === 'number' && Number.isFinite(coord.x) ? coord.x : null;
+      };
+
+      const peerOverlays = chart.getOverlays?.({ paneId }) ?? [];
+      const aiCandidates: AiTaLevelLabelCandidate[] = [];
+      const obstacleRects: ChartLabelRect[] = [];
+      const hLineCandidates: HorizontalLineLabelCandidate[] = [];
+      const avgEntryObstacles: LeftEdgeDrawingLabelObstacle[] = [];
+      const alertDrawingObstacles: LeftEdgeDrawingLabelObstacle[] = [];
+      const alertPeers: Array<{ id: string; y: number; hovered: boolean; text: string }> = [];
+      let includedSelf = false;
+
+      for (const ov of peerOverlays) {
+        if (!ov || ov.visible === false) continue;
+
+        if (ov.name === 'aiTaLevelLine') {
+          const ovVal = ov.points?.[0]?.value;
+          if (typeof ovVal !== 'number' || !Number.isFinite(ovVal) || ovVal <= 0) continue;
+          const isSelf = ov.id === overlay.id;
+          const ovY = isSelf ? c0.y : resolveOverlayValueY(ovVal);
+          if (ovY === null) continue;
+          if (isSelf) includedSelf = true;
+          const ovData = ov.extendData as AiTaLevelOverlayData | undefined;
+          const ovTf: KeyFactsTimeframe = ovData?.timeframe === '1W' ? '1W' : '1D';
+          const ovType: AiTaLevelType =
+            ovData?.type === 'resistance' ||
+            ovData?.type === 'support' ||
+            ovData?.type === 'target'
+              ? ovData.type
+              : 'support';
+          const ovRestText = isSelf
+            ? restingBadgeText
+            : formatAiTaLevelBadgeText({
+                timeframe: ovTf,
+                type: ovType,
+                price: ovVal,
+                precision,
+                currencySymbol: ovData?.currencySymbol ?? '$',
+                note: ovData?.note,
+                hovered: false,
+              });
+          aiCandidates.push({
+            id: ov.id,
+            y: ovY,
+            type: isSelf ? levelType : ovType,
+            text: ovRestText,
+            hovered: isSelf ? isHovered : ovData?.hovered === true,
+          });
+          continue;
+        }
+
+        if (ov.name === 'avgEntryLine') {
+          const ovVal = ov.points?.[0]?.value;
+          const ovY = resolveOverlayValueY(ovVal);
+          if (ovY !== null && typeof ovVal === 'number' && ovVal > 0) {
+            const avgData = ov.extendData as AvgEntryOverlayData | undefined;
+            const avgLayout = computeAvgEntryLabelLayout({
+              paneWidth: bounding.width,
+              avgBuyPrice: ovVal,
+              currentPrice: resolveAvgEntryLivePrice(chart, avgData),
+              totalQuantity: avgData?.totalQuantity,
+              currency: avgData?.currency || 'USD',
+              precision,
+            });
+            avgEntryObstacles.push({
+              id: ov.id,
+              x: avgLayout.baseX,
+              y: ovY,
+              width: avgLayout.totalWidth,
+            });
+            alertDrawingObstacles.push({
+              id: ov.id,
+              x: avgLayout.baseX,
+              y: ovY,
+              width: avgLayout.totalWidth,
+            });
+            const avgPeerYs = collectAvgEntryPeerLineYs(chart, yAxis, paneId, ov.id);
+            const avgVertical = resolveAvgEntryVerticalPlacement({
+              lineY: ovY,
+              peerLineYs: avgPeerYs,
+              paneHeight: bounding.height,
+            });
+            obstacleRects.push(
+              buildLineLabelRect({
+                x: avgLayout.baseX,
+                lineY: ovY,
+                width: avgLayout.totalWidth,
+                height: AI_TA_LABEL_HEIGHT_PX,
+                lineOffsetPx: 4,
+                align: 'left',
+                baseline: avgVertical.baseline,
+              })
+            );
+          }
+          continue;
+        }
+
+        if (ov.name === 'horizontalStraightLine') {
+          const lbl = resolveHorizontalLineLabel(ov.extendData);
+          if (!lbl) continue;
+          const ovY = resolveOverlayValueY(ov.points?.[0]?.value);
+          if (ovY !== null) {
+            const width = estimateChartLabelWidth(lbl, { charWidthPx: 6.4 });
+            hLineCandidates.push({ id: ov.id, y: ovY, text: lbl, width });
+            alertDrawingObstacles.push({
+              id: ov.id,
+              x: HORIZONTAL_LINE_LABEL_LEFT_MARGIN_PX,
+              y: ovY,
+              width,
+            });
+          }
+          continue;
+        }
+
+        if (ov.name === 'horizontalRayLine') {
+          const lbl = resolveHorizontalLineLabel(ov.extendData);
+          if (!lbl) continue;
+          const p0 = ov.points?.[0];
+          const ovY = resolveOverlayValueY(p0?.value);
+          if (ovY !== null) {
+            const rawX0 = resolveOverlayPointX(p0);
+            const rawX1 = resolveOverlayPointX(ov.points?.[1]);
+            const extendsRight = rawX0 === null || rawX1 === null || rawX0 <= rawX1;
+            const width = estimateChartLabelWidth(lbl, { charWidthPx: 6.4 });
+            const labelX =
+              rawX0 === null
+                ? 8
+                : extendsRight
+                  ? Math.max(8, Math.min(bounding.width - 12, rawX0 + 8))
+                  : Math.max(12, Math.min(bounding.width - 8, rawX0 - 8));
+            const leftX = extendsRight ? labelX : labelX - width;
+            alertDrawingObstacles.push({ id: ov.id, x: leftX, y: ovY, width });
+            obstacleRects.push(
+              buildLineLabelRect({
+                x: labelX,
+                lineY: ovY,
+                width,
+                height: HORIZONTAL_LINE_LABEL_HEIGHT_PX,
+                lineOffsetPx: 6,
+                align: extendsRight ? 'left' : 'right',
+                baseline: 'bottom',
+              })
+            );
+          }
+          continue;
+        }
+
+        if (ov.name === 'priceAlertLine') {
+          const ovVal = ov.points?.[0]?.value;
+          const ovY = resolveOverlayValueY(ovVal);
+          if (ovY !== null && typeof ovVal === 'number' && ovVal > 0) {
+            const ovData = (ov.extendData ?? {}) as PriceAlertOverlayData;
+            const alertText = formatChartAlertBadgeText(
+              {
+                alertType: ovData.alertType === 'ema' ? 'ema' : 'price',
+                condition: ovData.condition ?? 'above',
+                active: ovData.active !== false,
+                triggered: ovData.triggered === true,
+                emaPeriod: ovData.emaPeriod,
+                emaTimeframe: ovData.emaTimeframe,
+                emaTriggerOn: ovData.emaTriggerOn,
+                withinPct: ovData.withinPct,
+                chartInterval: ovData.chartInterval,
+                note: typeof ovData.note === 'string' ? ovData.note : undefined,
+              },
+              ovVal,
+              precision
+            );
+            alertPeers.push({
+              id: ov.id,
+              y: ovY,
+              hovered: ovData.hovered === true,
+              text: alertText,
+            });
+          }
+          continue;
+        }
+      }
+
+      // Add only actually rendered horizontalStraightLine labels at their resolved slots
+      for (const hCand of hLineCandidates) {
+        const hLayout = resolveHorizontalStraightLineLabelLayout(hCand.id, hLineCandidates, {
+          paneHeight: bounding.height,
+          leftZoneObstacles: avgEntryObstacles,
+          leftZoneWidthPx: ALERT_LABEL_LEFT_ZONE_WIDTH_PX,
+          leftMarginPx: HORIZONTAL_LINE_LABEL_LEFT_MARGIN_PX,
+        });
+        if (hLayout.show) {
+          obstacleRects.push(
+            buildLineLabelRect({
+              x: hLayout.x,
+              lineY: hCand.y,
+              width: hCand.width ?? estimateChartLabelWidth(hCand.text ?? '', { charWidthPx: 6.4 }),
+              height: HORIZONTAL_LINE_LABEL_HEIGHT_PX,
+              lineOffsetPx: HORIZONTAL_LINE_LABEL_LINE_OFFSET_PX,
+              align: 'left',
+              baseline: hLayout.baseline,
+            })
+          );
+        }
+      }
+
+      // Add only actually rendered priceAlertLine labels so hidden alerts never act as phantom blockers
+      if (alertPeers.length > 0) {
+        const alertCandidatesForCheck: AlertLabelLayoutCandidate[] = alertPeers.map((a) => ({
+          id: a.id,
+          y: a.y,
+          hovered: a.hovered,
+        }));
+        for (const alertPeer of alertPeers) {
+          const alertWidth = estimateChartLabelWidth(alertPeer.text, { extraPaddingPx: 14 });
+          const alertVisible = shouldShowAlertOverlayLabel(alertPeer.id, alertCandidatesForCheck, {
+            minVerticalGapPx: ALERT_LABEL_MIN_VERTICAL_GAP_PX,
+            paneHeight: bounding.height,
+            drawingLabels: alertDrawingObstacles,
+            leftZoneWidthPx: ALERT_LABEL_LEFT_ZONE_WIDTH_PX,
+            targetWidth: alertWidth,
+          });
+          if (alertVisible) {
+            obstacleRects.push(
+              buildLineLabelRect({
+                x: ALERT_LABEL_LEFT_MARGIN_PX,
+                lineY: alertPeer.y,
+                width: alertWidth,
+                height: 18,
+                lineOffsetPx: 4,
+                align: 'left',
+              })
+            );
+          }
+        }
+      }
+
+      if (!includedSelf) {
+        aiCandidates.push({
+          id: overlay.id,
+          y: c0.y,
+          type: levelType,
+          text: restingBadgeText,
+          hovered: isHovered,
+        });
+      }
+
+      const labelLayout = resolveAiTaLevelLabelLayout(overlay.id, aiCandidates, {
+        paneWidth: bounding.width,
+        paneHeight: bounding.height,
+        obstacles: obstacleRects,
+        leftMarginPx: AI_TA_LABEL_LEFT_MARGIN_PX,
+        staggerGapPx: AI_TA_LABEL_STAGGER_GAP_PX,
+        maxRightRatio: AI_TA_LABEL_MAX_RIGHT_RATIO,
+      });
+
+      const nonBlockingEvents: Array<
+        | 'onClick'
+        | 'onDoubleClick'
+        | 'onRightClick'
+        | 'onPressedMoveStart'
+        | 'onPressedMoving'
+        | 'onPressedMoveEnd'
+        | 'onSelected'
+        | 'onDeselected'
+      > = [
+        'onClick',
+        'onDoubleClick',
+        'onRightClick',
+        'onPressedMoveStart',
+        'onPressedMoving',
+        'onPressedMoveEnd',
+        'onSelected',
+        'onDeselected',
+      ];
+
+      const figures: Array<{
+        type: string;
+        ignoreEvent?: typeof nonBlockingEvents;
+        attrs: Record<string, unknown>;
+        styles: Record<string, unknown>;
+      }> = [
+        {
+          type: 'line',
+          ignoreEvent: nonBlockingEvents,
+          attrs: {
+            coordinates: [
+              { x: 0, y: c0.y },
+              { x: bounding.width, y: c0.y },
+            ],
+          },
+          styles: {
+            style: 'dashed',
+            dashedValue: AI_TA_LEVEL_DASHED_VALUE,
+            color: isHovered ? 'rgba(192, 132, 252, 1)' : 'rgba(192, 132, 252, 0.95)',
+            size: isHovered ? AI_TA_LEVEL_HOVER_LINE_WIDTH : AI_TA_LEVEL_LINE_WIDTH,
+          },
+        },
+      ];
+
+      if (labelLayout.show) {
+        figures.push({
+          type: 'text',
+          ignoreEvent: nonBlockingEvents,
+          attrs: {
+            x: labelLayout.x,
+            y: labelLayout.y,
+            text: badgeText,
+            align: labelLayout.align,
+            baseline: labelLayout.baseline,
+          },
+          styles: buildAiTaChartLabelStyle({ hovered: isHovered }) as unknown as Record<
+            string,
+            unknown
+          >,
+        });
+      }
+
+      return figures;
+    },
+    createYAxisFigures: ({ chart, overlay, coordinates, bounding, yAxis }) => {
+      if (coordinates.length === 0) return [];
+      const val = overlay.points?.[0]?.value;
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return [];
+
+      const rawData = overlay.extendData as AiTaLevelOverlayData | undefined;
+      const isHovered = Boolean(rawData?.hovered);
+      const precision = chart.getSymbol()?.pricePrecision ?? 2;
+      const isFromZero = yAxis?.isFromZero() ?? true;
+      const x = isFromZero ? 0 : bounding.width;
+      const align = isFromZero ? 'left' : 'right';
+      const pillY = resolveChartYAxisPillY({
+        chart,
+        yAxis,
+        overlay,
+        rawY: coordinates[0].y,
+        paneHeight: bounding.height,
+      });
+
+      return [
+        {
+          type: 'text',
+          ignoreEvent: [
+            'onClick',
+            'onDoubleClick',
+            'onRightClick',
+            'onPressedMoveStart',
+            'onPressedMoving',
+            'onPressedMoveEnd',
+            'onSelected',
+            'onDeselected',
+            'onMouseMove',
+          ],
+          attrs: {
+            x,
+            y: pillY,
+            text: formatPrice(val, precision),
+            align,
+            baseline: 'middle',
+          },
+          styles: buildAiTaYAxisPillStyle({ hovered: isHovered }),
         },
       ];
     },

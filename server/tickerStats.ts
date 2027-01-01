@@ -24,6 +24,18 @@ import {
 } from './marketData.ts';
 import { resolveServerAlertSource } from '../src/utils/cronAlerts.ts';
 import {
+  AI_LEVEL_MAX_SPOT_RATIO,
+  AI_LEVEL_MIN_SPOT_RATIO,
+  buildKeyFactsGroundContext,
+  getKeyFactsCacheKey,
+  looksLikeRawKeyFactsJson,
+  parseKeyFactsTimeframe,
+  parseStructuredKeyFactsFromRawText,
+  synthesizeKeyFactsSummary,
+  type KeyFactsGroundContext,
+  type KeyFactsTimeframe,
+} from '../src/utils/keyFacts.ts';
+import {
   FALLBACK_BRIEF_GEMINI_MODEL,
   PRIMARY_BRIEF_GEMINI_MODEL,
 } from '../src/utils/marketBrief.ts';
@@ -47,6 +59,102 @@ export interface TickerKeyStatsPayload {
 export interface TickerKeyFactsResult {
   status: number;
   body: Record<string, unknown>;
+}
+
+export function buildKeyFactsPrompt(params: {
+  symbol: string;
+  assetName: string;
+  timeframe: KeyFactsTimeframe;
+  spotPrice: number;
+  groundContext: KeyFactsGroundContext;
+}): string {
+  const { symbol, assetName, timeframe, spotPrice, groundContext } = params;
+  const minAllowedLevel = Number(
+    (spotPrice * AI_LEVEL_MIN_SPOT_RATIO).toFixed(spotPrice >= 100 ? 2 : 6)
+  );
+  const maxAllowedLevel = Number(
+    (spotPrice * AI_LEVEL_MAX_SPOT_RATIO).toFixed(spotPrice >= 100 ? 2 : 6)
+  );
+
+  const maEntries = groundContext.movingAverages?.available ?? [];
+  const movingAveragesPayload =
+    maEntries.length > 0
+      ? {
+          stackSummary: groundContext.movingAverages.stackSummary,
+          entries: Object.fromEntries(
+            maEntries.map((entry) => [
+              entry.label,
+              {
+                price: entry.value,
+                distancePctFromSpot: entry.distancePct,
+                summary: entry.formatted,
+              },
+            ])
+          ),
+        }
+      : undefined;
+
+  const groundedPayload: Record<string, unknown> = {
+    symbol,
+    name: assetName,
+    timeframe,
+    candlesAnalyzed: groundContext.barCount,
+    currentSpotPrice: spotPrice,
+    periodChangePct: groundContext.changePct,
+    supportLevels: groundContext.supportLevels,
+    resistanceLevels: groundContext.resistanceLevels,
+    swingHighs: groundContext.swingHighs,
+    swingLows: groundContext.swingLows,
+    classicPivot: groundContext.pivot,
+    high52w: groundContext.high52w,
+    low52w: groundContext.low52w,
+    technicalsRating: groundContext.technicalsRating,
+    ...(movingAveragesPayload ? { movingAverages: movingAveragesPayload } : {}),
+    trendPosition: groundContext.trendPosition,
+    rsi14: groundContext.rsi14,
+    volumeRatio: groundContext.volumeRatio,
+    volumeRatioBasis: groundContext.volumeLabel,
+    validPriceRange: { min: minAllowedLevel, max: maxAllowedLevel },
+  };
+
+  const maContextLines =
+    maEntries.length > 0
+      ? [
+          '',
+          `MOVING_AVERAGES_CONTEXT (${timeframe} — technical context only):`,
+          ...maEntries.map((entry) => `- ${entry.formatted}`),
+          ...(groundContext.movingAverages.stackSummary
+            ? [`- Stack: ${groundContext.movingAverages.stackSummary}`]
+            : []),
+        ]
+      : [];
+
+  return [
+    `You are an institutional market strategist generating a structured ${timeframe} technical analysis Key Facts card inside a dark trading terminal.`,
+    'Return ONLY a valid JSON object matching the exact schema below (no markdown, no code fences, no extra prose):',
+    '{',
+    '  "bias": "bullish" | "neutral" | "bearish",',
+    '  "regime": "1-3 word market regime such as Breakout, Uptrend, Compression, Range-Bound, Downtrend, Oversold Bounce, Distribution",',
+    '  "levels": [',
+    '    { "type": "target" | "resistance" | "support", "price": number, "label": "concise 1-3 word level name", "note": "concrete 5 to 7 word TA rationale" }',
+    '  ],',
+    '  "trigger": "1 concise actionable sentence highlighting the key breakout, reclaim, or invalidation condition."',
+    '}',
+    'Strict rules:',
+    `- Ground EVERY level and judgment strictly in the ${timeframe} structure inside TICKER_JSON below; never fabricate news, earnings dates, or ungrounded levels.`,
+    `- Enforce strict directional consistency between bias/regime and technicalsRating/trendPosition: NEVER output "bullish" (e.g. "Bullish · Pullback") when technicalsRating is "Strong Sell" or "Sell" in a sustained downtrend below major moving averages—use "bearish" with a regime like "Downtrend" or "Oversold Bounce" instead.`,
+    '- Moving averages context, confluence, and triggers: Use the available EMA 21/50/200 and SMA 20/50/200 values and stack alignment to ground trend bias/regime, sharpen the 1-sentence trigger (e.g., calling out a reclaim or loss of a key EMA/SMA when relevant), and note confluence inside a horizontal level\'s concise 5 to 7 word note (e.g., "Swing high + 50 SMA confluence").',
+    `- Do NOT output fast moving averages (20 SMA, 21 EMA, 50 SMA, 50 EMA) as standalone horizontal levels, since dynamic moving averages drift quickly and are already plotted on the chart. Only emit 200 SMA or 200 EMA as a standalone horizontal level if it acts as a major macro barrier strictly within [${minAllowedLevel}, ${maxAllowedLevel}] and no cleaner horizontal swing or pivot level sits nearby.`,
+    `- Provide 2 to 4 high-conviction levels (at most 4), each with a positive finite price strictly within [${minAllowedLevel}, ${maxAllowedLevel}].`,
+    '- Support prices must sit below currentSpotPrice; resistance and target prices must sit above currentSpotPrice (unless testing exact pivot).',
+    '- Keep every level note short and concrete: 5 to 7 words max (under 56 chars) so it fits cleanly in a narrow sidebar without truncation.',
+    '- Do NOT state "currently trades at $X" or repeat the live spot price in the trigger sentence so it stays evergreen against live ticks.',
+    '- Keep labels under 24 chars and trigger under 150 chars with plain text (no markdown bold/italics/LaTeX).',
+    ...maContextLines,
+    '',
+    'TICKER_JSON:',
+    JSON.stringify(groundedPayload),
+  ].join('\n');
 }
 
 export const COINGECKO_KNOWN_IDS: Record<string, string> = {
@@ -189,6 +297,10 @@ export function createTickerStatsService(options: TickerStatsServiceOptions) {
   const tickerStatsCache = new Map<
     string,
     { stats: TickerKeyStatsPayload; cachedAt: number }
+  >();
+  const tickerKeyFactsGroundCache = new Map<
+    string,
+    { context: KeyFactsGroundContext; cachedAt: number }
   >();
 
   async function fetchTickerDailyHistoryBars(symbol: string): Promise<OhlcBarRecord[]> {
@@ -699,6 +811,53 @@ export function createTickerStatsService(options: TickerStatsServiceOptions) {
     return stats;
   }
 
+  async function resolveKeyFactsGroundContext(params: {
+    symbol: string;
+    timeframe: KeyFactsTimeframe;
+    spotPrice: number;
+    clientFallback: {
+      changePct: number | null;
+      supportLevels: number[];
+      resistanceLevels: number[];
+      high52w: number | null;
+      low52w: number | null;
+      rsi14: number | null;
+      volumeRatio: number | null;
+      technicalsRating: string | null;
+    };
+  }): Promise<KeyFactsGroundContext> {
+    const cacheKey = getKeyFactsCacheKey(params.symbol, params.timeframe);
+    const now = nowMs();
+    const cached = tickerKeyFactsGroundCache.get(cacheKey);
+    if (cached && now - cached.cachedAt < TICKER_DETAILS_CACHE_TTL_MS && cached.context.barCount > 0) {
+      return cached.context;
+    }
+
+    let dailyBars: OhlcBarRecord[] = [];
+    try {
+      dailyBars = await fetchTickerDailyHistoryBars(params.symbol);
+    } catch {
+      dailyBars = [];
+    }
+
+    const context = buildKeyFactsGroundContext({
+      dailyBars,
+      timeframe: params.timeframe,
+      spotPrice: params.spotPrice,
+      nowMs: now,
+      clientFallback: params.clientFallback,
+    });
+
+    if (context.barCount > 0) {
+      if (tickerKeyFactsGroundCache.size > 200) {
+        const oldest = tickerKeyFactsGroundCache.keys().next().value;
+        if (oldest) tickerKeyFactsGroundCache.delete(oldest);
+      }
+      tickerKeyFactsGroundCache.set(cacheKey, { context, cachedAt: now });
+    }
+    return context;
+  }
+
   async function generateTickerKeyFacts(
     body: Record<string, unknown> | undefined
   ): Promise<TickerKeyFactsResult> {
@@ -712,6 +871,12 @@ export function createTickerStatsService(options: TickerStatsServiceOptions) {
     if (!Number.isFinite(price) || price <= 0) {
       return { status: 400, body: { ok: false, error: 'Valid current price is required' } };
     }
+
+    const tfParsed = parseKeyFactsTimeframe(body?.timeframe);
+    if (!tfParsed.ok) {
+      return { status: 400, body: { ok: false, error: tfParsed.error } };
+    }
+    const timeframe = tfParsed.timeframe;
 
     const geminiApiKey = getGeminiApiKey();
     if (!geminiApiKey) {
@@ -734,121 +899,252 @@ export function createTickerStatsService(options: TickerStatsServiceOptions) {
 
     const assetName =
       typeof body?.assetName === 'string' ? body.assetName.trim().slice(0, 80) : rawSymbol;
-    const supportLevels = sanitizeNums(body?.supportLevels);
-    const resistanceLevels = sanitizeNums(body?.resistanceLevels);
-    const high52w = Number.isFinite(Number(body?.high52w)) ? Number(body?.high52w) : null;
-    const low52w = Number.isFinite(Number(body?.low52w)) ? Number(body?.low52w) : null;
-    const technicalsRating =
+    const clientSupportLevels = sanitizeNums(body?.supportLevels);
+    const clientResistanceLevels = sanitizeNums(body?.resistanceLevels);
+    const clientHigh52w =
+      body?.high52w !== null && body?.high52w !== undefined && Number.isFinite(Number(body?.high52w))
+        ? Number(body?.high52w)
+        : null;
+    const clientLow52w =
+      body?.low52w !== null && body?.low52w !== undefined && Number.isFinite(Number(body?.low52w))
+        ? Number(body?.low52w)
+        : null;
+    const clientTechnicalsRating =
       typeof body?.technicalsRating === 'string'
         ? body.technicalsRating.trim().slice(0, 24)
         : null;
-    const rsi14 = Number.isFinite(Number(body?.rsi14)) ? Number(body?.rsi14) : null;
-    const volumeRatio = Number.isFinite(Number(body?.volumeRatio))
-      ? Number(body?.volumeRatio)
-      : null;
+    const clientRsi14 =
+      body?.rsi14 !== null && body?.rsi14 !== undefined && Number.isFinite(Number(body?.rsi14))
+        ? Number(body?.rsi14)
+        : null;
+    const clientVolumeRatio =
+      body?.volumeRatio !== null &&
+      body?.volumeRatio !== undefined &&
+      Number.isFinite(Number(body?.volumeRatio))
+        ? Number(body?.volumeRatio)
+        : null;
 
-    const groundedPayload = {
+    const groundContext = await resolveKeyFactsGroundContext({
       symbol: rawSymbol,
-      name: assetName,
-      currentPrice: price,
-      change24hPct: Number.isFinite(changePct) ? Number(changePct.toFixed(2)) : null,
-      supportLevels,
-      resistanceLevels,
-      high52w,
-      low52w,
-      technicalsRating,
-      rsi14: rsi14 !== null ? Number(rsi14.toFixed(1)) : null,
-      volumeVs30dAvg: volumeRatio !== null ? Number(volumeRatio.toFixed(2)) : null,
+      timeframe,
+      spotPrice: price,
+      clientFallback: {
+        changePct: Number.isFinite(changePct) ? Number(changePct.toFixed(2)) : null,
+        supportLevels: clientSupportLevels,
+        resistanceLevels: clientResistanceLevels,
+        high52w: clientHigh52w,
+        low52w: clientLow52w,
+        rsi14: clientRsi14 !== null ? Number(clientRsi14.toFixed(1)) : null,
+        volumeRatio: clientVolumeRatio !== null ? Number(clientVolumeRatio.toFixed(2)) : null,
+        technicalsRating: clientTechnicalsRating,
+      },
+    });
+
+    const prompt = buildKeyFactsPrompt({
+      symbol: rawSymbol,
+      assetName,
+      timeframe,
+      spotPrice: price,
+      groundContext,
+    });
+
+    const responseSchema = {
+      type: 'OBJECT',
+      properties: {
+        bias: { type: 'STRING', enum: ['bullish', 'neutral', 'bearish'] },
+        regime: { type: 'STRING' },
+        levels: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              type: { type: 'STRING', enum: ['support', 'resistance', 'target'] },
+              price: { type: 'NUMBER' },
+              label: { type: 'STRING' },
+              note: { type: 'STRING' },
+            },
+            required: ['type', 'price', 'label', 'note'],
+          },
+        },
+        trigger: { type: 'STRING' },
+      },
+      required: ['bias', 'regime', 'levels', 'trigger'],
     };
 
-    const prompt = [
-      'You are an institutional market strategist writing a concise Key Facts card for a single ticker inside a dark trading terminal.',
-      'Write strictly 3 crisp, information-dense sentences in a single plain paragraph (no bullet points, no markdown bold/italics, no headings):',
-      'Sentence 1: Highlight the key nearby support and resistance zones relative to current price.',
-      'Sentence 2: Summarize current momentum, technical trend posture, RSI, or volume context.',
-      'Sentence 3: Identify the key near-term technical inflection, breakout catalyst, or downside risk to monitor.',
-      'Rules:',
-      '- Ground every number strictly in TICKER_JSON below; never fabricate news, earnings dates, or external headlines.',
-      '- Use standard "$" and "%" symbols for prices and percentages (no LaTeX).',
-      '- Keep the entire 3-sentence brief under 70 words.',
-      '',
-      'TICKER_JSON:',
-      JSON.stringify(groundedPayload),
-    ].join('\n');
+    const conciseRetrySuffix =
+      '\n\nCRITICAL RETRY INSTRUCTION: Your previous response was truncated or invalid JSON. Return ONLY one compact, complete, strictly valid JSON object matching the schema. Keep every level note under 6 words and trigger to 1 short sentence so the JSON completes cleanly.';
 
-    const attempts: Array<{ model: string; generationConfig: Record<string, unknown> }> = [
+    const attempts: Array<{
+      model: string;
+      generationConfig: Record<string, unknown>;
+      allowParseRetry: boolean;
+    }> = [
       {
         model: PRIMARY_BRIEF_GEMINI_MODEL,
         generationConfig: {
-          thinkingConfig: { thinkingLevel: 'HIGH' },
-          maxOutputTokens: 1024,
+          thinkingConfig: { thinkingLevel: 'LOW' },
+          maxOutputTokens: 4096,
+          responseMimeType: 'application/json',
+          responseSchema,
         },
+        allowParseRetry: true,
       },
       {
         model: FALLBACK_BRIEF_GEMINI_MODEL,
         generationConfig: {
-          maxOutputTokens: 512,
+          maxOutputTokens: 2048,
+          responseMimeType: 'application/json',
+          responseSchema,
         },
+        allowParseRetry: false,
       },
     ];
 
     let lastErr = 'Unable to generate Key Facts right now.';
     for (const attempt of attempts) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 22_000);
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(attempt.model)}:generateContent`;
-        const response = await fetchImpl(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': geminiApiKey,
-            'User-Agent': 'aistudio-build',
-          },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            generationConfig: attempt.generationConfig,
-          }),
-          signal: controller.signal,
-        });
-        const json = (await response.json().catch(() => null)) as {
-          candidates?: Array<{
-            content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-          }>;
-          error?: { message?: string };
-        } | null;
-
-        if (!response.ok) {
-          lastErr = json?.error?.message ?? `Gemini HTTP ${response.status}`;
-          continue;
-        }
-        const parts = json?.candidates?.[0]?.content?.parts;
-        const text = Array.isArray(parts)
-          ? parts
-              .filter((p) => p && p.thought !== true && typeof p.text === 'string')
-              .map((p) => p.text as string)
-              .join(' ')
-              .replace(/\*\*(.*?)\*\*/g, '$1')
-              .replace(/\s+/g, ' ')
-              .trim()
-          : '';
-        if (text.length >= 20) {
-          return {
-            status: 200,
-            body: {
-              ok: true,
-              symbol: rawSymbol,
-              summary: text,
-              generatedAt: nowMs(),
-              model: attempt.model,
+      const maxSubAttempts = attempt.allowParseRetry ? 2 : 1;
+      for (let subAttempt = 0; subAttempt < maxSubAttempts; subAttempt++) {
+        const activePrompt = subAttempt === 0 ? prompt : `${prompt}${conciseRetrySuffix}`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 22_000);
+        try {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(attempt.model)}:generateContent`;
+          const response = await fetchImpl(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': geminiApiKey,
+              'User-Agent': 'aistudio-build',
             },
-          };
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: activePrompt }] }],
+              generationConfig: attempt.generationConfig,
+            }),
+            signal: controller.signal,
+          });
+          const json = (await response.json().catch(() => null)) as {
+            candidates?: Array<{
+              finishReason?: string;
+              content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+            }>;
+            error?: { message?: string };
+          } | null;
+
+          if (!response.ok) {
+            lastErr = json?.error?.message ?? `Gemini HTTP ${response.status}`;
+            break;
+          }
+
+          const candidate = json?.candidates?.[0];
+          const finishReason =
+            typeof candidate?.finishReason === 'string' ? candidate.finishReason : null;
+          const parts = candidate?.content?.parts;
+          const text = Array.isArray(parts)
+            ? parts
+                .filter((p) => p && p.thought !== true && typeof p.text === 'string')
+                .map((p) => p.text as string)
+                .join('')
+                .trim()
+            : '';
+
+          if (!text) {
+            console.warn('[ticker/key-facts] Empty Gemini response', {
+              symbol: rawSymbol,
+              timeframe,
+              model: attempt.model,
+              finishReason,
+              subAttempt,
+            });
+            lastErr =
+              finishReason === 'MAX_TOKENS'
+                ? 'AI Key Facts response was truncated. Please click Refresh to try again.'
+                : 'Empty response from Gemini';
+            if (finishReason === 'MAX_TOKENS' && subAttempt + 1 < maxSubAttempts) {
+              continue;
+            }
+            break;
+          }
+
+          const structured = parseStructuredKeyFactsFromRawText(text, {
+            timeframe,
+            spotPrice: price,
+            groundedMetrics: {
+              rsi: groundContext.rsi14,
+              volumeRatio: groundContext.volumeRatio,
+              rating: groundContext.technicalsRating,
+            },
+          });
+
+          if (structured) {
+            const summary = synthesizeKeyFactsSummary(structured);
+            return {
+              status: 200,
+              body: {
+                ok: true,
+                symbol: rawSymbol,
+                timeframe,
+                bias: structured.bias,
+                regime: structured.regime,
+                metrics: structured.metrics,
+                levels: structured.levels,
+                trigger: structured.trigger,
+                structured,
+                summary,
+                generatedAt: nowMs(),
+                model: attempt.model,
+              },
+            };
+          }
+
+          const isTruncated = finishReason === 'MAX_TOKENS';
+          const isRawJson = looksLikeRawKeyFactsJson(text);
+          console.warn('[ticker/key-facts] Failed to parse structured Key Facts JSON', {
+            symbol: rawSymbol,
+            timeframe,
+            model: attempt.model,
+            finishReason,
+            subAttempt,
+            isRawJson,
+            textLength: text.length,
+          });
+
+          // Never return truncated or raw JSON fragments as plain-text summary
+          if (isTruncated || isRawJson) {
+            lastErr = isTruncated
+              ? 'AI Key Facts response was truncated. Please click Refresh to try again.'
+              : 'AI returned an incomplete Key Facts response. Please click Refresh to try again.';
+            if (subAttempt + 1 < maxSubAttempts) {
+              continue;
+            }
+            break;
+          }
+
+          // Graceful legacy plain-text fallback only for genuine non-JSON prose
+          const cleanedProse = text
+            .replace(/\*\*(.*?)\*\*/g, '$1')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (cleanedProse.length >= 20 && !looksLikeRawKeyFactsJson(cleanedProse)) {
+            return {
+              status: 200,
+              body: {
+                ok: true,
+                symbol: rawSymbol,
+                timeframe,
+                summary: cleanedProse,
+                generatedAt: nowMs(),
+                model: attempt.model,
+              },
+            };
+          }
+          lastErr = 'AI returned an incomplete Key Facts response. Please click Refresh to try again.';
+          break;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Gemini request failed';
+          break;
+        } finally {
+          clearTimeout(timer);
         }
-        lastErr = 'Empty response from Gemini';
-      } catch (err) {
-        lastErr = err instanceof Error ? err.message : 'Gemini request failed';
-      } finally {
-        clearTimeout(timer);
       }
     }
 
@@ -858,6 +1154,7 @@ export function createTickerStatsService(options: TickerStatsServiceOptions) {
   return {
     tickerDailyHistoryCache,
     tickerStatsCache,
+    tickerKeyFactsGroundCache,
     fetchTickerDailyHistoryBars,
     fetchTickerKeyStats,
     generateTickerKeyFacts,
