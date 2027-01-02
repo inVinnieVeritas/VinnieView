@@ -254,6 +254,7 @@ function SingleAssetIcon({
         height={size}
         loading="lazy"
         decoding="async"
+        draggable={false}
         referrerPolicy="no-referrer"
         onError={() => {
           if (!directExhausted) {
@@ -262,7 +263,7 @@ function SingleAssetIcon({
             setBackendFailed(true);
           }
         }}
-        className="h-full w-full object-cover"
+        className="pointer-events-none h-full w-full select-none object-cover"
       />
     </span>
   );

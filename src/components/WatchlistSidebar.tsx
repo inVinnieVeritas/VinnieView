@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
+  GripVertical,
   Loader2,
   Plus,
   Search,
@@ -60,6 +61,12 @@ import {
   isRatioSymbol,
   parseRatioSearchExpression,
 } from '../utils/ratio';
+import {
+  formatMobileWatchlistChange,
+  resolveFilteredReorderTarget,
+  resolveTouchDragTargetIndex,
+  type TouchDragRowBand,
+} from '../utils/watchlistMobile';
 
 import type { AiTaLevel, KeyFactsTimeframe } from '../utils/tickerDetails';
 import { AssetIcon } from './AssetIcon';
@@ -176,9 +183,15 @@ class WatchlistRowErrorBoundary extends React.Component<
 interface WatchlistRowProps {
   symbol: string;
   index: number;
+  sectionKey: WatchlistSectionKey;
   prevInSection: number | null;
   nextInSection: number | null;
   isSelected: boolean;
+  isPhoneView: boolean;
+  isEditMode: boolean;
+  canReorderInSection: boolean;
+  isTouchDraggingThis: boolean;
+  touchDropPosition: 'above' | 'below' | null;
   pair?: MarketPair;
   stockInfo?: StockSearchResult;
   rawFlag?: WatchlistFlagValue;
@@ -186,6 +199,9 @@ interface WatchlistRowProps {
   onDragStartIndex: (index: number) => void;
   onDropAtIndex: (index: number) => void;
   onDragEnd: () => void;
+  onTouchDragStart: (sectionKey: WatchlistSectionKey, watchlistIndex: number) => void;
+  onTouchDragMove: (sectionKey: WatchlistSectionKey, clientY: number) => void;
+  onTouchDragEnd: (sectionKey: WatchlistSectionKey, cancelled?: boolean) => void;
   onOpenFlagPopover: (symbol: string, x: number, y: number) => void;
   onClearFlagPopover: () => void;
   onSetSymbolFlag: (symbol: string, color: WatchlistFlagValue) => void;
@@ -195,12 +211,21 @@ interface WatchlistRowProps {
   onCloseMobile: () => void;
 }
 
+const MOBILE_FLAG_LONG_PRESS_MS = 450;
+const MOBILE_FLAG_MOVE_TOLERANCE_PX = 8;
+
 const WatchlistRow = React.memo(function WatchlistRow({
   symbol,
   index,
+  sectionKey,
   prevInSection,
   nextInSection,
   isSelected,
+  isPhoneView,
+  isEditMode,
+  canReorderInSection,
+  isTouchDraggingThis,
+  touchDropPosition,
   pair,
   stockInfo,
   rawFlag,
@@ -208,6 +233,9 @@ const WatchlistRow = React.memo(function WatchlistRow({
   onDragStartIndex,
   onDropAtIndex,
   onDragEnd,
+  onTouchDragStart,
+  onTouchDragMove,
+  onTouchDragEnd,
   onOpenFlagPopover,
   onClearFlagPopover,
   onSetSymbolFlag,
@@ -217,6 +245,28 @@ const WatchlistRow = React.memo(function WatchlistRow({
   onCloseMobile,
 }: WatchlistRowProps) {
   const quote = useSymbolQuote(symbol);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressTriggeredRef = useRef(false);
+  const pressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const flagTargetRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const clearLongPressTimer = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    pressOriginRef.current = null;
+  };
+
   const rawPrice = quote?.price ?? pair?.priceUsd;
   const price =
     typeof rawPrice === 'number' && Number.isFinite(rawPrice) ? rawPrice : undefined;
@@ -259,10 +309,303 @@ const WatchlistRow = React.memo(function WatchlistRow({
   }
 
   const prefix = !isRatio && isStock && quote ? getCurrencySymbol(quote.currency) : '';
+  const activePrecision =
+    price !== undefined
+      ? isRatio
+        ? inferRatioPricePrecision(price)
+        : isStock
+          ? 2
+          : pair?.pricePrecision
+      : pair?.pricePrecision;
   const flagMeta =
     rawFlag !== undefined && rawFlag !== null ? FLAG_COLOR_META[rawFlag] : undefined;
   const flagColor: WatchlistFlagValue = flagMeta && rawFlag !== undefined ? rawFlag : null;
   const flagHex = flagMeta ? flagMeta.hex : null;
+
+  const subtitleText = isRatio
+    ? 'Cross-Asset Ratio'
+    : chainBadge
+      ? `${chainBadge} DEX`
+      : isKrakenSymbol(symbol)
+        ? 'Kraken Spot'
+        : isKucoinSymbol(symbol)
+          ? 'KuCoin Spot'
+          : isOkx
+            ? 'OKX Spot'
+            : isFuturesSymbol(symbol) || stockInfo?.quoteType === 'FUTURE'
+              ? `Futures · ${quote?.currency || 'USD'}`
+              : isStock
+                ? `${stockInfo?.quoteType === 'ETF' ? 'ETF' : 'Stock'} · ${quote?.currency || 'USD'}`
+                : 'Binance Spot';
+
+  // Mobile (< 768px) TradingView-style spacious row layout
+  if (isPhoneView) {
+    const mobileChange = formatMobileWatchlistChange({
+      changePct,
+      priceChange: quote?.priceChange,
+      precision: activePrecision,
+      referencePrice: price,
+    });
+
+    const dropBorderClass =
+      touchDropPosition === 'above'
+        ? 'border-t-2 border-t-[#2962ff]'
+        : touchDropPosition === 'below'
+          ? 'border-b-2 border-b-[#2962ff]'
+          : '';
+
+    return (
+      <li
+        draggable={false}
+        data-testid={`mobile-watchlist-row-${symbol}`}
+        data-watchlist-index={index}
+        data-section-key={sectionKey}
+        className={`relative flex min-h-[66px] items-center border-b border-white/[0.06] px-3.5 py-3 transition-colors select-none ${
+          isTouchDraggingThis
+            ? 'z-10 bg-[#1b2232] opacity-90 ring-1 ring-[#2962ff]/60'
+            : isSelected
+              ? 'bg-[#2962ff]/12'
+              : 'bg-[#0f131b] active:bg-white/[0.04]'
+        } ${dropBorderClass}`}
+      >
+        {/* Flush-left color flag ribbon (absolute so flagged & unflagged 36px icons stay aligned) */}
+        {flagHex !== null && (
+          <span
+            aria-hidden="true"
+            data-testid={`mobile-flag-ribbon-${symbol}`}
+            className="pointer-events-none absolute top-1/2 left-0 h-4 w-2 -translate-y-1/2 rounded-r-[3px]"
+            style={{ backgroundColor: flagHex }}
+          />
+        )}
+
+        {isEditMode ? (
+          <>
+            {/* Touch-safe drag handle mapped to full watchlist indices */}
+            <button
+              type="button"
+              disabled={!canReorderInSection}
+              data-testid={`mobile-drag-handle-${symbol}`}
+              aria-label={
+                canReorderInSection
+                  ? `Drag to reorder ${displayLabel}`
+                  : `Reorder unavailable for single visible item ${displayLabel}`
+              }
+              onPointerDown={(e) => {
+                if (!canReorderInSection) return;
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                e.preventDefault();
+                e.stopPropagation();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore if pointer capture is unsupported
+                }
+                onTouchDragStart(sectionKey, index);
+              }}
+              onPointerMove={(e) => {
+                if (!isTouchDraggingThis) return;
+                e.preventDefault();
+                onTouchDragMove(sectionKey, e.clientY);
+              }}
+              onPointerUp={(e) => {
+                if (!isTouchDraggingThis) return;
+                e.preventDefault();
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // Ignore
+                }
+                onTouchDragEnd(sectionKey, false);
+              }}
+              onPointerCancel={(e) => {
+                if (!isTouchDraggingThis) return;
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // Ignore
+                }
+                onTouchDragEnd(sectionKey, true);
+              }}
+              className={`-ml-2 mr-2 flex h-11 w-9 shrink-0 touch-none items-center justify-center rounded-md transition-colors ${
+                canReorderInSection
+                  ? 'cursor-grab text-[#9ca3af] active:cursor-grabbing active:bg-white/[0.06] active:text-white'
+                  : 'cursor-not-allowed text-[#4b5563] opacity-40'
+              }`}
+            >
+              <GripVertical className="h-5 w-5" />
+            </button>
+
+            <div className="flex min-w-0 flex-1 items-center gap-3">
+              <AssetIcon
+                symbol={symbol}
+                assetType={isStock ? 'stock' : 'crypto'}
+                logoUrl={pair?.logoUrl}
+                size={36}
+                className="shrink-0"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span
+                    title={displayLabel}
+                    className="min-w-0 truncate font-sans text-[17px] font-semibold leading-tight text-[#f3f4f6]"
+                  >
+                    {displayLabel}
+                  </span>
+                  {holdingBadge && (
+                    <span
+                      data-testid={`watchlist-holding-badge-${symbol}`}
+                      title={holdingBadge.tooltip}
+                      className="shrink-0 rounded border border-[#2962ff]/35 bg-[#2962ff]/15 px-1.5 py-0.5 font-mono text-xs font-medium leading-none text-[#8ab4ff] tabular-nums"
+                    >
+                      {holdingBadge.formattedQty}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 truncate text-[13.5px] leading-snug text-[#9ca3af]">
+                  {subtitleText}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid={`mobile-remove-${symbol}`}
+              aria-label={`Remove ${displayLabel} from watchlist`}
+              onClick={() => onRemoveSymbol(symbol)}
+              className="ml-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-[#f87171] transition-colors active:bg-[#f87171]/15"
+            >
+              <Trash2 className="h-5 w-5" />
+            </button>
+          </>
+        ) : (
+          <>
+            {/* Combined Left-Edge + 36px Icon Flag Touch Zone (tap = cycle, long-press = color picker) */}
+            <button
+              ref={flagTargetRef}
+              type="button"
+              data-testid={`watchlist-flag-${symbol}`}
+              data-flag-value={flagColor !== null ? flagColor : 'none'}
+              aria-label={
+                flagMeta
+                  ? `${displayLabel} flag: ${flagMeta.label}. Tap to cycle or press and hold for colors`
+                  : `Flag ${displayLabel}. Tap to cycle or press and hold for colors`
+              }
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              onPointerDown={(e) => {
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                clearLongPressTimer();
+                longPressTriggeredRef.current = false;
+                pressOriginRef.current = { x: e.clientX, y: e.clientY };
+                longPressTimerRef.current = window.setTimeout(() => {
+                  longPressTriggeredRef.current = true;
+                  longPressTimerRef.current = null;
+                  const rect = flagTargetRef.current?.getBoundingClientRect();
+                  const anchorX = rect ? rect.left + 132 : e.clientX + 120;
+                  const anchorY = rect ? rect.bottom - 4 : e.clientY;
+                  onOpenFlagPopover(symbol, anchorX, anchorY);
+                }, MOBILE_FLAG_LONG_PRESS_MS);
+              }}
+              onPointerMove={(e) => {
+                const origin = pressOriginRef.current;
+                if (!origin) return;
+                if (
+                  Math.hypot(e.clientX - origin.x, e.clientY - origin.y) >
+                  MOBILE_FLAG_MOVE_TOLERANCE_PX
+                ) {
+                  clearLongPressTimer();
+                }
+              }}
+              onPointerUp={clearLongPressTimer}
+              onPointerCancel={clearLongPressTimer}
+              onPointerLeave={clearLongPressTimer}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (longPressTriggeredRef.current) {
+                  longPressTriggeredRef.current = false;
+                  return;
+                }
+                onClearFlagPopover();
+                onSetSymbolFlag(symbol, nextWatchlistFlagColor(flagColor));
+              }}
+              className="-my-3 -ml-3.5 flex min-h-[64px] shrink-0 select-none items-center justify-center py-3 pl-3.5 pr-3 [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
+            >
+              <AssetIcon
+                symbol={symbol}
+                assetType={isStock ? 'stock' : 'crypto'}
+                logoUrl={pair?.logoUrl}
+                size={36}
+              />
+            </button>
+
+            {/* Row Body: Tap anywhere right of icon to open chart */}
+            <button
+              type="button"
+              onClick={() => {
+                onClearFlagPopover();
+                onSelectSymbol(symbol);
+                onCloseMobile();
+              }}
+              className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left focus-visible:outline-none"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span
+                    title={displayLabel}
+                    className="min-w-0 truncate font-sans text-[17px] font-semibold leading-tight text-[#f3f4f6]"
+                  >
+                    {displayLabel}
+                  </span>
+                  {holdingBadge && (
+                    <span
+                      data-testid={`watchlist-holding-badge-${symbol}`}
+                      title={holdingBadge.tooltip}
+                      className="shrink-0 rounded border border-[#2962ff]/35 bg-[#2962ff]/15 px-1.5 py-0.5 font-mono text-xs font-medium leading-none text-[#8ab4ff] tabular-nums"
+                    >
+                      {holdingBadge.formattedQty}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 truncate text-[13.5px] leading-snug text-[#9ca3af]">
+                  {subtitleText}
+                </div>
+              </div>
+
+              <div className="shrink-0 whitespace-nowrap text-right tabular-nums">
+                <div className="text-[17px] font-semibold leading-tight text-[#f3f4f6]">
+                  {price !== undefined ? `${prefix}${formatPrice(price, activePrecision)}` : '—'}
+                </div>
+                <div
+                  className={`mt-0.5 text-[14px] font-medium leading-snug whitespace-nowrap ${
+                    mobileChange.hasChange
+                      ? mobileChange.isUp
+                        ? 'text-[#34d399]'
+                        : 'text-[#f87171]'
+                      : 'text-[#6b7280]'
+                  }`}
+                >
+                  {mobileChange.absText !== null ? (
+                    <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                      <span>{mobileChange.absText}</span>
+                      <span>{mobileChange.pctText}</span>
+                    </span>
+                  ) : (
+                    <span>{mobileChange.pctText}</span>
+                  )}
+                </div>
+              </div>
+            </button>
+          </>
+        )}
+      </li>
+    );
+  }
 
   return (
     <li
@@ -351,38 +694,13 @@ const WatchlistRow = React.memo(function WatchlistRow({
                 </span>
               )}
             </div>
-            <div className="truncate font-mono text-[9px] text-[#787b86]">
-              {isRatio
-                ? 'Cross-Asset Ratio'
-                : chainBadge
-                  ? `${chainBadge} DEX`
-                  : isKrakenSymbol(symbol)
-                    ? 'Kraken Spot'
-                    : isKucoinSymbol(symbol)
-                      ? 'KuCoin Spot'
-                      : isOkx
-                        ? 'OKX Spot'
-                        : isFuturesSymbol(symbol) || stockInfo?.quoteType === 'FUTURE'
-                          ? `Futures · ${quote?.currency || 'USD'}`
-                          : isStock
-                            ? `${stockInfo?.quoteType === 'ETF' ? 'ETF' : 'Stock'} · ${quote?.currency || 'USD'}`
-                            : 'Binance Spot'}
-            </div>
+            <div className="truncate font-mono text-[9px] text-[#787b86]">{subtitleText}</div>
           </div>
         </div>
 
         <div className="shrink-0 pl-1 text-right font-mono tabular-nums">
           <div className="font-medium leading-tight text-white text-[length:var(--vv-price-size)]">
-            {price !== undefined
-              ? `${prefix}${formatPrice(
-                  price,
-                  isRatio
-                    ? inferRatioPricePrecision(price)
-                    : isStock
-                      ? 2
-                      : pair?.pricePrecision
-                )}`
-              : '—'}
+            {price !== undefined ? `${prefix}${formatPrice(price, activePrecision)}` : '—'}
           </div>
           <div
             className={`leading-tight text-[length:var(--vv-pct-size)] ${
@@ -693,22 +1011,69 @@ export function WatchlistSidebar({
   onOpenFullPortfolio,
   onClose,
 }: WatchlistSidebarProps) {
+  const [isBelowMd, setIsBelowMd] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false
+  );
+  const isPhoneView = mobileFullScreen && isBelowMd;
+
   const [sidebarTab, setSidebarTab] = useState<'watchlist' | 'portfolio'>('watchlist');
   const [searchQuery, setSearchQuery] = useState('');
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [isEditMode, setIsEditMode] = useState(false);
   const [dexSearchResults, setDexSearchResults] = useState<MarketPair[]>([]);
   const [stockSearchResults, setStockSearchResults] = useState<StockSearchResult[]>([]);
   const [remoteSearching, setRemoteSearching] = useState(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [touchDragState, setTouchDragState] = useState<{
+    sectionKey: WatchlistSectionKey;
+    fromWatchlistIndex: number;
+    targetWatchlistIndex: number;
+  } | null>(null);
   const [flagFilter, setFlagFilter] = useState<'all' | WatchlistFlagColor>('all');
   const [flagPopover, setFlagPopover] = useState<FlagPopoverState | null>(null);
-  const [detailsExpanded, setDetailsExpanded] = useState(true);
+  const [detailsExpanded, setDetailsExpanded] = useState<boolean>(() => !isPhoneView);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => loadSavedSidebarWidth());
   const [isResizing, setIsResizing] = useState(false);
   const flagPopoverRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const watchlistScrollRef = useRef<HTMLDivElement>(null);
+  const touchDragStateRef = useRef(touchDragState);
+  touchDragStateRef.current = touchDragState;
   const resizeStartXRef = useRef(0);
   const resizeStartWidthRef = useRef(DEFAULT_SIDEBAR_WIDTH);
   const latestSidebarWidthRef = useRef(sidebarWidth);
   latestSidebarWidthRef.current = sidebarWidth;
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const handleChange = () => setIsBelowMd(mq.matches);
+    handleChange();
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
+
+  useEffect(() => {
+    if (isPhoneView) {
+      setSidebarTab('watchlist');
+      setDetailsExpanded(false);
+    } else {
+      setIsEditMode(false);
+      setMobileSearchOpen(false);
+      setTouchDragState(null);
+    }
+  }, [isPhoneView]);
+
+  useEffect(() => {
+    if (isPhoneView && mobileSearchOpen) {
+      const raf = window.requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [isPhoneView, mobileSearchOpen]);
 
   useEffect(() => {
     if (mobileFullScreen) return;
@@ -1079,7 +1444,96 @@ export function WatchlistSidebar({
     })).filter((sec) => sec.items.length > 0);
   }, [safeWatchlist, watchlistFlags, flagFilter]);
 
+  const groupedSectionsRef = useRef(groupedSections);
+  groupedSectionsRef.current = groupedSections;
+
+  const handleTouchDragStart = React.useCallback(
+    (sectionKey: WatchlistSectionKey, watchlistIndex: number) => {
+      setFlagPopover(null);
+      setTouchDragState({
+        sectionKey,
+        fromWatchlistIndex: watchlistIndex,
+        targetWatchlistIndex: watchlistIndex,
+      });
+    },
+    []
+  );
+
+  const handleTouchDragMove = React.useCallback(
+    (sectionKey: WatchlistSectionKey, clientY: number) => {
+      const current = touchDragStateRef.current;
+      if (!current || current.sectionKey !== sectionKey) return;
+      const container = watchlistScrollRef.current;
+      if (!container) return;
+
+      const rowNodes = container.querySelectorAll<HTMLLIElement>(
+        `li[data-section-key="${sectionKey}"][data-watchlist-index]`
+      );
+      const bands: TouchDragRowBand[] = [];
+      rowNodes.forEach((node) => {
+        const idxAttr = node.dataset.watchlistIndex;
+        if (idxAttr === undefined) return;
+        const parsedIdx = Number(idxAttr);
+        if (!Number.isInteger(parsedIdx)) return;
+        const rect = node.getBoundingClientRect();
+        bands.push({
+          watchlistIndex: parsedIdx,
+          top: rect.top,
+          bottom: rect.bottom,
+        });
+      });
+      bands.sort((a, b) => a.top - b.top);
+
+      const nextTarget = resolveTouchDragTargetIndex(
+        bands,
+        clientY,
+        current.targetWatchlistIndex
+      );
+      if (nextTarget !== current.targetWatchlistIndex) {
+        setTouchDragState((prev) =>
+          prev && prev.sectionKey === sectionKey
+            ? { ...prev, targetWatchlistIndex: nextTarget }
+            : prev
+        );
+      }
+    },
+    []
+  );
+
+  const handleTouchDragEnd = React.useCallback(
+    (sectionKey: WatchlistSectionKey, cancelled = false) => {
+      const current = touchDragStateRef.current;
+      setTouchDragState(null);
+      if (cancelled || !current || current.sectionKey !== sectionKey) return;
+      const section = groupedSectionsRef.current.find((sec) => sec.key === sectionKey);
+      if (!section) return;
+      const visibleIndices = section.items.map((item) => item.index);
+      const resolved = resolveFilteredReorderTarget(
+        visibleIndices,
+        current.fromWatchlistIndex,
+        current.targetWatchlistIndex
+      );
+      if (resolved) {
+        onReorderSymbols(resolved.fromIndex, resolved.toIndex);
+      }
+    },
+    [onReorderSymbols]
+  );
+
+  const handleAddFromSearch = React.useCallback(
+    (symbol: string, customPair?: MarketPair, stockInfo?: StockSearchResult) => {
+      onAddSymbol(symbol, customPair, stockInfo);
+      setSearchQuery('');
+      if (isPhoneView) {
+        setMobileSearchOpen(false);
+      }
+    },
+    [onAddSymbol, isPhoneView]
+  );
+
   if (!isOpen) return null;
+
+  const effectiveSidebarTab = isPhoneView ? 'watchlist' : sidebarTab;
 
   return (
     <>
@@ -1097,7 +1551,9 @@ export function WatchlistSidebar({
         }
         className={
           mobileFullScreen
-            ? 'flex min-h-0 flex-1 w-full flex-col overflow-y-auto bg-[#131722] select-none'
+            ? `flex min-h-0 flex-1 w-full flex-col ${
+                detailsExpanded ? 'overflow-y-auto' : 'overflow-hidden'
+              } ${isPhoneView ? 'bg-[#0f131b]' : 'bg-[#131722]'} select-none`
             : 'relative hidden lg:flex lg:z-10 lg:min-w-[260px] shrink-0 flex-col border-l border-[#2a2e39] bg-[#131722] select-none'
         }
       >
@@ -1172,54 +1628,56 @@ export function WatchlistSidebar({
             />
           </div>
         )}
-        {/* Header with Watchlist | Portfolio Tabs */}
-        <div className="flex items-center justify-between gap-1 border-b border-[#2a2e39] px-2 py-1.5">
-          <div
-            className="flex flex-1 items-center gap-0.5 rounded bg-[#0b0e11] p-0.5"
-            role="tablist"
-            aria-label="Sidebar view"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={sidebarTab === 'watchlist'}
-              onClick={() => setSidebarTab('watchlist')}
-              className={`flex-1 rounded px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                sidebarTab === 'watchlist'
-                  ? 'bg-[#2962ff]/20 text-[#5b8cff]'
-                  : 'text-[#868993] hover:text-white'
-              }`}
+        {/* Header with Watchlist | Portfolio Tabs (hidden on < 768px where bottom nav already has both tabs) */}
+        {!isPhoneView && (
+          <div className="flex items-center justify-between gap-1 border-b border-[#2a2e39] px-2 py-1.5">
+            <div
+              className="flex flex-1 items-center gap-0.5 rounded bg-[#0b0e11] p-0.5"
+              role="tablist"
+              aria-label="Sidebar view"
             >
-              Watchlist <span className="font-mono opacity-75">{watchlist.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              data-testid="sidebar-portfolio-tab"
-              aria-selected={sidebarTab === 'portfolio'}
-              onClick={() => setSidebarTab('portfolio')}
-              className={`flex-1 rounded px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                sidebarTab === 'portfolio'
-                  ? 'bg-[#2962ff]/20 text-[#5b8cff]'
-                  : 'text-[#868993] hover:text-white'
-              }`}
-            >
-              Portfolio <span className="font-mono opacity-75">{holdings.length}</span>
-            </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sidebarTab === 'watchlist'}
+                onClick={() => setSidebarTab('watchlist')}
+                className={`flex-1 rounded px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                  sidebarTab === 'watchlist'
+                    ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                    : 'text-[#868993] hover:text-white'
+                }`}
+              >
+                Watchlist <span className="font-mono opacity-75">{watchlist.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="sidebar-portfolio-tab"
+                aria-selected={sidebarTab === 'portfolio'}
+                onClick={() => setSidebarTab('portfolio')}
+                className={`flex-1 rounded px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                  sidebarTab === 'portfolio'
+                    ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                    : 'text-[#868993] hover:text-white'
+                }`}
+              >
+                Portfolio <span className="font-mono opacity-75">{holdings.length}</span>
+              </button>
+            </div>
+            {!mobileFullScreen && (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close Sidebar"
+                className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white shrink-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
-          {!mobileFullScreen && (
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close Sidebar"
-              className="rounded p-1 text-[#868993] hover:bg-[#1e222d] hover:text-white shrink-0"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
+        )}
 
-        {sidebarTab === 'watchlist' ? (
+        {effectiveSidebarTab === 'watchlist' ? (
           <div
             className={
               mobileFullScreen
@@ -1231,363 +1689,538 @@ export function WatchlistSidebar({
                   : 'flex min-h-0 flex-1 flex-col overflow-hidden'
             }
           >
-            {/* Add Pair / Stock / CA Search */}
-            <div className="relative border-b border-[#2a2e39] p-2">
-              <div className="relative flex items-center">
-                <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[#787b86]" />
-                <label htmlFor="watchlist-add-input" className="sr-only">
-                  Add crypto pair, stock ticker, futures (ES1!), or contract address to watchlist
-                </label>
-                <input
-                  id="watchlist-add-input"
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && inlineRatioCandidate) {
-                      e.preventDefault();
-                      onAddSymbol(inlineRatioCandidate.canonical);
-                      setSearchQuery('');
-                      return;
-                    }
-                    if (e.key === 'Enter' && queryIsFutures && mergedStockSearchResults.length > 0) {
-                      e.preventDefault();
-                      const top = mergedStockSearchResults[0];
-                      onAddSymbol(top.symbol, undefined, top);
-                      setSearchQuery('');
-                    }
-                  }}
-                  placeholder="Add crypto, AAPL, BTC/NVDA, or ES1!"
-                  className="h-7 w-full rounded border border-[#2a2e39] bg-[#0b0e11] pl-7 pr-7 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none"
-                />
-                {searchQuery && (
+            {/* Mobile (< 768px) Single-Row Top Bar: Scrollable Flag Chips + Edit/Done + + Add */}
+            {isPhoneView && (
+              <div
+                data-testid="mobile-watchlist-topbar"
+                className="flex shrink-0 items-center gap-2 border-b border-white/[0.08] bg-[#131722] px-3 py-2"
+              >
+                <div
+                  className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  role="group"
+                  aria-label="Filter watchlist by flag color"
+                  data-testid="watchlist-flag-filters"
+                >
+                  <div className="flex w-max items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="flag-filter-all"
+                      aria-pressed={flagFilter === 'all'}
+                      onClick={() => setFlagFilter('all')}
+                      className={`h-8 shrink-0 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors ${
+                        flagFilter === 'all'
+                          ? 'bg-[#2962ff]/20 text-[#7ba4ff]'
+                          : 'text-[#9ca3af] active:bg-white/[0.06] active:text-white'
+                      }`}
+                    >
+                      All
+                    </button>
+                    {WATCHLIST_FLAG_COLORS.map((color) => {
+                      const meta = FLAG_COLOR_META[color];
+                      const active = flagFilter === color;
+                      const count = flagCounts[color];
+                      return (
+                        <button
+                          key={color}
+                          type="button"
+                          data-testid={`flag-filter-${color}`}
+                          aria-label={`Filter by ${meta.label} flag`}
+                          aria-pressed={active}
+                          title={`${meta.label} flag (${count})`}
+                          onClick={() => setFlagFilter(active ? 'all' : color)}
+                          className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors ${
+                            active
+                              ? 'bg-[#1e2433] text-white ring-1 ring-white/15'
+                              : 'text-[#9ca3af] active:bg-white/[0.06] active:text-white'
+                          }`}
+                        >
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: meta.hex }}
+                            aria-hidden="true"
+                          />
+                          {count > 0 && <span className="tabular-nums">{count}</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
-                    aria-label="Clear search"
-                    onClick={() => setSearchQuery('')}
-                    className="absolute right-1.5 text-[#787b86] hover:text-white"
+                    data-testid="mobile-watchlist-edit-toggle"
+                    aria-pressed={isEditMode}
+                    onClick={() => {
+                      setFlagPopover(null);
+                      setTouchDragState(null);
+                      setIsEditMode((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          setMobileSearchOpen(false);
+                          setSearchQuery('');
+                        }
+                        return next;
+                      });
+                    }}
+                    className={`h-8 shrink-0 whitespace-nowrap rounded-md px-2.5 text-xs font-semibold transition-colors ${
+                      isEditMode
+                        ? 'bg-[#2962ff] text-white active:bg-[#1e53e5]'
+                        : 'bg-[#1b202c] text-[#d1d4dc] active:bg-[#252b3b]'
+                    }`}
                   >
-                    <X className="h-3 w-3" />
+                    {isEditMode ? 'Done' : 'Edit'}
                   </button>
-                )}
+                  <button
+                    type="button"
+                    data-testid="mobile-watchlist-add-toggle"
+                    aria-expanded={mobileSearchOpen}
+                    onClick={() => {
+                      setFlagPopover(null);
+                      setTouchDragState(null);
+                      setMobileSearchOpen((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          setIsEditMode(false);
+                        } else {
+                          setSearchQuery('');
+                        }
+                        return next;
+                      });
+                    }}
+                    className={`flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 text-xs font-semibold transition-colors ${
+                      mobileSearchOpen
+                        ? 'bg-[#1e2433] text-white ring-1 ring-white/15'
+                        : 'bg-[#2962ff]/20 text-[#7ba4ff] active:bg-[#2962ff]/30'
+                    }`}
+                  >
+                    {mobileSearchOpen ? (
+                      <>
+                        <X className="h-3.5 w-3.5" />
+                        <span>Close</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Add</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
+            )}
 
-              {searchQuery.trim().length > 0 && (
-                <div className="absolute right-2 left-2 top-10 z-20 max-h-72 overflow-y-auto rounded border border-[#2a2e39] bg-[#0b0e11] shadow-2xl">
-                  {!inlineRatioCandidate &&
-                  binanceSearchResults.length === 0 &&
-                  krakenSearchResults.length === 0 &&
-                  kucoinSearchResults.length === 0 &&
-                  okxSearchResults.length === 0 &&
-                  mergedStockSearchResults.length === 0 &&
-                  dexSearchResults.length === 0 &&
-                  !remoteSearching ? (
-                    <div className="px-3 py-2 text-xs text-[#787b86]">No new symbols match</div>
-                  ) : (
-                    <ul className="divide-y divide-[#1e222d]">
-                      {inlineRatioCandidate && (
-                        <li>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onAddSymbol(inlineRatioCandidate.canonical);
-                              setSearchQuery('');
-                            }}
-                            className="flex w-full items-center justify-between gap-2 bg-[#131926] px-2.5 py-2 text-left text-xs text-white hover:bg-[#1e222d]"
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <AssetIcon
-                                symbol={inlineRatioCandidate.canonical}
-                                assetType="crypto"
-                                size={18}
-                              />
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="truncate font-mono font-semibold">
-                                    {inlineRatioCandidate.displayLabel}
-                                  </span>
-                                  <span className="font-mono text-[9px] font-semibold text-[#38bdf8]">
-                                    RATIO
-                                  </span>
-                                </div>
-                                <div className="truncate font-mono text-[10px] text-[#787b86]">
-                                  {watchlistSet.has(inlineRatioCandidate.canonical)
-                                    ? 'Already in watchlist — open ratio chart'
-                                    : 'Add & open cross-asset ratio'}
-                                </div>
-                              </div>
-                            </div>
-                            <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
-                          </button>
-                        </li>
-                      )}
-                      {binanceSearchResults.map((pair) => (
-                        <li key={pair.symbol}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onAddSymbol(pair.symbol, pair);
-                              setSearchQuery('');
-                            }}
-                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-mono font-medium">{pair.symbol}</span>
-                                  <span className="text-[9px] text-[#eab308]">Binance</span>
-                                </div>
-                                {pair.priceUsd !== undefined && (
-                                  <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
-                                    ${formatPrice(pair.priceUsd, pair.pricePrecision)}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                            <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
-                          </button>
-                        </li>
-                      ))}
+            {/* Add Pair / Stock / CA Search (always visible on desktop; on-demand via + Add on < 768px) */}
+            {(!isPhoneView || mobileSearchOpen) && (
+              <div
+                className={
+                  isPhoneView
+                    ? 'relative shrink-0 border-b border-white/[0.08] bg-[#131722] px-3 py-2.5'
+                    : 'relative border-b border-[#2a2e39] p-2'
+                }
+              >
+                <div className="relative flex items-center">
+                  <Search
+                    className={
+                      isPhoneView
+                        ? 'pointer-events-none absolute left-3 h-4 w-4 text-[#9ca3af]'
+                        : 'pointer-events-none absolute left-2 h-3.5 w-3.5 text-[#787b86]'
+                    }
+                  />
+                  <label htmlFor="watchlist-add-input" className="sr-only">
+                    Add crypto pair, stock ticker, futures (ES1!), or contract address to watchlist
+                  </label>
+                  <input
+                    ref={searchInputRef}
+                    id="watchlist-add-input"
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && isPhoneView) {
+                        e.preventDefault();
+                        setSearchQuery('');
+                        setMobileSearchOpen(false);
+                        return;
+                      }
+                      if (e.key === 'Enter' && inlineRatioCandidate) {
+                        e.preventDefault();
+                        handleAddFromSearch(inlineRatioCandidate.canonical);
+                        return;
+                      }
+                      if (
+                        e.key === 'Enter' &&
+                        queryIsFutures &&
+                        mergedStockSearchResults.length > 0
+                      ) {
+                        e.preventDefault();
+                        const top = mergedStockSearchResults[0];
+                        handleAddFromSearch(top.symbol, undefined, top);
+                      }
+                    }}
+                    placeholder="Add crypto, AAPL, BTC/NVDA, or ES1!"
+                    className={
+                      isPhoneView
+                        ? 'h-10 w-full rounded-lg border border-white/10 bg-[#0b0e14] pl-9 pr-9 text-sm text-white placeholder-[#6b7280] focus:border-[#2962ff] focus:outline-none'
+                        : 'h-7 w-full rounded border border-[#2a2e39] bg-[#0b0e11] pl-7 pr-7 text-xs text-white placeholder-[#5d606b] focus:border-[#2962ff] focus:outline-none'
+                    }
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      aria-label="Clear search"
+                      onClick={() => setSearchQuery('')}
+                      className={
+                        isPhoneView
+                          ? 'absolute right-2 flex h-7 w-7 items-center justify-center rounded text-[#9ca3af] active:text-white'
+                          : 'absolute right-1.5 text-[#787b86] hover:text-white'
+                      }
+                    >
+                      <X className={isPhoneView ? 'h-4 w-4' : 'h-3 w-3'} />
+                    </button>
+                  )}
+                </div>
 
-                      {krakenSearchResults.map((pair) => (
-                        <li key={pair.symbol}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onAddSymbol(pair.symbol, pair);
-                              setSearchQuery('');
-                            }}
-                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-mono font-medium">
-                                    {formatSymbolDisplay(pair.symbol)}
-                                  </span>
-                                  <span className="text-[9px] text-[#a78bfa]">Kraken</span>
-                                </div>
-                                {pair.priceUsd !== undefined && (
-                                  <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
-                                    {pair.quote === 'EUR' ? '€' : '$'}
-                                    {formatPrice(pair.priceUsd, pair.pricePrecision)}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                            <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
-                          </button>
-                        </li>
-                      ))}
-
-                      {kucoinSearchResults.map((pair) => (
-                        <li key={pair.symbol}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onAddSymbol(pair.symbol, pair);
-                              setSearchQuery('');
-                            }}
-                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-mono font-medium">
-                                    {formatSymbolDisplay(pair.symbol)}
-                                  </span>
-                                  <span className="text-[9px] text-[#10b981]">KuCoin</span>
-                                </div>
-                                {pair.priceUsd !== undefined && (
-                                  <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
-                                    {pair.quote === 'EUR' ? '€' : '$'}
-                                    {formatPrice(pair.priceUsd, pair.pricePrecision)}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                            <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
-                          </button>
-                        </li>
-                      ))}
-
-                      {okxSearchResults.map((pair) => (
-                        <li key={pair.symbol}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onAddSymbol(pair.symbol, pair);
-                              setSearchQuery('');
-                            }}
-                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <AssetIcon symbol={pair.symbol} assetType="crypto" size={18} />
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-mono font-medium">
-                                    {formatSymbolDisplay(pair.symbol)}
-                                  </span>
-                                  <span className="text-[9px] text-[#f59e0b]">OKX</span>
-                                </div>
-                                {pair.priceUsd !== undefined && (
-                                  <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
-                                    ${formatPrice(pair.priceUsd, pair.pricePrecision)}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                            <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
-                          </button>
-                        </li>
-                      ))}
-
-                      {mergedStockSearchResults.map((st) => {
-                        const isFuture = st.quoteType === 'FUTURE' || isFuturesSymbol(st.symbol);
-                        return (
-                          <li key={st.symbol}>
+                {searchQuery.trim().length > 0 && (
+                  <div
+                    className={
+                      isPhoneView
+                        ? 'absolute right-3 left-3 top-[52px] z-20 max-h-80 overflow-y-auto rounded-lg border border-white/10 bg-[#0b0e14] shadow-2xl'
+                        : 'absolute right-2 left-2 top-10 z-20 max-h-72 overflow-y-auto rounded border border-[#2a2e39] bg-[#0b0e11] shadow-2xl'
+                    }
+                  >
+                    {!inlineRatioCandidate &&
+                    binanceSearchResults.length === 0 &&
+                    krakenSearchResults.length === 0 &&
+                    kucoinSearchResults.length === 0 &&
+                    okxSearchResults.length === 0 &&
+                    mergedStockSearchResults.length === 0 &&
+                    dexSearchResults.length === 0 &&
+                    !remoteSearching ? (
+                      <div className="px-3 py-2 text-xs text-[#787b86]">No new symbols match</div>
+                    ) : (
+                      <ul className="divide-y divide-[#1e222d]">
+                        {inlineRatioCandidate && (
+                          <li>
                             <button
                               type="button"
-                              onClick={() => {
-                                onAddSymbol(st.symbol, undefined, st);
-                                setSearchQuery('');
-                              }}
-                              className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
+                              onClick={() => handleAddFromSearch(inlineRatioCandidate.canonical)}
+                              className={`flex w-full items-center justify-between gap-2 bg-[#131926] text-left text-white hover:bg-[#1e222d] ${
+                                isPhoneView ? 'px-3 py-2.5 text-sm' : 'px-2.5 py-2 text-xs'
+                              }`}
                             >
                               <div className="flex min-w-0 items-center gap-2">
-                                <AssetIcon symbol={st.symbol} assetType="stock" size={18} />
+                                <AssetIcon
+                                  symbol={inlineRatioCandidate.canonical}
+                                  assetType="crypto"
+                                  size={isPhoneView ? 24 : 18}
+                                />
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-1.5">
-                                    <span className="font-mono font-medium">{st.symbol}</span>
-                                    <span
-                                      className={`font-mono text-[9px] font-semibold uppercase ${
-                                        isFuture ? 'text-[#f59e0b]' : 'text-[#5b8cff]'
-                                      }`}
-                                    >
-                                      {isFuture
-                                        ? 'FUTURES · YAHOO'
-                                        : st.quoteType === 'ETF'
-                                          ? 'ETF'
-                                          : 'Stock'}
+                                    <span className="truncate font-mono font-semibold">
+                                      {inlineRatioCandidate.displayLabel}
+                                    </span>
+                                    <span className="font-mono text-[9px] font-semibold text-[#38bdf8]">
+                                      RATIO
                                     </span>
                                   </div>
-                                  <div className="truncate text-[10px] text-[#787b86]">
-                                    {st.name}
+                                  <div className="truncate font-mono text-[10px] text-[#787b86]">
+                                    {watchlistSet.has(inlineRatioCandidate.canonical)
+                                      ? 'Already in watchlist — open ratio chart'
+                                      : 'Add & open cross-asset ratio'}
                                   </div>
                                 </div>
                               </div>
                               <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
                             </button>
                           </li>
-                        );
-                      })}
-
-                      {remoteSearching &&
-                        stockSearchResults.length === 0 &&
-                        dexSearchResults.length === 0 && (
-                          <li className="flex items-center gap-1.5 px-2.5 py-2 text-[11px] text-[#787b86]">
-                            <Loader2 className="h-3 w-3 animate-spin text-[#5b8cff]" />
-                            <span>Searching stocks &amp; markets...</span>
-                          </li>
                         )}
+                        {binanceSearchResults.map((pair) => (
+                          <li key={pair.symbol}>
+                            <button
+                              type="button"
+                              onClick={() => handleAddFromSearch(pair.symbol, pair)}
+                              className={`flex w-full items-center justify-between gap-2 text-left text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white ${
+                                isPhoneView ? 'px-3 py-2.5 text-sm' : 'px-2.5 py-1.5 text-xs'
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <AssetIcon
+                                  symbol={pair.symbol}
+                                  assetType="crypto"
+                                  size={isPhoneView ? 24 : 18}
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-mono font-medium">{pair.symbol}</span>
+                                    <span className="text-[9px] text-[#eab308]">Binance</span>
+                                  </div>
+                                  {pair.priceUsd !== undefined && (
+                                    <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
+                                      ${formatPrice(pair.priceUsd, pair.pricePrecision)}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                            </button>
+                          </li>
+                        ))}
 
-                      {dexSearchResults.map((pair) => (
-                        <li key={pair.symbol}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onAddSymbol(pair.symbol, pair);
-                              setSearchQuery('');
-                            }}
-                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white"
-                          >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <AssetIcon
-                                symbol={pair.symbol}
-                                assetType="crypto"
-                                logoUrl={pair.logoUrl}
-                                size={18}
-                              />
-                              <span className="truncate font-mono font-medium">
-                                {formatSymbolDisplay(pair.symbol)}
-                              </span>
-                              {pair.chainLabel && (
-                                <span className="shrink-0 font-mono text-[9px] text-[#5b8cff]">
-                                  {pair.chainLabel}
+                        {krakenSearchResults.map((pair) => (
+                          <li key={pair.symbol}>
+                            <button
+                              type="button"
+                              onClick={() => handleAddFromSearch(pair.symbol, pair)}
+                              className={`flex w-full items-center justify-between gap-2 text-left text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white ${
+                                isPhoneView ? 'px-3 py-2.5 text-sm' : 'px-2.5 py-1.5 text-xs'
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <AssetIcon
+                                  symbol={pair.symbol}
+                                  assetType="crypto"
+                                  size={isPhoneView ? 24 : 18}
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-mono font-medium">
+                                      {formatSymbolDisplay(pair.symbol)}
+                                    </span>
+                                    <span className="text-[9px] text-[#a78bfa]">Kraken</span>
+                                  </div>
+                                  {pair.priceUsd !== undefined && (
+                                    <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
+                                      {pair.quote === 'EUR' ? '€' : '$'}
+                                      {formatPrice(pair.priceUsd, pair.pricePrecision)}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                            </button>
+                          </li>
+                        ))}
+
+                        {kucoinSearchResults.map((pair) => (
+                          <li key={pair.symbol}>
+                            <button
+                              type="button"
+                              onClick={() => handleAddFromSearch(pair.symbol, pair)}
+                              className={`flex w-full items-center justify-between gap-2 text-left text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white ${
+                                isPhoneView ? 'px-3 py-2.5 text-sm' : 'px-2.5 py-1.5 text-xs'
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <AssetIcon
+                                  symbol={pair.symbol}
+                                  assetType="crypto"
+                                  size={isPhoneView ? 24 : 18}
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-mono font-medium">
+                                      {formatSymbolDisplay(pair.symbol)}
+                                    </span>
+                                    <span className="text-[9px] text-[#10b981]">KuCoin</span>
+                                  </div>
+                                  {pair.priceUsd !== undefined && (
+                                    <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
+                                      {pair.quote === 'EUR' ? '€' : '$'}
+                                      {formatPrice(pair.priceUsd, pair.pricePrecision)}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                            </button>
+                          </li>
+                        ))}
+
+                        {okxSearchResults.map((pair) => (
+                          <li key={pair.symbol}>
+                            <button
+                              type="button"
+                              onClick={() => handleAddFromSearch(pair.symbol, pair)}
+                              className={`flex w-full items-center justify-between gap-2 text-left text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white ${
+                                isPhoneView ? 'px-3 py-2.5 text-sm' : 'px-2.5 py-1.5 text-xs'
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <AssetIcon
+                                  symbol={pair.symbol}
+                                  assetType="crypto"
+                                  size={isPhoneView ? 24 : 18}
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-mono font-medium">
+                                      {formatSymbolDisplay(pair.symbol)}
+                                    </span>
+                                    <span className="text-[9px] text-[#f59e0b]">OKX</span>
+                                  </div>
+                                  {pair.priceUsd !== undefined && (
+                                    <div className="font-mono text-[10px] text-[#787b86] tabular-nums">
+                                      ${formatPrice(pair.priceUsd, pair.pricePrecision)}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                            </button>
+                          </li>
+                        ))}
+
+                        {mergedStockSearchResults.map((st) => {
+                          const isFuture = st.quoteType === 'FUTURE' || isFuturesSymbol(st.symbol);
+                          return (
+                            <li key={st.symbol}>
+                              <button
+                                type="button"
+                                onClick={() => handleAddFromSearch(st.symbol, undefined, st)}
+                                className={`flex w-full items-center justify-between gap-2 text-left text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white ${
+                                  isPhoneView ? 'px-3 py-2.5 text-sm' : 'px-2.5 py-1.5 text-xs'
+                                }`}
+                              >
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <AssetIcon
+                                    symbol={st.symbol}
+                                    assetType="stock"
+                                    size={isPhoneView ? 24 : 18}
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="font-mono font-medium">{st.symbol}</span>
+                                      <span
+                                        className={`font-mono text-[9px] font-semibold uppercase ${
+                                          isFuture ? 'text-[#f59e0b]' : 'text-[#5b8cff]'
+                                        }`}
+                                      >
+                                        {isFuture
+                                          ? 'FUTURES · YAHOO'
+                                          : st.quoteType === 'ETF'
+                                            ? 'ETF'
+                                            : 'Stock'}
+                                      </span>
+                                    </div>
+                                    <div className="truncate text-[10px] text-[#787b86]">
+                                      {st.name}
+                                    </div>
+                                  </div>
+                                </div>
+                                <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                              </button>
+                            </li>
+                          );
+                        })}
+
+                        {remoteSearching &&
+                          stockSearchResults.length === 0 &&
+                          dexSearchResults.length === 0 && (
+                            <li className="flex items-center gap-1.5 px-2.5 py-2 text-[11px] text-[#787b86]">
+                              <Loader2 className="h-3 w-3 animate-spin text-[#5b8cff]" />
+                              <span>Searching stocks &amp; markets...</span>
+                            </li>
+                          )}
+
+                        {dexSearchResults.map((pair) => (
+                          <li key={pair.symbol}>
+                            <button
+                              type="button"
+                              onClick={() => handleAddFromSearch(pair.symbol, pair)}
+                              className={`flex w-full items-center justify-between gap-2 text-left text-[#d1d4dc] hover:bg-[#1e222d] hover:text-white ${
+                                isPhoneView ? 'px-3 py-2.5 text-sm' : 'px-2.5 py-1.5 text-xs'
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <AssetIcon
+                                  symbol={pair.symbol}
+                                  assetType="crypto"
+                                  logoUrl={pair.logoUrl}
+                                  size={isPhoneView ? 24 : 18}
+                                />
+                                <span className="truncate font-mono font-medium">
+                                  {formatSymbolDisplay(pair.symbol)}
                                 </span>
-                              )}
-                            </div>
-                            <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
-            </div>
+                                {pair.chainLabel && (
+                                  <span className="shrink-0 font-mono text-[9px] text-[#5b8cff]">
+                                    {pair.chainLabel}
+                                  </span>
+                                )}
+                              </div>
+                              <Plus className="h-3.5 w-3.5 shrink-0 text-[#5b8cff]" />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
-            {/* Compact Flag Filter Row */}
-            <div
-              className="flex items-center gap-0.5 border-b border-[#2a2e39] bg-[#0b0e11]/60 px-2 py-1"
-              role="group"
-              aria-label="Filter watchlist by flag color"
-              data-testid="watchlist-flag-filters"
-            >
-              <button
-                type="button"
-                data-testid="flag-filter-all"
-                aria-pressed={flagFilter === 'all'}
-                onClick={() => setFlagFilter('all')}
-                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors ${
-                  flagFilter === 'all'
-                    ? 'bg-[#2962ff]/20 text-[#5b8cff]'
-                    : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
-                }`}
+            {/* Compact Flag Filter Row (Desktop / >= 768px only; combined into mobile top bar on < 768px) */}
+            {!isPhoneView && (
+              <div
+                className="flex items-center gap-0.5 border-b border-[#2a2e39] bg-[#0b0e11]/60 px-2 py-1"
+                role="group"
+                aria-label="Filter watchlist by flag color"
+                data-testid="watchlist-flag-filters"
               >
-                All
-              </button>
-              {WATCHLIST_FLAG_COLORS.map((color) => {
-                const meta = FLAG_COLOR_META[color];
-                const active = flagFilter === color;
-                const count = flagCounts[color];
-                return (
-                  <button
-                    key={color}
-                    type="button"
-                    data-testid={`flag-filter-${color}`}
-                    aria-label={`Filter by ${meta.label} flag`}
-                    aria-pressed={active}
-                    title={`${meta.label} flag (${count})`}
-                    onClick={() => setFlagFilter(active ? 'all' : color)}
-                    className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
-                      active
-                        ? 'bg-[#1e222d] text-white ring-1 ring-[#3b4150]'
-                        : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
-                    }`}
-                  >
-                    <span
-                      className="h-2 w-2 rounded-full shrink-0"
-                      style={{ backgroundColor: meta.hex }}
-                      aria-hidden="true"
-                    />
-                    {count > 0 && <span className="tabular-nums">{count}</span>}
-                  </button>
-                );
-              })}
-            </div>
+                <button
+                  type="button"
+                  data-testid="flag-filter-all"
+                  aria-pressed={flagFilter === 'all'}
+                  onClick={() => setFlagFilter('all')}
+                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors ${
+                    flagFilter === 'all'
+                      ? 'bg-[#2962ff]/20 text-[#5b8cff]'
+                      : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+                  }`}
+                >
+                  All
+                </button>
+                {WATCHLIST_FLAG_COLORS.map((color) => {
+                  const meta = FLAG_COLOR_META[color];
+                  const active = flagFilter === color;
+                  const count = flagCounts[color];
+                  return (
+                    <button
+                      key={color}
+                      type="button"
+                      data-testid={`flag-filter-${color}`}
+                      aria-label={`Filter by ${meta.label} flag`}
+                      aria-pressed={active}
+                      title={`${meta.label} flag (${count})`}
+                      onClick={() => setFlagFilter(active ? 'all' : color)}
+                      className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                        active
+                          ? 'bg-[#1e222d] text-white ring-1 ring-[#3b4150]'
+                          : 'text-[#868993] hover:bg-[#1e222d] hover:text-white'
+                      }`}
+                    >
+                      <span
+                        className="h-2 w-2 rounded-full shrink-0"
+                        style={{ backgroundColor: meta.hex }}
+                        aria-hidden="true"
+                      />
+                      {count > 0 && <span className="tabular-nums">{count}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
-            {/* Column Headers */}
-            <div className="grid grid-cols-[1fr_auto] border-b border-[#2a2e39] px-3 py-1 text-[10px] font-medium text-[#787b86]">
-              <span>Symbol</span>
-              <span className="text-right">Last / Chg%</span>
-            </div>
+            {/* Column Headers (Desktop / >= 768px only) */}
+            {!isPhoneView && (
+              <div className="grid grid-cols-[1fr_auto] border-b border-[#2a2e39] px-3 py-1 text-[10px] font-medium text-[#787b86]">
+                <span>Symbol</span>
+                <span className="text-right">Last / Chg%</span>
+              </div>
+            )}
 
             {/* Collapsible Categorized Watchlist Sections (CRYPTO / STOCKS) */}
-            <div className="flex-1 overflow-y-auto">
+            <div ref={watchlistScrollRef} className="flex-1 overflow-y-auto">
               {safeWatchlist.length === 0 ? (
                 <div className="p-4 text-center text-xs text-[#787b86]">
                   Your watchlist is empty. Search above to add crypto pairs, stocks, ETFs, or DEX
@@ -1608,42 +2241,88 @@ export function WatchlistSidebar({
                 <div>
                   {groupedSections.map((section) => {
                     const isCollapsed = Boolean(collapsedSections?.[section.key]);
+                    const canReorderInSection = section.items.length >= 2;
                     return (
                       <section
                         key={section.key}
                         data-testid={`watchlist-section-${section.key}`}
-                        className="border-b border-[#1e222d] last:border-b-0"
+                        className={
+                          isPhoneView
+                            ? 'border-b border-white/[0.06] last:border-b-0'
+                            : 'border-b border-[#1e222d] last:border-b-0'
+                        }
                       >
                         <button
                           type="button"
                           data-testid={`watchlist-section-toggle-${section.key}`}
                           aria-expanded={!isCollapsed}
                           onClick={() => onToggleSectionCollapsed(section.key)}
-                          className="flex w-full items-center justify-between bg-[#0b0e11]/75 px-2.5 py-1 text-left transition-colors hover:bg-[#1e222d]/80"
+                          className={
+                            isPhoneView
+                              ? 'flex w-full items-center justify-between border-b border-white/[0.06] bg-[#0b0e14] px-3.5 py-1.5 text-left transition-colors active:bg-white/[0.04]'
+                              : 'flex w-full items-center justify-between bg-[#0b0e11]/75 px-2.5 py-1 text-left transition-colors hover:bg-[#1e222d]/80'
+                          }
                         >
-                          <div className="flex items-center gap-1">
+                          <div className="flex items-center gap-1.5">
                             {isCollapsed ? (
-                              <ChevronRight className="h-3 w-3 text-[#787b86]" />
+                              <ChevronRight
+                                className={
+                                  isPhoneView
+                                    ? 'h-3.5 w-3.5 text-[#9ca3af]'
+                                    : 'h-3 w-3 text-[#787b86]'
+                                }
+                              />
                             ) : (
-                              <ChevronDown className="h-3 w-3 text-[#787b86]" />
+                              <ChevronDown
+                                className={
+                                  isPhoneView
+                                    ? 'h-3.5 w-3.5 text-[#9ca3af]'
+                                    : 'h-3 w-3 text-[#787b86]'
+                                }
+                              />
                             )}
-                            <span className="font-mono text-[10px] font-semibold tracking-wider text-[#868993]">
+                            <span
+                              className={
+                                isPhoneView
+                                  ? 'text-xs font-semibold tracking-wider text-[#9ca3af]'
+                                  : 'font-mono text-[10px] font-semibold tracking-wider text-[#868993]'
+                              }
+                            >
                               {section.label}
                             </span>
                           </div>
-                          <span className="font-mono text-[10px] text-[#5d606b] tabular-nums">
+                          <span
+                            className={
+                              isPhoneView
+                                ? 'text-xs font-medium text-[#6b7280] tabular-nums'
+                                : 'font-mono text-[10px] text-[#5d606b] tabular-nums'
+                            }
+                          >
                             {section.items.length}
                           </span>
                         </button>
 
                         {!isCollapsed && (
-                          <ul className="divide-y divide-[#1e222d]">
+                          <ul className={isPhoneView ? '' : 'divide-y divide-[#1e222d]'}>
                             {section.items.map(({ symbol, index }, sectionIdx) => {
                               const prevInSection =
                                 sectionIdx > 0 ? section.items[sectionIdx - 1].index : null;
                               const nextInSection =
                                 sectionIdx < section.items.length - 1
                                   ? section.items[sectionIdx + 1].index
+                                  : null;
+                              const isTouchDraggingThis =
+                                touchDragState !== null &&
+                                touchDragState.sectionKey === section.key &&
+                                touchDragState.fromWatchlistIndex === index;
+                              const touchDropPosition: 'above' | 'below' | null =
+                                touchDragState !== null &&
+                                touchDragState.sectionKey === section.key &&
+                                touchDragState.targetWatchlistIndex === index &&
+                                touchDragState.fromWatchlistIndex !== index
+                                  ? touchDragState.fromWatchlistIndex > index
+                                    ? 'above'
+                                    : 'below'
                                   : null;
 
                               return (
@@ -1655,9 +2334,15 @@ export function WatchlistSidebar({
                                   <WatchlistRow
                                     symbol={symbol}
                                     index={index}
+                                    sectionKey={section.key}
                                     prevInSection={prevInSection}
                                     nextInSection={nextInSection}
                                     isSelected={symbol === activeSymbol}
+                                    isPhoneView={isPhoneView}
+                                    isEditMode={isPhoneView && isEditMode}
+                                    canReorderInSection={canReorderInSection}
+                                    isTouchDraggingThis={isTouchDraggingThis}
+                                    touchDropPosition={touchDropPosition}
                                     pair={pairMap.get(symbol)}
                                     stockInfo={stockMeta[symbol]}
                                     rawFlag={
@@ -1669,6 +2354,9 @@ export function WatchlistSidebar({
                                     onDragStartIndex={setDragIndex}
                                     onDropAtIndex={handleDropAtIndex}
                                     onDragEnd={handleDragEnd}
+                                    onTouchDragStart={handleTouchDragStart}
+                                    onTouchDragMove={handleTouchDragMove}
+                                    onTouchDragEnd={handleTouchDragEnd}
                                     onOpenFlagPopover={handleOpenFlagPopover}
                                     onClearFlagPopover={handleClearFlagPopover}
                                     onSetSymbolFlag={onSetSymbolFlag}
@@ -1689,7 +2377,7 @@ export function WatchlistSidebar({
               )}
             </div>
 
-            {/* Right-Click 5-Option Flag Color Popover */}
+            {/* Right-Click / Long-Press 5-Option Flag Color Popover */}
             {flagPopover && (
               <div
                 ref={flagPopoverRef}
@@ -1699,14 +2387,20 @@ export function WatchlistSidebar({
                 style={{
                   left: Math.min(
                     Math.max(8, flagPopover.x - 120),
-                    (typeof window !== 'undefined' ? window.innerWidth : 1200) - 156
+                    (typeof window !== 'undefined' ? window.innerWidth : 1200) -
+                      (isPhoneView ? 184 : 156)
                   ),
                   top: Math.min(
                     Math.max(48, flagPopover.y),
-                    (typeof window !== 'undefined' ? window.innerHeight : 800) - 170
+                    (typeof window !== 'undefined' ? window.innerHeight : 800) -
+                      (isPhoneView ? 236 : 170)
                   ),
                 }}
-                className="fixed z-50 w-36 rounded border border-[#2a2e39] bg-[#0b0e11] p-1 shadow-2xl"
+                className={
+                  isPhoneView
+                    ? 'fixed z-50 w-44 rounded-lg border border-white/15 bg-[#0b0e14] p-1.5 shadow-2xl'
+                    : 'fixed z-50 w-36 rounded border border-[#2a2e39] bg-[#0b0e11] p-1 shadow-2xl'
+                }
               >
                 {(() => {
                   const rawCurrent =
@@ -1721,11 +2415,15 @@ export function WatchlistSidebar({
                         onSetSymbolFlag(flagPopover.symbol, null);
                         setFlagPopover(null);
                       }}
-                      className={`flex w-full items-center gap-2 rounded px-2 py-1 text-left text-xs transition-colors hover:bg-[#1e222d] hover:text-white ${
+                      className={`flex w-full items-center gap-2.5 rounded text-left transition-colors hover:bg-[#1e222d] hover:text-white ${
+                        isPhoneView ? 'px-3 py-2 text-sm' : 'px-2 py-1 text-xs'
+                      } ${
                         isNoneCurrent ? 'bg-[#1e222d] font-semibold text-white' : 'text-[#868993]'
                       }`}
                     >
-                      <Bookmark className="h-3 w-3 text-[#5d606b]" />
+                      <Bookmark
+                        className={isPhoneView ? 'h-4 w-4 text-[#5d606b]' : 'h-3 w-3 text-[#5d606b]'}
+                      />
                       <span>None</span>
                     </button>
                   );
@@ -1744,13 +2442,15 @@ export function WatchlistSidebar({
                         onSetSymbolFlag(flagPopover.symbol, color);
                         setFlagPopover(null);
                       }}
-                      className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-xs transition-colors hover:bg-[#1e222d] ${
+                      className={`flex w-full items-center justify-between gap-2 rounded text-left transition-colors hover:bg-[#1e222d] ${
+                        isPhoneView ? 'px-3 py-2 text-sm' : 'px-2 py-1 text-xs'
+                      } ${
                         isCurrent ? 'bg-[#1e222d] font-semibold text-white' : 'text-[#d1d4dc]'
                       }`}
                     >
-                      <span className="flex items-center gap-2">
+                      <span className="flex items-center gap-2.5">
                         <Bookmark
-                          className="h-3 w-3"
+                          className={isPhoneView ? 'h-4 w-4' : 'h-3 w-3'}
                           style={{ color: meta.hex, fill: meta.hex }}
                         />
                         <span>{meta.label}</span>

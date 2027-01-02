@@ -41,6 +41,7 @@ const {
   buildAvgEntryPnlChartLabelStyle,
   buildLineLabelRect,
   buildSecondaryYAxisPillStyle,
+  buildTradeExecutionMarkerFigures,
   buildTransparentChartLabelStyle,
   computeAvgEntryBadgeX,
   computeAvgEntryLabelLayout,
@@ -52,6 +53,7 @@ const {
   createPriceAlertOverlayExtendData,
   doLabelRectsOverlap,
   EMOJI_CATEGORIES,
+  EMOJI_MARKER_OVERLAY_Z_LEVEL,
   estimateChartLabelWidth,
   formatAiTaLevelBadgeText,
   formatChartAlertBadgeText,
@@ -64,8 +66,10 @@ const {
   resolveAvgEntryVerticalPlacement,
   resolveHorizontalStraightLineLabelLayout,
   resolveLivePriceDirectionColor,
+  resolveOverlayChartLabelSize,
   SECONDARY_Y_AXIS_PILL_BG_BASE,
   shouldShowAlertOverlayLabel,
+  TRADE_MARKER_OVERLAY_Z_LEVEL,
 } = await import('./customOverlays');
 
 const {
@@ -1323,6 +1327,79 @@ describe('Custom overlay utilities (emojiMarker, measureTool, fibonacciLine)', (
       staggeredAi.x >= expandedAvgRect.right + AI_TA_LABEL_STAGGER_GAP_PX,
       `Expected staggered AI label x (${staggeredAi.x}) to clear expanded Avg Entry + P&L right edge (${expandedAvgRect.right})`
     );
+  });
+
+  it('orders emoji markers and trade execution markers strictly below Avg Entry and above base drawings, with aligned canvas figures', () => {
+    assert.ok(
+      EMOJI_MARKER_OVERLAY_Z_LEVEL > 0,
+      `Expected EMOJI_MARKER_OVERLAY_Z_LEVEL (${EMOJI_MARKER_OVERLAY_Z_LEVEL}) to sit above base drawings (0)`
+    );
+    assert.ok(
+      EMOJI_MARKER_OVERLAY_Z_LEVEL < TRADE_MARKER_OVERLAY_Z_LEVEL,
+      `Expected EMOJI_MARKER_OVERLAY_Z_LEVEL (${EMOJI_MARKER_OVERLAY_Z_LEVEL}) < TRADE_MARKER_OVERLAY_Z_LEVEL (${TRADE_MARKER_OVERLAY_Z_LEVEL})`
+    );
+    assert.ok(
+      EMOJI_MARKER_OVERLAY_Z_LEVEL < AVG_ENTRY_OVERLAY_Z_LEVEL,
+      `Expected EMOJI_MARKER_OVERLAY_Z_LEVEL (${EMOJI_MARKER_OVERLAY_Z_LEVEL}) < AVG_ENTRY_OVERLAY_Z_LEVEL (${AVG_ENTRY_OVERLAY_Z_LEVEL})`
+    );
+    assert.ok(
+      TRADE_MARKER_OVERLAY_Z_LEVEL < AVG_ENTRY_OVERLAY_Z_LEVEL,
+      `Expected TRADE_MARKER_OVERLAY_Z_LEVEL (${TRADE_MARKER_OVERLAY_Z_LEVEL}) < AVG_ENTRY_OVERLAY_Z_LEVEL (${AVG_ENTRY_OVERLAY_Z_LEVEL})`
+    );
+    assert.ok(
+      AVG_ENTRY_OVERLAY_Z_LEVEL < LIVE_PRICE_OVERLAY_Z_LEVEL,
+      `Expected AVG_ENTRY_OVERLAY_Z_LEVEL (${AVG_ENTRY_OVERLAY_Z_LEVEL}) < LIVE_PRICE_OVERLAY_Z_LEVEL (${LIVE_PRICE_OVERLAY_Z_LEVEL})`
+    );
+
+    const figures = buildTradeExecutionMarkerFigures({
+      items: [
+        { id: 'tx-1', holdingId: 'h1', type: 'buy', dataIndex: 10, price: 62000 },
+        { id: 'tx-2', holdingId: 'h1', type: 'buy', dataIndex: 10, price: 62050 },
+        { id: 'tx-3', holdingId: 'h1', type: 'sell', dataIndex: 14, price: 71000 },
+        { id: 'tx-off', holdingId: 'h1', type: 'buy', dataIndex: 99, price: 50000 },
+      ],
+      paneWidth: 360,
+      paneHeight: 400,
+      resolvePixel: (item) => {
+        if (item.id === 'tx-off') return { x: 800, y: 120 };
+        if (item.id === 'tx-1') return { x: 140, y: 220 };
+        if (item.id === 'tx-2') return { x: 140, y: 219 };
+        return { x: 240, y: 130 };
+      },
+    });
+
+    assert.equal(figures.length, 3);
+    assert.equal(figures[0].type, 'tradeExecutionMarkerBadge');
+    assert.equal(figures[0].ignoreEvent, true);
+    assert.equal(figures[0].attrs.isBuy, true);
+    assert.equal(figures[0].attrs.badgeY, 234);
+    assert.equal(figures[1].attrs.badgeY, 252);
+    assert.equal(figures[2].attrs.isBuy, false);
+    assert.equal(figures[2].attrs.badgeY, 116);
+  });
+
+  it('uses 11.5px overlay chart label sizing on phone viewports while preserving 11px on desktop and transparent resting boxes', () => {
+    assert.equal(resolveOverlayChartLabelSize(false), 11);
+    assert.equal(resolveOverlayChartLabelSize(true), 11.5);
+
+    const mobileLineStyle = buildTransparentChartLabelStyle('#38bdf8', { isPhoneViewport: true });
+    assert.equal(mobileLineStyle.size, 11.5);
+    assert.equal(mobileLineStyle.backgroundColor, 'transparent');
+    assert.equal(mobileLineStyle.borderSize, 0);
+
+    const mobileAiStyle = buildAiTaChartLabelStyle({ hovered: false, isPhoneViewport: true });
+    assert.equal(mobileAiStyle.size, 11.5);
+    assert.equal(mobileAiStyle.backgroundColor, 'transparent');
+
+    const mobileAvgStyle = buildAvgEntryChartLabelStyle({ isPhoneViewport: true });
+    assert.equal(mobileAvgStyle.size, 11.5);
+    assert.equal(mobileAvgStyle.backgroundColor, AVG_ENTRY_LABEL_BACKDROP_COLOR);
+
+    const mobilePnlStyle = buildAvgEntryPnlChartLabelStyle(AVG_ENTRY_PNL_POSITIVE_COLOR, {
+      isPhoneViewport: true,
+    });
+    assert.equal(mobilePnlStyle.size, 11.5);
+    assert.equal(mobilePnlStyle.backgroundColor, AVG_ENTRY_LABEL_BACKDROP_COLOR);
   });
 });
 

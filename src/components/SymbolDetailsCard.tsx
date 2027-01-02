@@ -782,31 +782,49 @@ export const SymbolDetailsCard: React.FC<SymbolDetailsCardProps> = ({
         onClick={handleToggle}
         aria-expanded={expanded}
         data-testid="symbol-details-toggle"
-        className="flex w-full shrink-0 items-center justify-between gap-2 border-b border-[#1e222d] px-2.5 py-1.5 text-left transition-colors hover:bg-[#1e222d]"
+        className={`flex w-full shrink-0 items-center justify-between gap-2 border-b border-[#1e222d] text-left transition-colors hover:bg-[#1e222d] ${
+          mobileFullScreen
+            ? 'px-2.5 py-1.5 max-md:min-h-[44px] max-md:border-b-0 max-md:px-3.5 max-md:py-2.5'
+            : 'px-2.5 py-1.5'
+        }`}
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 items-center gap-1.5 max-md:gap-2">
           <AssetIcon
             symbol={symbol}
             assetType={assetType}
             logoUrl={pair?.logoUrl}
             size={16}
           />
-          <span className="truncate font-mono text-[11px] font-semibold text-white">
+          <span
+            className={`truncate font-mono text-[11px] font-semibold text-white ${
+              mobileFullScreen ? 'max-md:font-sans max-md:text-[13.5px] max-md:text-[#f3f4f6]' : ''
+            }`}
+          >
             {displaySymbol}
           </span>
-          <span className="shrink-0 text-[10px] text-[#787b86]">Details</span>
+          <span
+            className={`shrink-0 text-[10px] text-[#787b86] ${
+              mobileFullScreen ? 'max-md:text-xs max-md:text-[#9ca3af]' : ''
+            }`}
+          >
+            Details
+          </span>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 max-md:gap-2">
           {!expanded && livePrice !== undefined && (
-            <span className="font-mono text-[10.5px] font-medium text-[#d1d4dc] tabular-nums">
+            <span
+              className={`font-mono text-[10.5px] font-medium text-[#d1d4dc] tabular-nums ${
+                mobileFullScreen ? 'max-md:text-[13.5px] max-md:font-semibold max-md:text-[#f3f4f6]' : ''
+              }`}
+            >
               {currencyPrefix}
               {formatPrice(livePrice, pricePrecision)}
             </span>
           )}
           {expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 text-[#787b86]" />
+            <ChevronDown className="h-3.5 w-3.5 text-[#787b86] max-md:h-4 max-md:w-4 max-md:text-[#9ca3af]" />
           ) : (
-            <ChevronUp className="h-3.5 w-3.5 text-[#787b86]" />
+            <ChevronUp className="h-3.5 w-3.5 text-[#787b86] max-md:h-4 max-md:w-4 max-md:text-[#9ca3af]" />
           )}
         </div>
       </button>

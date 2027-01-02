@@ -3,11 +3,18 @@ import type { Chart } from 'klinecharts';
 import type { TimeframeInterval } from '../types/trading';
 import { formatPrice, formatSymbolDisplay, getCurrencySymbol } from '../utils/market';
 import {
+  computeTradeMarkerLayouts,
+  estimateCandleIntervalMs,
+  findEnclosingCandleIndex,
+} from '../utils/mobileChart';
+import {
   formatQuantity,
   formatTransactionDateTime,
   type ChartTradeExecution,
 } from '../utils/portfolio';
 import { getCandlePaneRect } from './GifOverlayLayer';
+
+export { findEnclosingCandleIndex };
 
 interface TradeMarkersOverlayLayerProps {
   chart: Chart | null;
@@ -22,74 +29,22 @@ interface TradeMarkersOverlayLayerProps {
   barCount: number;
 }
 
-interface ProjectedTradeMarker {
+interface ProjectedTradeMarkerInput {
+  id: string;
+  holdingId: string;
+  type: 'buy' | 'sell';
   execution: ChartTradeExecution;
   anchorX: number;
   anchorY: number;
-  badgeX: number;
-  badgeY: number;
 }
 
-const INTERVAL_MS_MAP: Record<TimeframeInterval, number> = {
-  '1m': 60_000,
-  '5m': 5 * 60_000,
-  '15m': 15 * 60_000,
-  '1h': 60 * 60_000,
-  '4h': 4 * 60 * 60_000,
-  '1d': 24 * 60 * 60_000,
-  '1w': 7 * 24 * 60 * 60_000,
-  '1M': 31 * 24 * 60 * 60_000,
-};
-
-function estimateIntervalMs(
-  bars: Array<{ timestamp: number }>,
-  interval: TimeframeInterval
-): number {
-  const mapped = INTERVAL_MS_MAP[interval];
-  if (mapped) return mapped;
-  if (bars.length < 2) return 60_000;
-  const start = Math.max(1, bars.length - 10);
-  let sum = 0;
-  let count = 0;
-  for (let i = start; i < bars.length; i++) {
-    const diff = bars[i].timestamp - bars[i - 1].timestamp;
-    if (diff > 0 && Number.isFinite(diff)) {
-      sum += diff;
-      count += 1;
-    }
-  }
-  return count > 0 ? Math.round(sum / count) : 60_000;
-}
-
-export function findEnclosingCandleIndex(
-  bars: Array<{ timestamp: number }>,
-  targetTs: number,
-  intervalMs: number
-): number | null {
-  if (bars.length === 0 || !Number.isFinite(targetTs) || targetTs <= 0) {
-    return null;
-  }
-  const firstTs = bars[0].timestamp;
-  const lastTs = bars[bars.length - 1].timestamp;
-  const safeInterval = Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : 60_000;
-
-  if (targetTs < firstTs || targetTs > lastTs + safeInterval) {
-    return null;
-  }
-
-  let lo = 0;
-  let hi = bars.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (bars[mid].timestamp <= targetTs) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return lo;
-}
-
+/**
+ * Transparent interactive hitbox & execution detail tooltip layer paired with the
+ * canvas-rendered `tradeExecutionMarkers` overlay (`zLevel: 20 < Avg Entry zLevel: 100`).
+ * Visual badges paint inside KLineCharts' canvas so `Avg Entry` + knockout backdrop
+ * always stay cleanly on top, while individual `pointer-events-auto` hitboxes sit inside
+ * a `pointer-events-none` container at `z-[3]` (strictly below floating mobile panels).
+ */
 export const TradeMarkersOverlayLayer: React.FC<TradeMarkersOverlayLayerProps> = ({
   chart,
   containerEl,
@@ -127,8 +82,8 @@ export const TradeMarkersOverlayLayer: React.FC<TradeMarkersOverlayLayerProps> =
     return null;
   }
 
-  const intervalMs = estimateIntervalMs(bars, interval);
-  const projected: ProjectedTradeMarker[] = [];
+  const intervalMs = estimateCandleIntervalMs(bars, interval);
+  const rawInputs: ProjectedTradeMarkerInput[] = [];
 
   for (const execution of executions) {
     const barIdx = findEnclosingCandleIndex(bars, execution.date, intervalMs);
@@ -149,51 +104,24 @@ export const TradeMarkersOverlayLayer: React.FC<TradeMarkersOverlayLayerProps> =
       continue;
     }
 
-    const localX = coord.x - paneRect.left;
-    const localY = coord.y - paneRect.top;
-
-    // Skip markers scrolled outside the candle pane viewport
-    if (
-      localX < -24 ||
-      localX > paneRect.width + 24 ||
-      localY < -24 ||
-      localY > paneRect.height + 24
-    ) {
-      continue;
-    }
-
-    // Place Buy badge slightly below fill price and Sell badge slightly above fill price
-    const baseOffsetY = execution.type === 'buy' ? 14 : -14;
-    let badgeY = localY + baseOffsetY;
-
-    // Stagger overlapping markers on the same candle/price level so each badge stays hoverable
-    let collisionCount = 0;
-    for (const prev of projected) {
-      if (Math.abs(prev.badgeX - localX) < 26 && Math.abs(prev.badgeY - badgeY) < 18) {
-        collisionCount += 1;
-        badgeY += execution.type === 'buy' ? 19 : -19;
-      }
-      if (collisionCount >= 4) break;
-    }
-
-    // Clamp badge gently inside vertical bounds so edge fills stay visible
-    badgeY = Math.max(12, Math.min(paneRect.height - 12, badgeY));
-
-    projected.push({
+    rawInputs.push({
+      id: execution.id,
+      holdingId: execution.holdingId,
+      type: execution.type,
       execution,
-      anchorX: localX,
-      anchorY: localY,
-      badgeX: localX,
-      badgeY,
+      anchorX: coord.x - paneRect.left,
+      anchorY: coord.y - paneRect.top,
     });
   }
+
+  const projected = computeTradeMarkerLayouts(rawInputs, paneRect.width, paneRect.height);
 
   if (projected.length === 0) {
     return null;
   }
 
   const hoveredMarker = hoveredKey
-    ? projected.find((m) => `${m.execution.holdingId}:${m.execution.id}` === hoveredKey) ?? null
+    ? projected.find((m) => `${m.holdingId}:${m.id}` === hoveredKey) ?? null
     : null;
 
   // Edge-clamped tooltip coordinates inside candle pane
@@ -223,56 +151,42 @@ export const TradeMarkersOverlayLayer: React.FC<TradeMarkersOverlayLayerProps> =
       }}
       className="pointer-events-none absolute z-[3] overflow-hidden select-none"
     >
-      {projected.map(({ execution, anchorX, anchorY, badgeX, badgeY }) => {
+      {projected.map(({ execution, badgeX, badgeY }) => {
         const markerKey = `${execution.holdingId}:${execution.id}`;
         const isBuy = execution.type === 'buy';
         const isHovered = hoveredKey === markerKey;
 
         return (
-          <React.Fragment key={markerKey}>
-            {/* Exact fill price anchor dot */}
-            <span
-              aria-hidden="true"
-              style={{
-                left: `${anchorX}px`,
-                top: `${anchorY}px`,
-              }}
-              className={`pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-[#131722] ${
-                isBuy ? 'bg-[#089981]' : 'bg-[#f23645]'
-              }`}
-            />
-
-            {/* Compact directional B / S execution badge */}
-            <div
-              role="img"
-              data-testid={`trade-marker-${execution.type}-${execution.id}`}
-              aria-label={`${isBuy ? 'Buy' : 'Sell'} ${formatQuantity(execution.quantity)} at ${formatPrice(execution.price, pricePrecision)}`}
-              onMouseEnter={interactive ? () => setHoveredKey(markerKey) : undefined}
-              onMouseLeave={
-                interactive
-                  ? () => setHoveredKey((prev) => (prev === markerKey ? null : prev))
-                  : undefined
-              }
-              style={{
-                left: `${badgeX}px`,
-                top: `${badgeY}px`,
-              }}
-              className={`${
-                interactive ? 'pointer-events-auto' : 'pointer-events-none'
-              } absolute flex -translate-x-1/2 -translate-y-1/2 items-center gap-0.5 rounded px-1 py-px font-mono text-[9px] leading-tight font-bold tracking-tight shadow-md ring-1 ring-[#131722] transition-transform ${
-                isBuy
-                  ? 'bg-[#089981] text-white'
-                  : 'bg-[#f23645] text-white'
-              } ${isHovered ? 'z-20 scale-110 ring-white/70' : 'z-10'}`}
-            >
-              <span className="text-[7px] leading-none">{isBuy ? '▲' : '▼'}</span>
-              <span>{isBuy ? 'B' : 'S'}</span>
-            </div>
-          </React.Fragment>
+          <div
+            key={markerKey}
+            role="img"
+            data-testid={`trade-marker-${execution.type}-${execution.id}`}
+            aria-label={`${isBuy ? 'Buy' : 'Sell'} ${formatQuantity(execution.quantity)} at ${formatPrice(execution.price, pricePrecision)}`}
+            onMouseEnter={interactive ? () => setHoveredKey(markerKey) : undefined}
+            onMouseLeave={
+              interactive
+                ? () => setHoveredKey((prev) => (prev === markerKey ? null : prev))
+                : undefined
+            }
+            onClick={
+              interactive
+                ? () => setHoveredKey((prev) => (prev === markerKey ? null : markerKey))
+                : undefined
+            }
+            style={{
+              left: `${badgeX}px`,
+              top: `${badgeY}px`,
+            }}
+            className={`${
+              interactive ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'
+            } absolute h-[17px] w-[26px] -translate-x-1/2 -translate-y-1/2 rounded bg-transparent transition-shadow ${
+              isHovered ? 'ring-1 ring-white/80' : ''
+            }`}
+          />
         );
       })}
 
-      {/* Edge-clamped hover tooltip with execution details */}
+      {/* Edge-clamped hover/tap tooltip with execution details */}
       {hoveredMarker && (() => {
         const tx = hoveredMarker.execution;
         const isBuy = tx.type === 'buy';

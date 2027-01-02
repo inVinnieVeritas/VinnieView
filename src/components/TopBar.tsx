@@ -14,6 +14,7 @@ import {
   Redo2,
   Search,
   Settings,
+  Smile,
   Undo2,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
@@ -92,6 +93,8 @@ interface TopBarProps {
   onRemoveCompareOverlay: (symbol: string) => void;
   onClearCompareOverlays: () => void;
   onOpenRatio: (ratioSymbol: string) => void;
+  mobilePointAnnotationsVisible?: boolean;
+  onToggleMobilePointAnnotations?: () => void;
 }
 
 export function TopBar({
@@ -141,6 +144,8 @@ export function TopBar({
   onRemoveCompareOverlay,
   onClearCompareOverlays,
   onOpenRatio,
+  mobilePointAnnotationsVisible = true,
+  onToggleMobilePointAnnotations,
 }: TopBarProps) {
   const liveQuote = useSymbolQuote(activeSymbol);
   const feedConnection = useFeedConnectionStatus();
@@ -361,6 +366,39 @@ export function TopBar({
             onClose={onCloseCompare}
           />
         </div>
+
+        {/* Mobile-only 1-tap Point Annotations (Emojis/Stickers/Text Notes) Toggle (< 768px) */}
+        {onToggleMobilePointAnnotations && (
+          <button
+            type="button"
+            data-testid="mobile-point-annotations-toggle"
+            aria-label={
+              mobilePointAnnotationsVisible
+                ? 'Hide emojis and text notes'
+                : 'Show emojis and text notes'
+            }
+            aria-pressed={mobilePointAnnotationsVisible}
+            title={
+              mobilePointAnnotationsVisible
+                ? 'Hide emojis & text notes'
+                : 'Show emojis & text notes'
+            }
+            onClick={onToggleMobilePointAnnotations}
+            className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors md:hidden ${
+              mobilePointAnnotationsVisible
+                ? 'bg-[#2962ff]/20 text-[#60a5fa]'
+                : 'text-[#5d606b] hover:bg-[#1e222d] hover:text-[#b2b5be]'
+            }`}
+          >
+            <Smile className="h-3.5 w-3.5" />
+            {!mobilePointAnnotationsVisible && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute h-[1.5px] w-4 -rotate-45 rounded-full bg-[#868993]"
+              />
+            )}
+          </button>
+        )}
 
         <div className="mx-0.5 hidden h-4 w-px bg-[#2a2e39] lg:block" aria-hidden="true" />
 

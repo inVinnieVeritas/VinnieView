@@ -303,7 +303,7 @@ export function MacroContextStrip({
       aria-label="Macro market context"
       className="z-30 flex min-h-[34px] shrink-0 items-center justify-between border-b border-[#2a2e39] bg-[#0b0e11] pl-4 select-none"
     >
-      <div className="flex min-w-0 flex-1 items-center overflow-x-auto no-scrollbar">
+      <div className="flex min-w-0 flex-1 items-center overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <div
           data-testid="macro-strip-prefix"
           className="flex h-[34px] shrink-0 items-center pr-2.5"

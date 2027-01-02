@@ -96,6 +96,7 @@ import {
   needsFreshSpotConfirmation,
 } from './utils/cronAlerts';
 import { sanitizeMarketBriefSettings } from './utils/marketBrief';
+import { resolveMobileChartDeclutterState } from './utils/mobileChart';
 import {
   applyLivePriceToUtcDayQuote,
   formatPrice,
@@ -274,6 +275,9 @@ function VinnieViewApp() {
   const [magnetMode, setMagnetMode] = useState<MagnetMode>('normal');
   const [stayInDrawingMode, setStayInDrawingMode] = useState(false);
   const [drawingsHidden, setDrawingsHidden] = useState(false);
+  const [mobilePointAnnotationsOverride, setMobilePointAnnotationsOverride] = useState<
+    boolean | null
+  >(null);
   const [hiddenIndicators, setHiddenIndicators] = useState<Partial<Record<IndicatorKey, boolean>>>(
     {}
   );
@@ -2427,6 +2431,37 @@ function VinnieViewApp() {
     [updateWorkspaceMeta]
   );
 
+  // Reset mobile 1W/1M point-annotations override whenever the active timeframe changes
+  useEffect(() => {
+    setMobilePointAnnotationsOverride(null);
+  }, [workspace.activeInterval]);
+
+  const mobilePointAnnotationsVisible = resolveMobileChartDeclutterState({
+    isPhoneChart: true,
+    interval: workspace.activeInterval,
+    drawingsHidden,
+    userShowTradeMarkers: true,
+    mobilePointAnnotationsOverride,
+  }).pointAnnotationsVisible;
+
+  const handleToggleMobilePointAnnotations = useCallback(() => {
+    if (drawingsHidden) {
+      setDrawingsHidden(false);
+      setMobilePointAnnotationsOverride(true);
+      return;
+    }
+    setMobilePointAnnotationsOverride((prev) => {
+      const currentlyVisible = resolveMobileChartDeclutterState({
+        isPhoneChart: true,
+        interval: workspaceRef.current.activeInterval,
+        drawingsHidden: false,
+        userShowTradeMarkers: true,
+        mobilePointAnnotationsOverride: prev,
+      }).pointAnnotationsVisible;
+      return !currentlyVisible;
+    });
+  }, [drawingsHidden]);
+
   const handleSelectSymbolAndInterval = useCallback(
     (symbol: string, interval?: TimeframeInterval) => {
       const normalized = normalizeWatchlistSymbol(symbol) ?? symbol.trim();
@@ -4095,6 +4130,8 @@ function VinnieViewApp() {
           setCompareOpen(false);
           handleSelectSymbol(ratioSym);
         }}
+        mobilePointAnnotationsVisible={mobilePointAnnotationsVisible}
+        onToggleMobilePointAnnotations={handleToggleMobilePointAnnotations}
       />
 
       {macroStripOpen && (
@@ -4261,6 +4298,7 @@ function VinnieViewApp() {
             magnetMode={magnetMode}
             stayInDrawingMode={stayInDrawingMode}
             drawingsHidden={drawingsHidden}
+            mobilePointAnnotationsOverride={mobilePointAnnotationsOverride}
             selectedEmoji={selectedEmoji}
             selectedGif={selectedGif}
             savedDrawings={activeSymbolDrawings}

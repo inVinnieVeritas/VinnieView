@@ -30,6 +30,11 @@ export {
   type AvgEntryUnrealizedPnl,
 };
 import { DEFAULT_EMOJI_COLOR, DEFAULT_EMOJI_FONT_SIZE, sanitizeEmojiExtendData } from './storage';
+import {
+  computeTradeMarkerLayouts,
+  MOBILE_CHART_BREAKPOINT_PX,
+  resolveChartCanvasTypography,
+} from './mobileChart';
 import { periodToTimeframeInterval, resolveChartYAxisPillY } from './yAxisPillLayout';
 
 export const AI_TA_LEVEL_COLOR = '#c084fc';
@@ -135,12 +140,92 @@ export interface AvgEntryOverlayData {
   currency: string;
   symbol: string;
   currentPrice?: number | null;
+  hideInlineLabel?: boolean;
 }
 
 export const AVG_ENTRY_PNL_GAP_PX = 6;
+export const EMOJI_MARKER_OVERLAY_Z_LEVEL = 10;
+export const TRADE_MARKER_OVERLAY_Z_LEVEL = 20;
 export const AVG_ENTRY_OVERLAY_Z_LEVEL = 100;
 export const AVG_ENTRY_LABEL_BACKDROP_COLOR = 'rgba(19, 23, 34, 0.92)';
 export const AVG_ENTRY_CROWD_BAND_PX = 16;
+
+export interface TradeExecutionMarkerOverlayItem {
+  id: string;
+  holdingId: string;
+  type: 'buy' | 'sell';
+  dataIndex: number;
+  price: number;
+}
+
+export interface TradeExecutionMarkersOverlayData {
+  items: TradeExecutionMarkerOverlayItem[];
+}
+
+export interface TradeExecutionMarkerBadgeAttrs {
+  anchorX: number;
+  anchorY: number;
+  badgeX: number;
+  badgeY: number;
+  isBuy: boolean;
+}
+
+export interface TradeExecutionMarkerFigure {
+  type: 'tradeExecutionMarkerBadge';
+  ignoreEvent: true;
+  attrs: TradeExecutionMarkerBadgeAttrs;
+}
+
+export function resolveOverlayChartLabelSize(isPhoneViewport?: boolean): number {
+  const isPhone =
+    typeof isPhoneViewport === 'boolean'
+      ? isPhoneViewport
+      : typeof window !== 'undefined' &&
+          typeof window.innerWidth === 'number' &&
+          window.innerWidth > 0 &&
+          window.innerWidth < MOBILE_CHART_BREAKPOINT_PX;
+  return resolveChartCanvasTypography(isPhone).overlayLabelSize;
+}
+
+export function buildTradeExecutionMarkerFigures(params: {
+  items: readonly TradeExecutionMarkerOverlayItem[];
+  paneWidth: number;
+  paneHeight: number;
+  resolvePixel: (item: TradeExecutionMarkerOverlayItem) => { x: number; y: number } | null;
+}): TradeExecutionMarkerFigure[] {
+  const projectedInputs: Array<{
+    id: string;
+    holdingId: string;
+    type: 'buy' | 'sell';
+    anchorX: number;
+    anchorY: number;
+  }> = [];
+
+  for (const item of params.items) {
+    const coord = params.resolvePixel(item);
+    if (!coord || !Number.isFinite(coord.x) || !Number.isFinite(coord.y)) continue;
+    projectedInputs.push({
+      id: item.id,
+      holdingId: item.holdingId,
+      type: item.type,
+      anchorX: coord.x,
+      anchorY: coord.y,
+    });
+  }
+
+  const laidOut = computeTradeMarkerLayouts(projectedInputs, params.paneWidth, params.paneHeight);
+  return laidOut.map((entry) => ({
+    type: 'tradeExecutionMarkerBadge',
+    ignoreEvent: true,
+    attrs: {
+      anchorX: entry.anchorX,
+      anchorY: entry.anchorY,
+      badgeX: entry.badgeX,
+      badgeY: entry.badgeY,
+      isBuy: entry.type === 'buy',
+    },
+  }));
+}
 
 let cachedAvgEntryMeasureCtx: CanvasRenderingContext2D | null | undefined;
 
@@ -327,7 +412,7 @@ export function resolveAvgEntryVerticalPlacement(params: {
   };
 }
 
-function resolveAvgEntryLivePrice(
+export function resolveAvgEntryLivePrice(
   chart: { getDataList?: () => ReadonlyArray<{ close?: number }> },
   data?: AvgEntryOverlayData
 ): number | null {
@@ -355,7 +440,7 @@ const AVG_ENTRY_HORIZONTAL_PEER_NAMES = new Set([
   'aiTaLevelLine',
 ]);
 
-function collectAvgEntryPeerLineYs(
+export function collectAvgEntryPeerLineYs(
   chart: {
     getOverlays?: (filter?: { paneId?: string }) => Array<{
       id: string;
@@ -1448,11 +1533,12 @@ export interface TransparentChartLabelStyle {
  * floats cleanly above the line without masking candles, Bollinger Bands, or grid lines.
  */
 export function buildTransparentChartLabelStyle(
-  lineColor: string
+  lineColor: string,
+  options?: { isPhoneViewport?: boolean }
 ): TransparentChartLabelStyle {
   return {
     color: lineColor,
-    size: 11,
+    size: resolveOverlayChartLabelSize(options?.isPhoneViewport),
     weight: '600',
     family: 'Inter, system-ui, -apple-system, sans-serif',
     backgroundColor: 'transparent',
@@ -1471,11 +1557,13 @@ export function buildTransparentChartLabelStyle(
  * so crossing horizontal lines on compressed 1W/1M charts never obscure the text while
  * blending seamlessly into empty chart background space.
  */
-export function buildAvgEntryChartLabelStyle(): TransparentChartLabelStyle {
+export function buildAvgEntryChartLabelStyle(options?: {
+  isPhoneViewport?: boolean;
+}): TransparentChartLabelStyle {
   return {
     style: 'fill',
     color: '#fde68a',
-    size: 11,
+    size: resolveOverlayChartLabelSize(options?.isPhoneViewport),
     weight: '700',
     family: 'JetBrains Mono, monospace',
     backgroundColor: AVG_ENTRY_LABEL_BACKDROP_COLOR,
@@ -1493,11 +1581,14 @@ export function buildAvgEntryChartLabelStyle(): TransparentChartLabelStyle {
  * Canvas-matched `#131722` knockout backdrop style for the live unrealized P&L suffix
  * rendered immediately to the right of the yellow Avg Entry label.
  */
-export function buildAvgEntryPnlChartLabelStyle(color: string): TransparentChartLabelStyle {
+export function buildAvgEntryPnlChartLabelStyle(
+  color: string,
+  options?: { isPhoneViewport?: boolean }
+): TransparentChartLabelStyle {
   return {
     style: 'fill',
     color,
-    size: 11,
+    size: resolveOverlayChartLabelSize(options?.isPhoneViewport),
     weight: '700',
     family: 'JetBrains Mono, monospace',
     backgroundColor: AVG_ENTRY_LABEL_BACKDROP_COLOR,
@@ -1518,6 +1609,7 @@ export function buildAvgEntryPnlChartLabelStyle(color: string): TransparentChart
  */
 export function buildAiTaChartLabelStyle(options?: {
   hovered?: boolean;
+  isPhoneViewport?: boolean;
 }): TransparentChartLabelStyle {
   const hovered = Boolean(options?.hovered);
   if (hovered) {
@@ -1540,7 +1632,7 @@ export function buildAiTaChartLabelStyle(options?: {
   return {
     style: 'fill',
     color: '#d8b4fe',
-    size: 11,
+    size: resolveOverlayChartLabelSize(options?.isPhoneViewport),
     weight: '700',
     family: 'JetBrains Mono, monospace',
     backgroundColor: 'transparent',
@@ -1783,6 +1875,7 @@ export function registerCustomOverlays(): void {
   registerOverlay<EmojiMarkerExtendData>({
     name: 'emojiMarker',
     totalStep: 2,
+    zLevel: EMOJI_MARKER_OVERLAY_Z_LEVEL,
     needDefaultPointFigure: true,
     needDefaultXAxisFigure: false,
     needDefaultYAxisFigure: false,
@@ -2545,10 +2638,11 @@ export function registerCustomOverlays(): void {
             continue;
           }
           if (ov.name === 'avgEntryLine') {
+            const avgData = ov.extendData as AvgEntryOverlayData | undefined;
+            if (avgData?.hideInlineLabel) continue;
             const ovVal = ov.points?.[0]?.value;
             const ovY = resolveOverlayValueY(ovVal);
             if (ovY !== null && typeof ovVal === 'number' && ovVal > 0) {
-              const avgData = ov.extendData as AvgEntryOverlayData | undefined;
               const avgLayout = computeAvgEntryLabelLayout({
                 paneWidth: bounding.width,
                 avgBuyPrice: ovVal,
@@ -2896,10 +2990,11 @@ export function registerCustomOverlays(): void {
         }
 
         if (ov.name === 'avgEntryLine') {
+          const avgData = ov.extendData as AvgEntryOverlayData | undefined;
+          if (avgData?.hideInlineLabel) continue;
           const ovVal = ov.points?.[0]?.value;
           const ovY = resolveOverlayValueY(ovVal);
           if (ovY !== null && typeof ovVal === 'number' && ovVal > 0) {
-            const avgData = ov.extendData as AvgEntryOverlayData | undefined;
             const avgLayout = computeAvgEntryLabelLayout({
               paneWidth: bounding.width,
               avgBuyPrice: ovVal,
@@ -3098,6 +3193,27 @@ export function registerCustomOverlays(): void {
       if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return [];
 
       const data = overlay.extendData as AvgEntryOverlayData | undefined;
+      const lineFigure = {
+        type: 'line',
+        ignoreEvent: true,
+        attrs: {
+          coordinates: [
+            { x: 0, y: c0.y },
+            { x: bounding.width, y: c0.y },
+          ],
+        },
+        styles: {
+          style: 'dashed',
+          dashedValue: [5, 4],
+          color: '#f59e0b',
+          size: 1.25,
+        },
+      };
+
+      if (data?.hideInlineLabel) {
+        return [lineFigure];
+      }
+
       const precision = chart.getSymbol()?.pricePrecision ?? 2;
       const livePrice = resolveAvgEntryLivePrice(chart, data);
       const layout = computeAvgEntryLabelLayout({
@@ -3124,22 +3240,7 @@ export function registerCustomOverlays(): void {
         attrs: Record<string, unknown>;
         styles: Record<string, unknown>;
       }> = [
-        {
-          type: 'line',
-          ignoreEvent: true,
-          attrs: {
-            coordinates: [
-              { x: 0, y: c0.y },
-              { x: bounding.width, y: c0.y },
-            ],
-          },
-          styles: {
-            style: 'dashed',
-            dashedValue: [5, 4],
-            color: '#f59e0b',
-            size: 1.25,
-          },
-        },
+        lineFigure,
         {
           type: 'text',
           ignoreEvent: true,
@@ -3320,10 +3421,11 @@ export function registerCustomOverlays(): void {
         }
 
         if (ov.name === 'avgEntryLine') {
+          const avgData = ov.extendData as AvgEntryOverlayData | undefined;
+          if (avgData?.hideInlineLabel) continue;
           const ovVal = ov.points?.[0]?.value;
           const ovY = resolveOverlayValueY(ovVal);
           if (ovY !== null && typeof ovVal === 'number' && ovVal > 0) {
-            const avgData = ov.extendData as AvgEntryOverlayData | undefined;
             const avgLayout = computeAvgEntryLabelLayout({
               paneWidth: bounding.width,
               avgBuyPrice: ovVal,
@@ -3847,6 +3949,133 @@ export function registerCustomOverlays(): void {
           },
         },
       ];
+    },
+  });
+
+  // 14. Canvas-rendered Buy/Sell Trade Execution Markers at zLevel 20 (strictly below Avg Entry zLevel 100)
+  registerFigure({
+    name: 'tradeExecutionMarkerBadge',
+    checkEventOn: () => false,
+    draw: (ctx, attrs) => {
+      const items = (
+        Array.isArray(attrs) ? attrs : [attrs]
+      ) as TradeExecutionMarkerBadgeAttrs[];
+
+      for (const item of items) {
+        if (
+          !item ||
+          !Number.isFinite(item.anchorX) ||
+          !Number.isFinite(item.anchorY) ||
+          !Number.isFinite(item.badgeX) ||
+          !Number.isFinite(item.badgeY)
+        ) {
+          continue;
+        }
+
+        const fill = item.isBuy ? '#089981' : '#f23645';
+
+        ctx.save();
+
+        // 1. Exact fill price anchor dot (4px radius with #131722 ring)
+        ctx.beginPath();
+        ctx.arc(item.anchorX, item.anchorY, 3.8, 0, Math.PI * 2);
+        ctx.fillStyle = fill;
+        ctx.fill();
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = '#131722';
+        ctx.stroke();
+
+        // 2. Compact rounded ▲ B / ▼ S execution badge centered at (badgeX, badgeY)
+        const badgeW = 24;
+        const badgeH = 15;
+        const radius = 3;
+        const left = Math.round(item.badgeX - badgeW / 2) + 0.5;
+        const top = Math.round(item.badgeY - badgeH / 2) + 0.5;
+
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+        ctx.shadowBlur = 4;
+        ctx.shadowOffsetY = 1;
+
+        ctx.beginPath();
+        ctx.moveTo(left + radius, top);
+        ctx.lineTo(left + badgeW - radius, top);
+        ctx.quadraticCurveTo(left + badgeW, top, left + badgeW, top + radius);
+        ctx.lineTo(left + badgeW, top + badgeH - radius);
+        ctx.quadraticCurveTo(left + badgeW, top + badgeH, left + badgeW - radius, top + badgeH);
+        ctx.lineTo(left + radius, top + badgeH);
+        ctx.quadraticCurveTo(left, top + badgeH, left, top + badgeH - radius);
+        ctx.lineTo(left, top + radius);
+        ctx.quadraticCurveTo(left, top, left + radius, top);
+        ctx.closePath();
+
+        ctx.fillStyle = fill;
+        ctx.fill();
+
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = '#131722';
+        ctx.stroke();
+
+        // Crisp directional triangle + B/S letter
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const centerY = top + badgeH / 2 + 0.5;
+        ctx.font = '700 7px "JetBrains Mono", monospace';
+        ctx.fillText(item.isBuy ? '▲' : '▼', left + 7.5, centerY);
+        ctx.font = '700 9px "JetBrains Mono", monospace';
+        ctx.fillText(item.isBuy ? 'B' : 'S', left + 16.5, centerY);
+
+        ctx.restore();
+      }
+    },
+  });
+
+  registerOverlay<TradeExecutionMarkersOverlayData>({
+    name: 'tradeExecutionMarkers',
+    totalStep: 2,
+    lock: true,
+    zLevel: TRADE_MARKER_OVERLAY_Z_LEVEL,
+    needDefaultPointFigure: false,
+    needDefaultXAxisFigure: false,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ chart, bounding, overlay, xAxis, yAxis }) => {
+      const data = overlay.extendData as TradeExecutionMarkersOverlayData | undefined;
+      const items = data?.items;
+      if (!Array.isArray(items) || items.length === 0) return [];
+      const paneId = overlay.paneId || 'candle_pane';
+
+      return buildTradeExecutionMarkerFigures({
+        items,
+        paneWidth: bounding.width,
+        paneHeight: bounding.height,
+        resolvePixel: (item) => {
+          let x: number | null = null;
+          let y: number | null = null;
+
+          if (xAxis && typeof (xAxis as { convertToPixel?: (v: number) => number }).convertToPixel === 'function') {
+            const px = (xAxis as { convertToPixel: (v: number) => number }).convertToPixel(item.dataIndex);
+            if (typeof px === 'number' && Number.isFinite(px)) x = px;
+          }
+          if (yAxis && typeof yAxis.convertToPixel === 'function') {
+            const py = yAxis.convertToPixel(item.price);
+            if (typeof py === 'number' && Number.isFinite(py)) y = py;
+          }
+          if (x === null || y === null) {
+            const converted = chart.convertToPixel(
+              [{ dataIndex: item.dataIndex, value: item.price }],
+              { paneId }
+            );
+            const pt = Array.isArray(converted) ? converted[0] : converted;
+            if (x === null && typeof pt?.x === 'number' && Number.isFinite(pt.x)) x = pt.x;
+            if (y === null && typeof pt?.y === 'number' && Number.isFinite(pt.y)) y = pt.y;
+          }
+          if (x === null || y === null) return null;
+          return { x, y };
+        },
+      });
     },
   });
 }

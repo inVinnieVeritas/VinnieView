@@ -56,6 +56,7 @@ import {
   AVG_ENTRY_OVERLAY_Z_LEVEL,
   LIVE_PRICE_OVERLAY_Z_LEVEL,
   LIVE_PRICE_TAG_BORDER_SIZE,
+  TRADE_MARKER_OVERLAY_Z_LEVEL,
   registerCustomOverlays,
   buildAiTaLevelOverlayDescriptors,
   createPriceAlertOverlayExtendData,
@@ -63,7 +64,19 @@ import {
   type AvgEntryOverlayData,
   type LivePriceTagExtendData,
   type PriceAlertOverlayData,
+  type TradeExecutionMarkerOverlayItem,
+  type TradeExecutionMarkersOverlayData,
 } from '../utils/customOverlays';
+import {
+  computeMobileOhlcvClearancePx,
+  computeVolumePaneHeight,
+  estimateCandleIntervalMs,
+  findEnclosingCandleIndex,
+  isPointAnnotationDrawing,
+  MOBILE_CHART_BREAKPOINT_PX,
+  resolveChartCanvasTypography,
+  resolveMobileChartDeclutterState,
+} from '../utils/mobileChart';
 import type { AiTaLevel, KeyFactsTimeframe } from '../utils/keyFacts';
 import type { ChartPositionMatch } from '../utils/portfolio';
 import { getChartMarkerLabel } from '../utils/chartMarkerIcons';
@@ -149,6 +162,7 @@ import {
   sanitizeEmojiExtendData,
   sanitizeGifExtendData,
 } from '../utils/storage';
+import { AvgEntryTopBadgeLayer } from './AvgEntryTopBadgeLayer';
 import { ChartAlertPopover, type ChartAlertEditPatch } from './ChartAlertPopover';
 import { ChartIndicatorLegend } from './ChartIndicatorLegend';
 import { EmaLinePopover } from './EmaLinePopover';
@@ -159,6 +173,7 @@ import {
   GifOverlayLayer,
   type StickerTransformPatch,
 } from './GifOverlayLayer';
+import { MobileChartFooterBar } from './MobileChartFooterBar';
 import type { ActiveBarsSummary } from './SymbolDetailsCard';
 import { TextNotePopover } from './TextNotePopover';
 import { TradeMarkersOverlayLayer } from './TradeMarkersOverlayLayer';
@@ -167,6 +182,7 @@ const USER_DRAWINGS_GROUP = 'user_drawings';
 const MEASURE_GROUP = 'temporary_measure';
 const PRICE_ALERTS_GROUP = 'price_alerts';
 const POSITION_OVERLAY_GROUP = 'portfolio_position';
+const TRADE_MARKERS_OVERLAY_GROUP = 'portfolio_trade_markers';
 export const AI_TA_LEVELS_GROUP = 'ai_ta_levels';
 const LIVE_PRICE_OVERLAY_GROUP = 'live_price_tag';
 const LIVE_PRICE_OVERLAY_ID = 'live_price_tag_overlay';
@@ -228,6 +244,7 @@ interface ChartCanvasProps {
   magnetMode: MagnetMode;
   stayInDrawingMode: boolean;
   drawingsHidden: boolean;
+  mobilePointAnnotationsOverride?: boolean | null;
   selectedEmoji: string;
   selectedGif?: GiphySearchItem | null;
   savedDrawings: SerializedDrawing[];
@@ -410,11 +427,13 @@ function buildChartStyles(
   display: ChartDisplaySettings,
   pricePrecision: number,
   symbol: string,
-  legendTypography?: IndicatorLegendTypography
+  legendTypography?: IndicatorLegendTypography,
+  isPhoneChart = false
 ): DeepPartial<Styles> {
   const typo = resolveIndicatorLegendTypography(legendTypography);
   const indicatorFontFamily = getIndicatorFontFamilyCss(typo.fontFamily);
   const indicatorFontWeight = typo.fontWeight === 'bold' ? '700' : 'normal';
+  const canvasTypo = resolveChartCanvasTypography(isPhoneChart);
   return {
     grid: {
       show: display.showGrid,
@@ -521,11 +540,11 @@ function buildChartStyles(
         showRule: 'always',
         showType: 'standard',
         offsetLeft: 10,
-        offsetTop: 8,
+        offsetTop: canvasTypo.ohlcOffsetTop,
         offsetRight: 10,
         offsetBottom: 4,
         title: {
-          show: true,
+          show: canvasTypo.ohlcTitleShow,
           size: 12,
           family: 'JetBrains Mono, monospace',
           weight: '600',
@@ -537,14 +556,14 @@ function buildChartStyles(
           template: `${formatSymbolDisplay(symbol)} · {period}`,
         },
         legend: {
-          size: 11,
+          size: canvasTypo.ohlcLegendSize,
           family: 'JetBrains Mono, monospace',
           weight: 'normal',
           color: '#d1d4dc',
           marginLeft: 0,
-          marginTop: 2,
-          marginRight: 8,
-          marginBottom: 4,
+          marginTop: canvasTypo.ohlcLegendMarginTop,
+          marginRight: canvasTypo.ohlcLegendMarginRight,
+          marginBottom: canvasTypo.ohlcLegendMarginBottom,
           template: ({ current }) => {
             if (!current) return [];
             const isUp = current.close >= current.open;
@@ -631,9 +650,9 @@ function buildChartStyles(
       tickLine: { show: true, size: 1, length: 3, color: '#2a2e39' },
       tickText: {
         show: true,
-        color: '#d1d4dc',
+        color: canvasTypo.xAxisTickColor,
         family: 'JetBrains Mono, monospace',
-        size: 11,
+        size: canvasTypo.xAxisTickSize,
       },
     },
     yAxis: {
@@ -642,9 +661,9 @@ function buildChartStyles(
       tickLine: { show: true, size: 1, length: 3, color: '#2a2e39' },
       tickText: {
         show: true,
-        color: '#d1d4dc',
+        color: canvasTypo.yAxisTickColor,
         family: 'JetBrains Mono, monospace',
-        size: 11,
+        size: canvasTypo.yAxisTickSize,
       },
     },
     separator: {
@@ -739,6 +758,7 @@ export const ChartCanvas = React.memo(
       magnetMode,
       stayInDrawingMode,
       drawingsHidden,
+      mobilePointAnnotationsOverride = null,
       selectedEmoji,
       selectedGif = null,
       savedDrawings,
@@ -797,10 +817,39 @@ export const ChartCanvas = React.memo(
     const [priceAxisHover, setPriceAxisHover] = useState<PriceAxisHoverState | null>(null);
     const [gifDrawings, setGifDrawings] = useState<SerializedDrawing[]>([]);
     const [gifProjectionTick, setGifProjectionTick] = useState(0);
+    const [isPhoneChart, setIsPhoneChart] = useState<boolean>(() =>
+      typeof window !== 'undefined' ? window.innerWidth < MOBILE_CHART_BREAKPOINT_PX : false
+    );
+    const [chartHeightPx, setChartHeightPx] = useState<number>(560);
+    const isPhoneChartRef = useRef<boolean>(isPhoneChart);
+    isPhoneChartRef.current = isPhoneChart;
+    const volTooltipSuppressedRef = useRef<boolean>(false);
     const [ohlcvClearancePx, setOhlcvClearancePx] = useState<number>(() =>
-      computeOhlcvHeaderClearancePx(800, pricePrecision)
+      typeof window !== 'undefined' && window.innerWidth < MOBILE_CHART_BREAKPOINT_PX
+        ? computeMobileOhlcvClearancePx(Math.max(200, window.innerWidth - 76), pricePrecision)
+        : computeOhlcvHeaderClearancePx(800, pricePrecision)
     );
     const [compareLegendHeight, setCompareLegendHeight] = useState(0);
+
+    useEffect(() => {
+      if (typeof window === 'undefined') return;
+      const query = `(max-width: ${MOBILE_CHART_BREAKPOINT_PX - 1}px)`;
+      if (typeof window.matchMedia === 'function') {
+        const mql = window.matchMedia(query);
+        const onChange = () => setIsPhoneChart(mql.matches);
+        onChange();
+        if (typeof mql.addEventListener === 'function') {
+          mql.addEventListener('change', onChange);
+          return () => mql.removeEventListener('change', onChange);
+        }
+        mql.addListener(onChange);
+        return () => mql.removeListener(onChange);
+      }
+      const onResize = () => setIsPhoneChart(window.innerWidth < MOBILE_CHART_BREAKPOINT_PX);
+      onResize();
+      window.addEventListener('resize', onResize);
+      return () => window.removeEventListener('resize', onResize);
+    }, []);
 
     const gifDrawingsRef = useRef<SerializedDrawing[]>([]);
     const gifProjectionRafRef = useRef<number | null>(null);
@@ -813,13 +862,43 @@ export const ChartCanvas = React.memo(
     const symbolLoadingOverlayResetRef = useRef(false);
     const indicatorsRef = useRef(indicators);
     indicatorsRef.current = indicators;
+    const [mobileHigherTfTradeMarkersOverride, setMobileHigherTfTradeMarkersOverride] = useState<
+      boolean | null
+    >(null);
+    useEffect(() => {
+      setMobileHigherTfTradeMarkersOverride(null);
+    }, [interval, isPhoneChart]);
+
     const showAvgEntryLine = display.showAvgEntryLine !== false;
     const showTradeMarkers = display.showTradeMarkers !== false;
+    const declutter = resolveMobileChartDeclutterState({
+      isPhoneChart,
+      interval,
+      drawingsHidden,
+      userShowTradeMarkers: showTradeMarkers,
+      mobilePointAnnotationsOverride,
+      mobileHigherTfTradeMarkersOverride,
+    });
+    const pointAnnotationsVisible = declutter.pointAnnotationsVisible;
+    const pointAnnotationsVisibleRef = useRef(pointAnnotationsVisible);
+    pointAnnotationsVisibleRef.current = pointAnnotationsVisible;
+    const effectiveShowTradeMarkers = declutter.tradeMarkersVisible;
+    const handleEffectiveToggleTradeMarkers = useCallback(() => {
+      if (declutter.isHigherTimeframeDeclutter) {
+        setMobileHigherTfTradeMarkersOverride((prev) => {
+          const currentlyVisible = typeof prev === 'boolean' ? prev : false;
+          return !currentlyVisible;
+        });
+        return;
+      }
+      onToggleTradeMarkers?.();
+    }, [declutter.isHigherTimeframeDeclutter, onToggleTradeMarkers]);
+
     const hasTradeMarkersRef = useRef(false);
     hasTradeMarkersRef.current = Boolean(
       chartPosition &&
         chartPosition.executions.length > 0 &&
-        showTradeMarkers &&
+        effectiveShowTradeMarkers &&
         !percentageScale
     );
     const selectedGifRef = useRef<GiphySearchItem | null>(selectedGif);
@@ -908,17 +987,30 @@ export const ChartCanvas = React.memo(
       return buildEmptyCanvasIndicatorTooltip();
     }, []);
 
+    const suppressVolTooltip = useCallback<
+      IndicatorCreateTooltipDataSourceCallback<unknown>
+    >(() => buildEmptyCanvasIndicatorTooltip(), []);
+
     const updateOhlcvClearance = useCallback(() => {
       const chart = chartRef.current;
       const el = containerRef.current;
       const mainWidth =
         chart?.getSize('candle_pane', 'main')?.width ??
         (el && el.clientWidth > 0 ? Math.max(120, el.clientWidth - 76) : 800);
-      const next = computeOhlcvHeaderClearancePx(mainWidth, pricePrecisionRef.current);
+      const bars = chart?.getDataList();
+      const refPrice =
+        Array.isArray(bars) && bars.length > 0 ? bars[bars.length - 1]?.close ?? null : null;
+      const next = isPhoneChartRef.current
+        ? computeMobileOhlcvClearancePx(mainWidth, pricePrecisionRef.current, refPrice)
+        : computeOhlcvHeaderClearancePx(mainWidth, pricePrecisionRef.current);
       setOhlcvClearancePx((prev) => (prev === next ? prev : next));
     }, []);
     const updateOhlcvClearanceRef = useRef(updateOhlcvClearance);
     updateOhlcvClearanceRef.current = updateOhlcvClearance;
+
+    useEffect(() => {
+      updateOhlcvClearance();
+    }, [isPhoneChart, barCount, symbol, pricePrecision, updateOhlcvClearance]);
 
     useEffect(() => {
       if (compareOverlays.length === 0) {
@@ -1242,7 +1334,9 @@ export const ChartCanvas = React.memo(
             groupId: USER_DRAWINGS_GROUP,
             mode: magnetModeRef.current,
             lock: false,
-            visible: !drawingsHiddenRef.current,
+            visible: isPointAnnotationDrawing(preDrag.name)
+              ? pointAnnotationsVisibleRef.current
+              : !drawingsHiddenRef.current,
             points: preDrag.points.map((pt) => ({
               timestamp: pt.timestamp,
               value: pt.value,
@@ -1371,7 +1465,9 @@ export const ChartCanvas = React.memo(
               groupId: USER_DRAWINGS_GROUP,
               mode: magnetModeRef.current,
               lock: item.lock,
-              visible: !drawingsHiddenRef.current,
+              visible: isPointAnnotationDrawing(item.name)
+                ? pointAnnotationsVisibleRef.current
+                : !drawingsHiddenRef.current,
               points: item.points.map((pt) => ({
                 timestamp: pt.timestamp,
                 value: pt.value,
@@ -1485,7 +1581,9 @@ export const ChartCanvas = React.memo(
           groupId: USER_DRAWINGS_GROUP,
           mode: magnetModeRef.current,
           lock: cloned.lock,
-          visible: !drawingsHiddenRef.current,
+          visible: isPointAnnotationDrawing(cloned.name)
+            ? pointAnnotationsVisibleRef.current
+            : !drawingsHiddenRef.current,
           points: cloned.points.map((pt) => ({
             timestamp: pt.timestamp,
             value: pt.value,
@@ -2283,7 +2381,13 @@ export const ChartCanvas = React.memo(
 
       const chart = init(el, {
         locale: 'en-US',
-        styles: buildChartStyles(display, pricePrecision, symbol, indicators.legendTypography),
+        styles: buildChartStyles(
+          display,
+          pricePrecision,
+          symbol,
+          indicators.legendTypography,
+          isPhoneChartRef.current
+        ),
         layout: {
           barSpaceLimit: {
             min: 1,
@@ -2853,6 +2957,7 @@ export const ChartCanvas = React.memo(
         if (nextW <= 0 || nextH <= 0) {
           return;
         }
+        setChartHeightPx((prev) => (Math.abs(prev - nextH) >= 12 ? nextH : prev));
 
         setSelectedEmaLine(null);
 
@@ -3037,9 +3142,9 @@ export const ChartCanvas = React.memo(
     // Update chart display styles (grid, candle type, indicator legend typography, tooltip symbol & precision)
     useEffect(() => {
       chartRef.current?.setStyles(
-        buildChartStyles(display, pricePrecision, symbol, indicators.legendTypography)
+        buildChartStyles(display, pricePrecision, symbol, indicators.legendTypography, isPhoneChart)
       );
-    }, [display, pricePrecision, symbol, indicators.legendTypography]);
+    }, [display, pricePrecision, symbol, indicators.legendTypography, isPhoneChart]);
 
     // Update price-axis scale (Normal, Logarithmic, or Percentage) & clean tick formatter
     useEffect(() => {
@@ -3152,14 +3257,25 @@ export const ChartCanvas = React.memo(
         calcParams: number[],
         height: number,
         extraStyles?: DeepPartial<IndicatorStyle>,
-        extendData?: unknown
+        extendData?: unknown,
+        suppressTooltip = false
       ) => {
-        const existing = chart.getIndicators({ id, paneId })[0];
+        let existing: ReturnType<typeof chart.getIndicators>[number] | undefined =
+          chart.getIndicators({ id, paneId })[0];
         if (!enabled) {
           if (existing) {
             chart.removeIndicator({ id, paneId });
           }
+          if (key === 'vol') {
+            volTooltipSuppressedRef.current = false;
+          }
           return;
+        }
+
+        // Recreate VOL cleanly if tooltip suppression state flipped between mobile and desktop
+        if (key === 'vol' && existing && volTooltipSuppressedRef.current !== suppressTooltip) {
+          chart.removeIndicator({ id, paneId });
+          existing = undefined;
         }
 
         const mergedStyles: DeepPartial<IndicatorStyle> = {
@@ -3176,7 +3292,11 @@ export const ChartCanvas = React.memo(
             visible: !hidden[key],
             styles: mergedStyles,
             ...(extendData !== undefined ? { extendData } : {}),
+            ...(suppressTooltip ? { createTooltipDataSource: suppressVolTooltip } : {}),
           });
+          if (key === 'vol') {
+            chart.setPaneOptions({ id: paneId, height, minHeight: 56 });
+          }
         } else {
           chart.createIndicator(
             {
@@ -3187,10 +3307,14 @@ export const ChartCanvas = React.memo(
               visible: !hidden[key],
               styles: mergedStyles,
               ...(extendData !== undefined ? { extendData } : {}),
+              ...(suppressTooltip ? { createTooltipDataSource: suppressVolTooltip } : {}),
             },
             false
           );
           chart.setPaneOptions({ id: paneId, height, minHeight: 56 });
+          if (key === 'vol') {
+            volTooltipSuppressedRef.current = suppressTooltip;
+          }
         }
       };
 
@@ -3253,7 +3377,7 @@ export const ChartCanvas = React.memo(
         'VOL',
         indicators.vol.enabled,
         volStyle.showMa ? [volStyle.maPeriod] : [],
-        88,
+        computeVolumePaneHeight(isPhoneChart, chartHeightPx),
         {
           bars: [
             {
@@ -3267,7 +3391,9 @@ export const ChartCanvas = React.memo(
             },
           ],
           ...(volStyle.showMa ? { lines: [toKlineLineStyle(volStyle.maLine)] } : {}),
-        }
+        },
+        undefined,
+        isPhoneChart
       );
       syncSubPaneIndicator(
         'rsi',
@@ -3318,7 +3444,10 @@ export const ChartCanvas = React.memo(
       display.priceScale,
       percentageScale,
       interval,
+      isPhoneChart,
+      chartHeightPx,
       suppressMainPaneIndicatorTooltip,
+      suppressVolTooltip,
     ]);
 
     // Update indicator visibility instantaneously without recreating panes
@@ -3341,11 +3470,13 @@ export const ChartCanvas = React.memo(
           visible: !hiddenIndicators[key],
           ...(isMainPaneOverlay
             ? { createTooltipDataSource: suppressMainPaneIndicatorTooltip }
-            : {}),
+            : key === 'vol' && isPhoneChart
+              ? { createTooltipDataSource: suppressVolTooltip }
+              : {}),
         });
       }
       scheduleOverlayLegendSyncRef.current();
-    }, [hiddenIndicators, suppressMainPaneIndicatorTooltip]);
+    }, [hiddenIndicators, isPhoneChart, suppressMainPaneIndicatorTooltip, suppressVolTooltip]);
 
     // Activate drawing overlay when user selects a drawing tool
     useEffect(() => {
@@ -3413,7 +3544,9 @@ export const ChartCanvas = React.memo(
         name: activeTool,
         groupId: USER_DRAWINGS_GROUP,
         mode: magnetMode,
-        visible: !drawingsHiddenRef.current,
+        visible: isPointAnnotationDrawing(activeTool)
+          ? pointAnnotationsVisibleRef.current
+          : !drawingsHiddenRef.current,
         extendData,
         styles: toKLineOverlayStyles(lastStyleRef.current),
         ...callbacks,
@@ -3443,20 +3576,30 @@ export const ChartCanvas = React.memo(
       });
     }, [magnetMode]);
 
-    // Non-destructively hide/show all drawings on the active chart
+    // Non-destructively hide/show all drawings (or only point-anchored emojis/notes on mobile 1W/1M)
     useEffect(() => {
       const chart = chartRef.current;
       if (!chart) return;
-      chart.overrideOverlay({
-        groupId: USER_DRAWINGS_GROUP,
-        visible: !drawingsHidden,
-      });
+      const overlays = chart.getOverlays({ groupId: USER_DRAWINGS_GROUP });
+      for (const ov of overlays) {
+        const nextVisible = isPointAnnotationDrawing(ov.name)
+          ? pointAnnotationsVisible
+          : !drawingsHidden;
+        chart.overrideOverlay({
+          id: ov.id,
+          visible: nextVisible,
+        });
+      }
       if (drawingsHidden) {
         setSelectedDrawing(null);
+      } else if (!pointAnnotationsVisible) {
+        setSelectedDrawing((prev) =>
+          prev && isPointAnnotationDrawing(prev.name) ? null : prev
+        );
       } else if (gifDrawingsRef.current.length > 0) {
         scheduleGifProjectionRef.current();
       }
-    }, [drawingsHidden]);
+    }, [drawingsHidden, pointAnnotationsVisible]);
 
     // Keep placed GIF/sticker HTML overlays synchronized across scale/pane/data changes & Y-axis drags
     const hasGifDrawings = gifDrawings.length > 0;
@@ -3857,6 +4000,7 @@ export const ChartCanvas = React.memo(
         currency: chartPosition?.currency ?? 'USD',
         symbol,
         currentPrice: initialCurrentPrice,
+        hideInlineLabel: declutter.hideAvgEntryInlineLabel,
       };
 
       chart.createOverlay({
@@ -3878,12 +4022,77 @@ export const ChartCanvas = React.memo(
       chartPosition?.totalQuantity,
       chartPosition?.currency,
       showAvgEntryLine,
+      declutter.hideAvgEntryInlineLabel,
       percentageScale,
       symbol,
       interval,
       barCount,
       loadingBars,
       pricePrecision,
+    ]);
+
+    // Render Buy/Sell trade execution badges on KLineCharts' canvas at zLevel 20 (strictly below Avg Entry zLevel 100)
+    useEffect(() => {
+      const chart = chartRef.current;
+      if (!chart) return;
+
+      chart.removeOverlay({ groupId: TRADE_MARKERS_OVERLAY_GROUP });
+
+      const executions = chartPosition?.executions ?? [];
+      if (
+        loadingBars ||
+        barCount === 0 ||
+        percentageScale ||
+        !effectiveShowTradeMarkers ||
+        executions.length === 0
+      ) {
+        return;
+      }
+
+      const bars = chart.getDataList();
+      if (!bars || bars.length === 0) return;
+
+      const intervalMs = estimateCandleIntervalMs(bars, interval);
+      const items: TradeExecutionMarkerOverlayItem[] = [];
+
+      for (const exec of executions) {
+        const dataIndex = findEnclosingCandleIndex(bars, exec.date, intervalMs);
+        if (dataIndex === null) continue;
+        items.push({
+          id: exec.id,
+          holdingId: exec.holdingId,
+          type: exec.type,
+          dataIndex,
+          price: exec.price,
+        });
+      }
+
+      if (items.length === 0) return;
+
+      const extendData: TradeExecutionMarkersOverlayData = { items };
+      chart.createOverlay({
+        id: 'portfolio_trade_markers_overlay',
+        name: 'tradeExecutionMarkers',
+        groupId: TRADE_MARKERS_OVERLAY_GROUP,
+        lock: true,
+        visible: true,
+        zLevel: TRADE_MARKER_OVERLAY_Z_LEVEL,
+        points: [{ value: items[0].price }],
+        extendData,
+      });
+      scheduleGifProjectionRef.current();
+
+      return () => {
+        chart.removeOverlay({ groupId: TRADE_MARKERS_OVERLAY_GROUP });
+      };
+    }, [
+      chartPosition?.executions,
+      effectiveShowTradeMarkers,
+      percentageScale,
+      symbol,
+      interval,
+      barCount,
+      loadingBars,
     ]);
 
     // Smoothly update live unrealized P&L on the Avg Entry overlay when live quotes tick
@@ -4125,11 +4334,11 @@ export const ChartCanvas = React.memo(
             }
             chartPosition={chartPosition}
             showAvgEntryLine={showAvgEntryLine}
-            showTradeMarkers={showTradeMarkers}
+            showTradeMarkers={effectiveShowTradeMarkers}
             pricePrecision={pricePrecision}
             hiddenForCompareMode={percentageScale}
             onToggleAvgEntryLine={onToggleAvgEntryLine}
-            onToggleTradeMarkers={onToggleTradeMarkers}
+            onToggleTradeMarkers={handleEffectiveToggleTradeMarkers}
             overlayValuesStore={overlayLegendStoreRef.current}
             topOffsetPx={
               ohlcvClearancePx +
@@ -4137,6 +4346,7 @@ export const ChartCanvas = React.memo(
                 ? compareLegendHeight + 6
                 : 0)
             }
+            isPhoneChart={isPhoneChart}
           />
 
           {/* Active Dynamic EMA Alerts Chart HUD Strip (with Timeframe Mismatch Indicator) */}
@@ -4419,7 +4629,7 @@ export const ChartCanvas = React.memo(
               symbol={symbol}
               interval={interval}
               executions={chartPosition?.executions ?? []}
-              visible={showTradeMarkers && !percentageScale && !loadingBars && barCount > 0}
+              visible={effectiveShowTradeMarkers && !percentageScale && !loadingBars && barCount > 0}
               interactive={activeTool === 'cursor'}
               pricePrecision={pricePrecision}
               projectionTick={gifProjectionTick}
@@ -4436,13 +4646,38 @@ export const ChartCanvas = React.memo(
                   ? selectedDrawing.id
                   : null
               }
-              drawingsHidden={drawingsHidden}
+              drawingsHidden={drawingsHidden || !pointAnnotationsVisible}
               projectionTick={gifProjectionTick}
               onSelect={handleSelectGifMarker}
               onMoveCommit={handleMoveGifCommit}
               onTransformCommit={handleTransformStickerCommit}
               onClone={handleCloneSelected}
               onDelete={deleteSelectedDrawing}
+            />
+
+            {/* Keep Avg Entry price & live P&L cleanly above resting emoji/GIF annotations */}
+            <AvgEntryTopBadgeLayer
+              chart={chartRef.current}
+              containerEl={containerRef.current}
+              symbol={symbol}
+              avgBuyPrice={chartPosition?.avgBuyPrice ?? null}
+              totalQuantity={chartPosition?.totalQuantity ?? 0}
+              currency={chartPosition?.currency ?? 'USD'}
+              pricePrecision={pricePrecision}
+              visible={Boolean(
+                showAvgEntryLine &&
+                  !declutter.hideAvgEntryInlineLabel &&
+                  !percentageScale &&
+                  !loadingBars &&
+                  barCount > 0 &&
+                  !drawingsHidden &&
+                  pointAnnotationsVisible &&
+                  gifDrawings.length > 0 &&
+                  chartPosition?.avgBuyPrice &&
+                  chartPosition.avgBuyPrice > 0
+              )}
+              isPhoneChart={isPhoneChart}
+              projectionTick={gifProjectionTick}
             />
 
             {/* Hovering Price-Axis '+' Quick-Draw Button for Horizontal Line */}
@@ -4466,10 +4701,21 @@ export const ChartCanvas = React.memo(
           </div>
         </div>
 
-        {/* Slim TradingView-Style Bottom Quick-Range, Live Clock & Scale Footer Bar */}
+        {/* Slim Mobile-Only Chart Footer Bar (< 768px): One-tap intervals + intraday popover + bezel-safe %, log, auto */}
+        <MobileChartFooterBar
+          interval={interval}
+          onSelectInterval={onSelectInterval}
+          percentageScale={percentageScale}
+          isLogScale={isLogScale}
+          onTogglePercentScale={handleTogglePercentScale}
+          onToggleLogScale={handleToggleLogScale}
+          onResetView={resetChartView}
+        />
+
+        {/* Slim TradingView-Style Bottom Quick-Range, Live Clock & Scale Footer Bar (Desktop >= 768px only) */}
         <footer
           data-testid="chart-bottom-bar"
-          className="flex h-[26px] shrink-0 items-center justify-between gap-2 border-t border-[#2a2e39] bg-[#131722] px-2 select-none"
+          className="hidden h-[26px] shrink-0 items-center justify-between gap-2 border-t border-[#2a2e39] bg-[#131722] px-2 select-none md:flex"
         >
           {/* Left: Quick Date-Range Buttons */}
           <div

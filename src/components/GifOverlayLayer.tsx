@@ -427,7 +427,7 @@ export function GifOverlayLayer({
   return (
     <div
       data-testid="gif-overlay-layer"
-      className="pointer-events-none absolute z-[12] overflow-hidden select-none"
+      className="pointer-events-none absolute overflow-hidden select-none"
       style={{
         left: `${paneRect.left}px`,
         top: `${paneRect.top}px`,
@@ -643,7 +643,7 @@ export function GifOverlayLayer({
               top: `${Math.round(centerY - height / 2)}px`,
               width: `${width}px`,
               height: `${height}px`,
-              zIndex: isSelected ? 24 : 10,
+              zIndex: isSelected ? 24 : 4,
               transform: rotation !== 0 ? `rotate(${rotation}deg)` : undefined,
               transformOrigin: 'center center',
             }}
